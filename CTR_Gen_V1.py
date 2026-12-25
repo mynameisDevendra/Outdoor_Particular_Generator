@@ -3718,7 +3718,10 @@ def vc_compute_snapshot_diff(old_snap: Optional[Dict], new_snap: Optional[Dict])
     return pd.DataFrame(records, columns=cols)
 
 
-def vc_build_master_register_xlsx(registry: Dict) -> bytes:
+def vc_build_master_register_xlsx(
+    registry: Dict,
+    station_links: Optional[Dict[str, Dict]] = None,
+) -> bytes:
     """Generate a styled Master Drawing Register (.xlsx) for CRS / S&T audits."""
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -3729,10 +3732,12 @@ def vc_build_master_register_xlsx(registry: Dict) -> bytes:
     thin = Side(style="thin", color="CBD5E1")
     bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
 
+    links_map = station_links if station_links is not None else (st.session_state.get("_vc_station_sheet_links") or {})
+
     headers = [
         "Unique ID", "Station", "Rack / Location", "Sheet", "Drawing No", "Heading",
         "Latest Rev", "Short Hash", "Status", "Approved Date",
-        "Approved By", "Signature Mode", "Sign Status", "Particulars", "Total Revs",
+        "Approved By", "Signature Mode", "Sign Status", "Particulars", "Concerned Station Sheet",
     ]
     ws.merge_cells("A1:O1")
     ws["A1"] = f"CTR STUDIO — CENTRAL MASTER DRAWING REGISTER (Generated {datetime.datetime.now().strftime('%d-%m-%Y %H:%M')})"
@@ -3754,9 +3759,14 @@ def vc_build_master_register_xlsx(registry: Dict) -> bytes:
         entry = registry["drawings"][dkey]
         revs = entry.get("revisions", [])
         latest = next((r for r in reversed(revs) if str(r.get("status", "")).upper() == "APPROVED"), revs[-1] if revs else {})
+        stn_name = str(entry.get("station", "") or "").strip()
+        stn_slug = _vc_safe_slug(stn_name or "GENERAL").upper()
+        stn_sheet_lbl = f"{stn_slug}_CTR_Register"
+        stn_sheet_url = str((links_map.get(stn_slug) or {}).get("sheet_url", "") or "").strip()
+
         vals = [
             dkey,
-            entry.get("station", ""),
+            stn_name,
             entry.get("location", ""),
             entry.get("sheet", ""),
             entry.get("drg_no", ""),
@@ -3769,19 +3779,23 @@ def vc_build_master_register_xlsx(registry: Dict) -> bytes:
             latest.get("signature_mode", ""),
             "Signed" if (latest.get("drive_signed_file_id") or latest.get("signed_pdf_path")) else "Pending Signature",
             latest.get("particulars", ""),
-            len(revs),
+            stn_sheet_lbl,
         ]
         fill = zebra if r_idx % 2 == 0 else white
         for ci, v in enumerate(vals, start=1):
             c = ws.cell(row=r_idx, column=ci, value=v)
-            c.font = Font(name="Calibri", size=10, color="0F172A")
+            if ci == 15 and stn_sheet_url:
+                c.hyperlink = stn_sheet_url
+                c.font = Font(name="Calibri", size=10, color="0F3D4C", underline="single")
+            else:
+                c.font = Font(name="Calibri", size=10, color="0F172A")
             c.fill = fill
             c.border = bdr
-            c.alignment = Alignment(horizontal="center" if ci in (4, 7, 8, 9, 10, 13, 15) else "left", vertical="center", wrap_text=True)
+            c.alignment = Alignment(horizontal="center" if ci in (4, 7, 8, 9, 10, 13) else "left", vertical="center", wrap_text=True)
         ws.row_dimensions[r_idx].height = 20
         r_idx += 1
 
-    widths = {1: 34, 2: 16, 3: 20, 4: 8, 5: 20, 6: 18, 7: 11, 8: 12, 9: 12, 10: 14, 11: 18, 12: 26, 13: 18, 14: 36, 15: 11}
+    widths = {1: 34, 2: 16, 3: 20, 4: 8, 5: 20, 6: 18, 7: 11, 8: 12, 9: 12, 10: 14, 11: 18, 12: 26, 13: 18, 14: 36, 15: 28}
     for ci, w in widths.items():
         ws.column_dimensions[openpyxl.utils.get_column_letter(ci)].width = w
 
