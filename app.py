@@ -1,0 +1,8993 @@
+import base64
+import datetime
+import hashlib
+import hmac
+import inspect
+import io
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+from typing import Dict, List, Optional, Tuple
+
+import openpyxl
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.workbook.defined_name import DefinedName
+from openpyxl.worksheet.datavalidation import DataValidation
+import pandas as pd
+import streamlit as st
+import streamlit.components.v1 as components
+from PIL import Image, ImageFilter
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A3, landscape
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen import canvas
+
+try:
+    from reportlab.graphics.barcode import qr as rl_qr
+    from reportlab.graphics.shapes import Drawing as RLDrawing
+    from reportlab.graphics import renderPDF as rl_renderPDF
+    HAS_RL_QR = True
+except ImportError:
+    rl_qr = None
+    RLDrawing = None
+    rl_renderPDF = None
+    HAS_RL_QR = False
+
+try:
+    import pypdf as _pypdf
+    HAS_PYPDF = True
+except ImportError:
+    _pypdf = None
+    HAS_PYPDF = False
+
+try:
+    import pypdfium2 as pdfium
+    HAS_PYPDFIUM2 = True
+except ImportError:
+    pdfium = None
+    HAS_PYPDFIUM2 = False
+
+try:
+    import ezdxf
+    from ezdxf.enums import TextEntityAlignment
+    from ezdxf.addons import odafc
+    HAS_EZDXF = True
+except ImportError:
+    ezdxf = None
+    TextEntityAlignment = None
+    odafc = None
+    HAS_EZDXF = False
+
+try:
+    import ezdwg
+    HAS_EZDWG = True
+except ImportError:
+    ezdwg = None
+    HAS_EZDWG = False
+
+# ---------------------------------------------------------------------------
+# Configuration & Constants
+# ---------------------------------------------------------------------------
+st.set_page_config(
+    page_title="CTR Studio — Signaling Termination Workbench",
+    page_icon="▣",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+PAGE_WIDTH, PAGE_HEIGHT = landscape(A3)  # ~1190.55 x 841.89 pt (420 x 297 mm)
+PT_TO_MM = 25.4 / 72.0
+MARGIN = 22.0
+ALT_COL_W = 88.0
+FOOTER_H = 74.0
+SPECIAL_KEYWORDS = {"SPARE", "SP", "NI"}
+BLANK_KEYWORDS = {"BLANK", "EMPTY", "GAP", "@SP"}
+IGNORED_EXCEL_SHEETS = {"INSTRUCTIONS", "README", "GUIDE", "HELP", "_SYMBOLS", "SYMBOLLIST"}
+
+# Permanent symbol library folder (matches GitHub Symbol_Library/ next to app.py)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SYMBOLS_DIR = os.path.join(BASE_DIR, "Symbol_Library")
+ALLOWED_SYMBOL_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+TERMINAL_COLUMNS = ["RowID", "Start", "End", "Function", "GroupHeader", "TopCable", "Looped", "CableDetail", "Symbol"]
+ALT_COLUMNS = ["AltNo", "Date", "Particulars", "Sign"]
+
+META_KEYS = {
+    "HEADING",
+    "RAILWAY",
+    "DIVISION",
+    "STATION",
+    "LOCATION",
+    "TITLE",
+    "SIP_REF",
+    "SIP",
+    "DRG_NO",
+    "DRG_SUB",
+    "SHEET",
+    "PREPARED_BY",
+    "DRAWN_BY",
+    "CHECKED_1",
+    "CHECKED_2",
+    "APPROVED_BY",
+    "PINS_PER_ROW",
+}
+
+DEFAULT_META = {
+    "HEADING": "CTR-3 CONT....",
+    "RAILWAY": "E.Co.R.",
+    "DIVISION": "DIV-KUR",
+    "STATION": "MERAMANDALI",
+    "LOCATION": "RELAY ROOM CTR-3",
+    "TITLE": "CABLE LAYOUT & TERMINATION DETAILS",
+    "SIP_REF": "TO SUIT SIP No. SIP.ECOR.KUR.MRDL.01 & PCSTE's REFERENCE No.21423",
+    "DRG_NO": "OD.ECOR.KUR.MRDL.01",
+    "DRG_SUB": "OD",
+    "SHEET": "005",
+    "PREPARED_BY": "THAKUR ENTERPRISES",
+    "DRAWN_BY": "",
+    "CHECKED_1": "SSE/S/C/HND",
+    "CHECKED_2": "ASTE/C/BBS",
+    "APPROVED_BY": "DY.CSTE/C/BBS",
+    "PINS_PER_ROW": "36",
+    "FILENAME": "Sheet_005_CTR3",
+}
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Content-Hashed Artifact Cache (Saves RAM/CPU & Keeps Exports Fresh)
+# ---------------------------------------------------------------------------
+def _sheets_fingerprint(
+    sheets: List[Tuple[Dict[str, str], pd.DataFrame]],
+    alterations: Optional[List[Dict[str, str]]] = None,
+    extra_parts: Optional[Tuple] = None,
+) -> str:
+    h = hashlib.sha256()
+    for meta, df in sheets:
+        h.update(repr(sorted((str(k), str(v)) for k, v in (meta or {}).items())).encode("utf-8"))
+        if df is not None and not df.empty:
+            h.update(df.to_csv(index=False).encode("utf-8"))
+        else:
+            h.update(b"<EMPTY_DF>")
+    for alt in (alterations or []):
+        h.update(repr(sorted((str(k), str(v)) for k, v in alt.items())).encode("utf-8"))
+    if extra_parts is not None:
+        h.update(repr(extra_parts).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _symbols_fingerprint(symbol_library: Dict[str, Image.Image]) -> Tuple:
+    items = []
+    for k in sorted(symbol_library.keys()):
+        img = symbol_library[k]
+        # Fast fingerprint without copying full pixel buffer on every rerun
+        items.append((k, img.size, img.mode, id(img)))
+    return tuple(items)
+
+
+def _get_cached_artifact(slot: str, key: str, builder_fn):
+    """Store only the latest generated bytes per slot in session_state to stay lean on RAM."""
+    cache = st.session_state.setdefault("_artifact_cache", {})
+    entry = cache.get(slot)
+    if entry is not None and entry[0] == key:
+        return entry[1]
+    val = builder_fn()
+    cache[slot] = (key, val)
+    return val
+
+
+# ---------------------------------------------------------------------------
+# Data Normalization & Sanitization (Keeps Live Editing Crash-Free)
+# ---------------------------------------------------------------------------
+def _clean_str(val) -> str:
+    if val is None:
+        return ""
+    try:
+        if pd.isna(val):
+            return ""
+    except Exception:
+        pass
+    return str(val).strip()
+
+
+def normalize_editor_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Ensure consistent column order and clean dtypes for st.data_editor."""
+    if df is None or df.empty:
+        return pd.DataFrame(
+            {
+                "RowID": pd.Series(dtype="object"),
+                "Start": pd.Series(dtype="Int64"),
+                "End": pd.Series(dtype="Int64"),
+                "Function": pd.Series(dtype="object"),
+                "GroupHeader": pd.Series(dtype="object"),
+                "Looped": pd.Series(dtype="bool"),
+                "CableDetail": pd.Series(dtype="object"),
+                "Symbol": pd.Series(dtype="object"),
+            }
+        )
+
+    out = df.copy()
+    for col in TERMINAL_COLUMNS:
+        if col not in out.columns:
+            out[col] = False if col == "Looped" else (pd.NA if col in ("Start", "End") else "")
+    out = out[TERMINAL_COLUMNS].reset_index(drop=True)
+
+    for txt_col in ("RowID", "Function", "GroupHeader", "TopCable", "CableDetail"):
+        out[txt_col] = out[txt_col].apply(_clean_str)
+    # Normalize Symbol to uppercase string so SelectboxColumn always matches cleanly
+    out["Symbol"] = out["Symbol"].apply(lambda v: _clean_str(v).upper())
+
+    out["Start"] = pd.to_numeric(out["Start"], errors="coerce").astype("Int64")
+    out["End"] = pd.to_numeric(out["End"], errors="coerce").astype("Int64")
+    out["Looped"] = out["Looped"].apply(_is_truthy_checkbox)
+    return out
+
+
+def _is_blank_row_id(row_id: str) -> bool:
+    """Return True if RowID denotes an unlabeled completely blank row (e.g. BLANK, BLANK_1, @SP)."""
+    clean = str(row_id or "").strip().upper()
+    if not clean:
+        return False
+    return re.fullmatch(r"(?:BLANK|EMPTY|GAP|@SP)(?:[_\-\s]*\d+)?", clean) is not None
+
+
+def _is_blank_entry(row_id: str, start_val, end_val, func_text: str, sym_val: str) -> bool:
+    """Return True if an entry represents an intentional blank row or blank terminal gap."""
+    f_up = str(func_text or "").strip().upper()
+    s_up = str(sym_val or "").strip().upper()
+    if f_up in BLANK_KEYWORDS or s_up in BLANK_KEYWORDS:
+        return True
+    start_missing = False
+    if start_val is None:
+        start_missing = True
+    else:
+        try:
+            start_missing = pd.isna(start_val) or int(start_val) <= 0
+        except Exception:
+            start_missing = True
+    if start_missing and _is_blank_row_id(row_id):
+        return True
+    return False
+
+
+def _next_blank_row_id(existing_ids: List[str]) -> str:
+    used = {str(x).strip().upper() for x in existing_ids if str(x).strip()}
+    n = 1
+    while f"BLANK_{n}" in used:
+        n += 1
+    return f"BLANK_{n}"
+
+
+def sanitize_for_render(df: pd.DataFrame) -> pd.DataFrame:
+    """Produce a render-safe copy of edited terminal data (supports blank rows & blank terminal gaps)."""
+    norm = normalize_editor_df(df)
+    records = []
+    last_row_id = ""
+    used_blank_ids: List[str] = []
+    for _, r in norm.iterrows():
+        raw_rid = r["RowID"]
+        fn_str = r["Function"]
+        sym_str = r["Symbol"].upper()
+        is_start_na = pd.isna(r["Start"])
+
+        # Blank whole row with empty RowID (e.g., Function='BLANK' and blank Start) gets its own BLANK_n row
+        if not raw_rid and is_start_na and (fn_str.strip().upper() in BLANK_KEYWORDS or sym_str in BLANK_KEYWORDS):
+            row_id = _next_blank_row_id(used_blank_ids)
+            used_blank_ids.append(row_id)
+        else:
+            row_id = raw_rid or last_row_id
+
+        if not row_id and is_start_na and not fn_str and not sym_str:
+            continue
+        if raw_rid and not _is_blank_row_id(raw_rid):
+            last_row_id = raw_rid
+        elif not last_row_id and not _is_blank_row_id(row_id):
+            last_row_id = row_id
+
+        is_blank = _is_blank_entry(row_id, r["Start"], r["End"], fn_str, sym_str)
+        if is_start_na:
+            if is_blank:
+                if _is_blank_row_id(row_id):
+                    used_blank_ids.append(row_id)
+                records.append(
+                    {
+                        "RowID": row_id,
+                        "Start": 0,
+                        "End": 0,
+                        "Function": "BLANK",
+                        "GroupHeader": "",
+                        "TopCable": "",
+                        "Looped": False,
+                        "CableDetail": "",
+                        "Symbol": "",
+                    }
+                )
+            continue
+
+        s = int(r["Start"])
+        e = int(r["End"]) if pd.notna(r["End"]) else s
+        if is_blank:
+            records.append(
+                {
+                    "RowID": row_id,
+                    "Start": s,
+                    "End": e,
+                    "Function": "BLANK",
+                    "GroupHeader": "",
+                    "Looped": False,
+                    "CableDetail": "",
+                    "Symbol": "",
+                }
+            )
+            continue
+
+        records.append(
+            {
+                "RowID": row_id,
+                "Start": s,
+                "End": e,
+                "Function": fn_str.replace("\\n", "\n"),
+                "GroupHeader": r["GroupHeader"].replace("\\n", "\n"),
+                "TopCable": r["TopCable"].replace("\\n", "\n"),
+                "Looped": bool(r["Looped"]),
+                "CableDetail": r["CableDetail"],
+                "Symbol": sym_str,
+            }
+        )
+    return pd.DataFrame(records, columns=TERMINAL_COLUMNS)
+
+
+def normalize_alterations_df(alts) -> pd.DataFrame:
+    """Ensure clean string columns for the Alterations table."""
+    if isinstance(alts, pd.DataFrame):
+        df = alts.copy()
+    else:
+        df = pd.DataFrame(alts or [], columns=ALT_COLUMNS)
+    for col in ALT_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+    df = df[ALT_COLUMNS].reset_index(drop=True)
+    for col in ALT_COLUMNS:
+        df[col] = df[col].apply(_clean_str)
+    return df
+
+
+def extract_clean_alterations(alts_df: pd.DataFrame) -> List[Dict[str, str]]:
+    """Return non-empty alteration dictionaries for rendering."""
+    clean_df = normalize_alterations_df(alts_df)
+    records = []
+    for _, r in clean_df.iterrows():
+        rec = {col: r[col] for col in ALT_COLUMNS}
+        if any(rec.values()):
+            records.append(rec)
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Permanent Symbol Library Loader (Strictly GitHub Symbol_Library/ + Uploads)
+# ---------------------------------------------------------------------------
+
+
+def _dir_has_symbol_files(folder_path: str) -> bool:
+    """Return True if folder_path (or a subfolder) contains at least one supported symbol asset."""
+    valid_exts = ALLOWED_SYMBOL_EXTS | {".dxf"}
+    for _, dirnames, filenames in os.walk(folder_path):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for fname in filenames:
+            if fname.startswith("."):
+                continue
+            if os.path.splitext(fname)[1].lower() in valid_exts:
+                return True
+    return False
+
+
+def find_permanent_symbols_dirs(preferred_dir: str = SYMBOLS_DIR) -> List[str]:
+    """Locate permanent symbol folders across Windows & case-sensitive Linux cloud hosts.
+
+    Supports `Symbol_Library`, `symbol_library`, `symbols`, `Symbols`, `Symbol`, `symbol_lib`,
+    or any top-level folder matching common symbol-library names. Prioritizes folders that
+    actually contain symbol assets so an empty `symbols/` folder never shadows `Symbol_Library/`.
+    """
+    candidates: List[str] = []
+    seen_real = set()
+
+    def _add_candidate(path: str):
+        if not path or not os.path.isdir(path):
+            return
+        real = os.path.realpath(path)
+        if real in seen_real:
+            return
+        seen_real.add(real)
+        candidates.append(path)
+
+    _add_candidate(preferred_dir)
+
+    known_norm_names = {
+        "symbollibrary",
+        "symbolslibrary",
+        "symbols",
+        "symbol",
+        "symbollib",
+        "symbolslib",
+    }
+    search_roots = []
+    for root in (BASE_DIR, os.getcwd()):
+        if root and root not in search_roots and os.path.isdir(root):
+            search_roots.append(root)
+
+    for root in search_roots:
+        try:
+            for entry in sorted(os.listdir(root)):
+                if entry.startswith("."):
+                    continue
+                norm = re.sub(r"[^a-z0-9]", "", entry.lower())
+                if norm in known_norm_names or "symbol" in entry.lower():
+                    _add_candidate(os.path.join(root, entry))
+        except OSError:
+            continue
+
+    non_empty = [d for d in candidates if _dir_has_symbol_files(d)]
+    return non_empty if non_empty else candidates
+
+
+def find_permanent_symbols_dir(preferred_dir: str = SYMBOLS_DIR) -> Optional[str]:
+    """Return the primary permanent symbol folder (preferring populated folders like Symbol_Library)."""
+    dirs = find_permanent_symbols_dirs(preferred_dir)
+    return dirs[0] if dirs else None
+
+
+def _symbols_dir_signature(symbols_dir: str) -> Tuple:
+    if not symbols_dir or not os.path.isdir(symbols_dir):
+        return ()
+    sig = []
+    for dirpath, dirnames, filenames in os.walk(symbols_dir):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            full_path = os.path.join(dirpath, fname)
+            if os.path.isfile(full_path):
+                st_info = os.stat(full_path)
+                rel = os.path.relpath(full_path, symbols_dir)
+                sig.append((rel, st_info.st_size, st_info.st_mtime_ns))
+    return tuple(sig)
+
+
+def _trim_symbol_image(img: Image.Image, pad_px: int = 2) -> Image.Image:
+    """Auto-crop blank transparent or white outer margins so symbols fill their CTR slot cleanly."""
+    rgba = img.convert("RGBA")
+    w, h = rgba.size
+    if w <= 4 or h <= 4:
+        return rgba
+
+    # 1. First trim fully transparent outer border
+    alpha = rgba.getchannel("A")
+    alpha_bbox = alpha.getbbox()
+    if alpha_bbox is None:
+        return rgba
+
+    # 2. Also detect non-white ink pixels so white-background PNGs are cropped tightly too
+    #    (interior white fills inside boxes stay untouched — only the outer bounding box is trimmed)
+    r_ch, g_ch, b_ch = rgba.split()[:3]
+    # Build ink mask: pixel is ink if alpha >= 16 AND not near-white (min(R,G,B) < 244)
+    px = rgba.load()
+    x0, y0, x1, y1 = alpha_bbox
+    min_x, min_y = x1, y1
+    max_x, max_y = x0 - 1, y0 - 1
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            r, g, b, a = px[x, y]
+            if a >= 16 and (r < 244 or g < 244 or b < 244):
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+
+    if max_x < min_x or max_y < min_y:
+        # Fallback to alpha bbox if image is purely white/light
+        crop_box = alpha_bbox
+    else:
+        crop_box = (
+            max(0, min_x - pad_px),
+            max(0, min_y - pad_px),
+            min(w, max_x + 1 + pad_px),
+            min(h, max_y + 1 + pad_px),
+        )
+    return rgba.crop(crop_box)
+
+
+def load_permanent_symbols(symbols_dir: Optional[str] = None) -> Dict[str, Image.Image]:
+    """Load all PNG/JPG/WEBP/BMP symbols from Symbol_Library (or any symbols folder) recursively."""
+    if symbols_dir:
+        resolved_dirs = [symbols_dir] if os.path.isdir(symbols_dir) else []
+    else:
+        resolved_dirs = find_permanent_symbols_dirs(SYMBOLS_DIR)
+    if not resolved_dirs:
+        return {}
+
+    dir_sig = tuple((d, _symbols_dir_signature(d)) for d in resolved_dirs)
+    cache = st.session_state.setdefault("_perm_symbols_cache", {})
+    if cache.get("sig") == dir_sig and "data" in cache:
+        return cache["data"]
+
+    loaded: Dict[str, Image.Image] = {}
+    # Load secondary dirs first so primary (e.g. Symbol_Library) wins on filename collisions
+    for dpath in reversed(resolved_dirs):
+        for dirpath, dirnames, filenames in os.walk(dpath):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for fname in sorted(filenames):
+                stem, ext = os.path.splitext(fname)
+                if ext.lower() not in ALLOWED_SYMBOL_EXTS or fname.startswith("."):
+                    continue
+                full_path = os.path.join(dirpath, fname)
+                if not os.path.isfile(full_path):
+                    continue
+                try:
+                    with Image.open(full_path) as img:
+                        loaded[stem.strip().upper()] = _trim_symbol_image(img)
+                except Exception:
+                    continue
+    loaded = dict(sorted(loaded.items()))
+    cache["sig"] = dir_sig
+    cache["data"] = loaded
+    return loaded
+
+
+def load_permanent_dxf_symbols(symbols_dir: Optional[str] = None) -> Dict[str, str]:
+    """Return mapping of UPPERCASE symbol names to .dxf file paths inside permanent symbol folders."""
+    if symbols_dir:
+        resolved_dirs = [symbols_dir] if os.path.isdir(symbols_dir) else []
+    else:
+        resolved_dirs = find_permanent_symbols_dirs(SYMBOLS_DIR)
+    dxf_map: Dict[str, str] = {}
+    if not resolved_dirs:
+        return dxf_map
+
+    for dpath in reversed(resolved_dirs):
+        for dirpath, dirnames, filenames in os.walk(dpath):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for fname in sorted(filenames):
+                stem, ext = os.path.splitext(fname)
+                if ext.lower() == ".dxf" and not fname.startswith("."):
+                    full_path = os.path.join(dirpath, fname)
+                    if os.path.isfile(full_path):
+                        dxf_map[stem.strip().upper()] = full_path
+    return dict(sorted(dxf_map.items()))
+
+
+def _is_dark_background(rgba: Image.Image) -> bool:
+    """Detect dark-mode CAD screenshots (opaque dark border around light lines)."""
+    w, h = rgba.size
+    px = rgba.load()
+    samples = []
+    step_x = max(1, w // 20)
+    step_y = max(1, h // 20)
+    for x in range(0, w, step_x):
+        samples.append(px[x, 0])
+        samples.append(px[x, h - 1])
+    for y in range(0, h, step_y):
+        samples.append(px[0, y])
+        samples.append(px[w - 1, y])
+    opaque = [p for p in samples if p[3] >= 200]
+    if len(opaque) < len(samples) * 0.7:
+        return False
+    dark_cnt = sum(1 for r, g, b, _ in opaque if ((77 * r + 150 * g + 29 * b) >> 8) < 55)
+    return dark_cnt >= len(opaque) * 0.8
+
+
+def _enhance_symbol_ink(img: Image.Image, mode: str = "dark_crisp") -> Image.Image:
+    """Reinforce symbol ink darkness and thin strokes to match crisp A3 vector ARA links & text."""
+    rgba = img.convert("RGBA")
+    if mode == "original":
+        return rgba
+    w, h = rgba.size
+    if w <= 4 or h <= 4:
+        return rgba
+
+    # Normalize dark-mode CAD screenshots (white/light lines on dark background -> black on transparent)
+    if _is_dark_background(rgba):
+        r_c, g_c, b_c, a_c = rgba.split()
+        inv_lut = [255 if v <= 55 else int(round((255 - v) * 255.0 / 200.0)) for v in range(256)]
+        rgba = Image.merge("RGBA", (r_c.point(inv_lut), g_c.point(inv_lut), b_c.point(inv_lut), a_c))
+
+    # Add small transparent margin so stroke reinforcement never clips at image edges
+    margin = max(6, int(round(max(w, h) * 0.035)))
+    padded = Image.new("RGBA", (w + 2 * margin, h + 2 * margin), (255, 255, 255, 0))
+    padded.paste(rgba, (margin, margin))
+    pw, ph = padded.size
+
+    # Extract monochrome ink strength (0..255) handling white-bg, transparent-bg, gray, & colored CAD lines
+    r_ch, g_ch, b_ch, a_ch = padded.split()
+    r_bytes = r_ch.tobytes()
+    g_bytes = g_ch.tobytes()
+    b_bytes = b_ch.tobytes()
+    a_bytes = a_ch.tobytes()
+
+    noise_floor = 16
+    sat_cut = 115 if mode == "dark_crisp" else 95
+    gamma = 0.42 if mode == "dark_crisp" else 0.35
+    span = float(max(1, sat_cut - noise_floor))
+
+    boost_lut = [0] * 256
+    for v in range(256):
+        if v <= noise_floor:
+            boost_lut[v] = 0
+        elif v >= sat_cut:
+            boost_lut[v] = 255
+        else:
+            t = (v - noise_floor) / span
+            boost_lut[v] = min(255, int(round(255.0 * (t ** gamma))))
+
+    ink_arr = bytearray(pw * ph)
+    for i in range(pw * ph):
+        a = a_bytes[i]
+        if a < 14:
+            continue
+        r = r_bytes[i]
+        g = g_bytes[i]
+        b = b_bytes[i]
+        lum = (77 * r + 150 * g + 29 * b) >> 8
+        lum_ink = 255 - lum
+        min_rgb = r if (r <= g and r <= b) else (g if g <= b else b)
+        col_ink = int((255 - min_rgb) * 0.85)
+        raw_ink = lum_ink if lum_ink >= col_ink else col_ink
+        if a < 255:
+            raw_ink = (raw_ink * a) // 255
+        ink_arr[i] = boost_lut[raw_ink]
+
+    ink_mask = Image.frombytes("L", (pw, ph), bytes(ink_arr))
+
+    # Measure existing stroke thickness via 3x3 erosion survival ratio so bold symbols are not over-thickened
+    ink_hist = ink_mask.histogram()
+    ink_pixels = sum(ink_hist[128:])
+    if ink_pixels > 0:
+        eroded = ink_mask.filter(ImageFilter.MinFilter(3))
+        eroded_pixels = sum(eroded.histogram()[128:])
+        survival = eroded_pixels / float(ink_pixels)
+    else:
+        survival = 1.0
+
+    est_stroke = 25.0 if survival >= 0.92 else (2.0 / max(0.08, 1.0 - survival))
+
+    # Match ARA terminal link visual weight (0.8pt on 24pt pin height = ~3.3%)
+    ref_dim = max(h, int(w * 0.5))
+    target_frac = 0.032 if mode == "dark_crisp" else 0.044
+    desired_px = max(2.2, ref_dim * target_frac)
+    extra_px = max(0.0, desired_px - est_stroke)
+
+    if mode == "extra_bold" and est_stroke < 8.5:
+        extra_px = max(extra_px, 2.5)
+    elif mode == "dark_crisp" and est_stroke < 4.5 and ref_dim >= 90:
+        extra_px = max(extra_px, 2.0)
+
+    max_passes = min(8, max(2, int(round(ref_dim / (64.0 if mode == "dark_crisp" else 48.0)))))
+    if ref_dim < 90:
+        if extra_px >= 0.5:
+            ink_mask = ink_mask.resize((pw * 2, ph * 2), Image.Resampling.LANCZOS)
+            ink_mask = ink_mask.filter(ImageFilter.MaxFilter(3))
+            ink_mask = ink_mask.point(
+                lambda v: 0 if v < 26 else (255 if v > 125 else int(255 * ((v - 26) / 99.0) ** 0.6))
+            )
+    else:
+        full_passes = min(max_passes, int(extra_px // 2.0))
+        rem = extra_px - full_passes * 2.0
+        for _ in range(full_passes):
+            ink_mask = ink_mask.filter(ImageFilter.MaxFilter(3))
+        if rem >= 0.5 and full_passes < max_passes:
+            dilated = ink_mask.filter(ImageFilter.MaxFilter(3))
+            blend_alpha = min(1.0, rem / 2.0)
+            ink_mask = Image.blend(ink_mask, dilated, blend_alpha)
+        ink_mask = ink_mask.point(
+            lambda v: 0 if v < 20 else (255 if v > 115 else int(255 * ((v - 20) / 95.0) ** 0.55))
+        )
+
+    # Re-trim cleanly to tight bounding box with 2px margin
+    final_bbox = ink_mask.getbbox()
+    if final_bbox:
+        fx0, fy0, fx1, fy1 = final_bbox
+        ink_mask = ink_mask.crop((
+            max(0, fx0 - 2),
+            max(0, fy0 - 2),
+            min(ink_mask.width, fx1 + 2),
+            min(ink_mask.height, fy1 + 2),
+        ))
+
+    black = Image.new("L", ink_mask.size, 0)
+    return Image.merge("RGBA", (black, black, black, ink_mask))
+
+
+def prepare_symbols_for_render(
+    symbol_library: Dict[str, Image.Image],
+    ink_mode: str = "dark_crisp",
+) -> Dict[str, Image.Image]:
+    """Return ink-enhanced symbol dict (cached in session_state per source fingerprint & mode)."""
+    if not symbol_library or ink_mode == "original":
+        return symbol_library
+    sig = (_symbols_fingerprint(symbol_library), ink_mode)
+    cache = st.session_state.setdefault("_enhanced_symbols_cache", {})
+    if cache.get("sig") == sig and "data" in cache:
+        return cache["data"]
+    enhanced = {k: _enhance_symbol_ink(img, mode=ink_mode) for k, img in symbol_library.items()}
+    cache["sig"] = sig
+    cache["data"] = enhanced
+    return enhanced
+
+
+def get_combined_symbols() -> Dict[str, Image.Image]:
+    """Load strictly permanent Symbol_Library/ (or symbols/) files merged with session uploads."""
+    combined = dict(load_permanent_symbols())
+    combined.update(st.session_state.get("symbols", {}))
+    return combined
+
+
+def get_custom_symbol_keys() -> List[str]:
+    """Return keys of user-supplied symbols only (Symbol_Library/ + session uploads + .dxf files)."""
+    keys = set(load_permanent_symbols().keys())
+    keys |= set(st.session_state.get("symbols", {}).keys())
+    keys |= set(load_permanent_dxf_symbols().keys())
+    return sorted(k.upper() for k in keys)
+
+
+# ---------------------------------------------------------------------------
+# Built-in MRDL CTR-3 Sample Dataset (Rows A to G — Terminals 1 to 30 only)
+# ---------------------------------------------------------------------------
+def get_sample_mrdl_data() -> Tuple[Dict[str, str], pd.DataFrame, List[Dict[str, str]]]:
+    """Return metadata, terminal DataFrame (pins 1-30), and sample alterations."""
+    meta = dict(DEFAULT_META)
+
+    def tlbi_row(row_id: str, tppr_lbl: str, line_hdr: str, asr_lbl: str, cable_line: str, top_sample: str = ""):
+        cable = f'1X30C TO TLBI CUP BOARD "{cable_line}"'
+        gh = f"BLOCK LINE\n{line_hdr}"
+        return [
+            (row_id, 1, 2, tppr_lbl, "", top_sample, False, cable, ""),
+            (row_id, 3, 4, "B60V", gh, top_sample, True, cable, ""),
+            (row_id, 5, 6, "N60V", gh, top_sample, True, cable, ""),
+            (row_id, 7, 8, "1R", "", "", False, cable, ""),
+            (row_id, 9, 10, "B/N 24V", "", "", False, cable, ""),
+            (row_id, 11, 12, asr_lbl, "", "", False, cable, ""),
+            (row_id, 13, 14, "BLOCK LOCAL\nB/N 24V", "", "", False, cable, ""),
+            (row_id, 15, 16, "BUZZER", "", "", False, cable, ""),
+            (row_id, 17, 17, "B24", "", "", False, cable, ""),
+            (row_id, 18, 18, "TCFR", "", "", False, cable, ""),
+            (row_id, 19, 20, "2R", "", "", False, cable, ""),
+            (row_id, 21, 22, "SP", "", "", False, cable, ""),
+            (row_id, 23, 24, "2R\nCRS PRO", "", "", False, cable, ""),
+            (row_id, 25, 30, "SP", "", "", False, cable, ""),
+        ]
+
+    def dlbi_row(row_id: str, cable_target: str):
+        cable = f'1X30C TO DLBI "{cable_target}"'
+        return [
+            (row_id, 1, 2, "B24V", "", "", True, cable, ""),
+            (row_id, 3, 4, "N24V", "", "", True, cable, ""),
+            (row_id, 5, 6, "B18V", "", "", True, cable, ""),
+            (row_id, 7, 8, "N18V", "", "", True, cable, ""),
+            (row_id, 9, 10, "B12V", "", "", True, cable, ""),
+            (row_id, 11, 12, "N12V", "", "", True, cable, ""),
+            (row_id, 13, 14, "B/N 3V", "", "", False, cable, ""),
+            (row_id, 15, 16, "TOL\nCONTACT", "", "", False, cable, ""),
+            (row_id, 17, 18, "DOOR\nCOIL", "", "", False, cable, ""),
+            (row_id, 19, 20, "PR R1", "", "", False, cable, ""),
+            (row_id, 21, 30, "SP", "", "", False, cable, ""),
+        ]
+
+    records = []
+    records.extend(tlbi_row("A", "1\nTPPR", "MRDL-BDPK 3RD LINE", "46\nASR", "MRDL-BDPK 3rd LINE", top_sample="1X12C FROM MDF (TOP)"))
+    records.extend(tlbi_row("B", "SP", "MRDL-BDPK 4TH LINE", "ASR", "MRDL-BDPK 4th LINE"))
+    records.extend(tlbi_row("C", "6\nTPPR", "MRDL-HND 3RD LINE", "41\nASR", "MRDL-HND 3rd LINE"))
+    records.extend(tlbi_row("D", "2\nTPPR", "MRDL-HND 4TH LINE", "45\nASR", "MRDL-HND 4th LINE"))
+    records.extend(tlbi_row("E", "5\nTPPR", "MRDL-TSM LINE", "44\nASR", "MRDL-TSM LINE"))
+    records.extend(dlbi_row("F", "MRDL-HND"))
+    records.extend(dlbi_row("G", "MRDL-BDPK"))
+
+    df = normalize_editor_df(pd.DataFrame(records, columns=TERMINAL_COLUMNS))
+    alterations = []
+    return meta, df, alterations
+
+
+# ---------------------------------------------------------------------------
+# Excel Template & Edited Workbook Exporter
+# ---------------------------------------------------------------------------
+def build_excel_workbook_bytes(
+    sheets: List[Tuple[Dict[str, str], pd.DataFrame]],
+    alterations: Optional[List[Dict[str, str]]] = None,
+    symbol_keys: Optional[List[str]] = None,
+) -> bytes:
+    """Build a styled multi-sheet CTR .xlsx workbook from sheets + alterations."""
+    alterations = alterations or []
+    clean_symbol_keys = sorted({str(k).strip().upper() for k in (symbol_keys or []) if str(k).strip()})
+
+    wb = openpyxl.Workbook()
+    # Remove default sheet; we create named tabs for each CTR sheet
+    wb.remove(wb.active)
+
+    navy_fill = PatternFill("solid", fgColor="1E3A5F")
+    slate_fill = PatternFill("solid", fgColor="334E68")
+    meta_key_fill = PatternFill("solid", fgColor="EBF1F5")
+    zebra_fill = PatternFill("solid", fgColor="F7FAFC")
+    white_fill = PatternFill("solid", fgColor="FFFFFF")
+    accent_fill = PatternFill("solid", fgColor="FEF3C7")
+
+    thin_side = Side(style="thin", color="CBD5E1")
+    med_bottom = Side(style="medium", color="1E3A5F")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    header_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=med_bottom)
+
+    white_bold = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    key_font = Font(name="Calibri", size=10, bold=True, color="1E293B")
+    val_font = Font(name="Calibri", size=10, color="0F172A")
+    title_font = Font(name="Calibri", size=12, bold=True, color="FFFFFF")
+
+    # Use direct inline list validation whenever <= 250 chars (spaces are valid in Excel lists
+    # and inline lists work reliably across Desktop Excel, Mobile Excel, WPS, LibreOffice & Google Sheets).
+    # For very large libraries (> 250 chars), fall back to a hidden SymbolList sheet + Defined Name.
+    sym_formula = None
+    use_named_range = False
+    if clean_symbol_keys:
+        joined = ",".join(s.replace('"', "") for s in clean_symbol_keys)
+        if len(joined) <= 250 and not any("," in s for s in clean_symbol_keys):
+            sym_formula = f'"{joined}"'
+        else:
+            sym_formula = "=CTR_SYMBOLS"
+            use_named_range = True
+
+    used_names = set()
+    for s_idx, (meta, raw_df) in enumerate(sheets):
+        df = _group_and_sort_df(sanitize_for_render(raw_df))
+        raw_tab = f"Sheet_{meta.get('SHEET', f'{s_idx + 1:03d}')}"
+        safe_tab = re.sub(r"[\[\]:*?/\\]+", "_", raw_tab)[:28] or f"Sheet_{s_idx + 1:03d}"
+        if safe_tab in used_names:
+            safe_tab = f"{safe_tab[:24]}_{s_idx + 1}"
+        used_names.add(safe_tab)
+
+        ws = wb.create_sheet(safe_tab)
+        ws.views.sheetView[0].showGridLines = True
+
+        ws.merge_cells("A1:I1")
+        ws["A1"] = "CTR GENERATOR PRO — DRAWING SHEET INPUT (Duplicate this tab for additional A3 sheets)"
+        ws["A1"].font = title_font
+        ws["A1"].fill = navy_fill
+        ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws.row_dimensions[1].height = 24
+
+        pins_int = int(meta.get("PINS_PER_ROW", 36) or 36)
+        meta_order = [
+            ("HEADING", meta.get("HEADING", ""), "Top-center drawing heading (e.g., CTR-3 CONT....)"),
+            ("RAILWAY", meta.get("RAILWAY", "E.Co.R."), "Railway Zone (e.g., E.Co.R.)"),
+            ("DIVISION", meta.get("DIVISION", "DIV-KUR"), "Division code (e.g., DIV-KUR)"),
+            ("STATION", meta.get("STATION", ""), "Station full name (e.g., MERAMANDALI)"),
+            ("LOCATION", meta.get("LOCATION", ""), "Location / Rack ID (e.g., RELAY ROOM CTR-3)"),
+            ("TITLE", meta.get("TITLE", ""), "Drawing title (e.g., CABLE LAYOUT & TERMINATION DETAILS)"),
+            ("SIP_REF", meta.get("SIP_REF", ""), "SIP & PCSTE reference printed above bottom-right border"),
+            ("DRG_NO", meta.get("DRG_NO", ""), "Drawing number (e.g., OD.ECOR.KUR.MRDL.01)"),
+            ("DRG_SUB", meta.get("DRG_SUB", "OD"), "Drawing sub-code below Drg No (e.g., OD)"),
+            ("SHEET", meta.get("SHEET", ""), "Sheet number (e.g., 005)"),
+            ("PREPARED_BY", meta.get("PREPARED_BY", ""), "Prepared by / Agency name"),
+            ("DRAWN_BY", meta.get("DRAWN_BY", ""), "Drawn by (leave blank for manual signature)"),
+            ("CHECKED_1", meta.get("CHECKED_1", ""), "Checked by - Left designation"),
+            ("CHECKED_2", meta.get("CHECKED_2", ""), "Checked by - Right designation"),
+            ("APPROVED_BY", meta.get("APPROVED_BY", ""), "Approved by designation"),
+            ("PINS_PER_ROW", pins_int, "Max rack width scale (e.g. 36). Only entered terminals are drawn!"),
+        ]
+
+        for idx, (k, v, note) in enumerate(meta_order, start=2):
+            ws.cell(row=idx, column=1, value=k)
+            ws.merge_cells(start_row=idx, start_column=2, end_row=idx, end_column=6)
+            ws.cell(row=idx, column=2, value=v)
+            ws.merge_cells(start_row=idx, start_column=7, end_row=idx, end_column=9)
+            ws.cell(row=idx, column=7, value=note)
+
+            c_k = ws.cell(row=idx, column=1)
+            c_k.font = key_font
+            c_k.fill = meta_key_fill
+            c_k.alignment = Alignment(horizontal="left", vertical="center")
+            c_k.border = cell_border
+
+            for col_i in range(2, 7):
+                c_v = ws.cell(row=idx, column=col_i)
+                c_v.font = val_font
+                c_v.fill = white_fill
+                c_v.alignment = Alignment(horizontal="left", vertical="center")
+                c_v.border = cell_border
+
+            for col_i in range(7, 10):
+                c_n = ws.cell(row=idx, column=col_i)
+                c_n.font = Font(name="Calibri", size=9, italic=True, color="64748B")
+                c_n.fill = zebra_fill
+                c_n.alignment = Alignment(horizontal="left", vertical="center")
+                c_n.border = cell_border
+            ws.row_dimensions[idx].height = 19
+
+        ws.row_dimensions[18].height = 10
+
+        header_row = 19
+        ws.row_dimensions[header_row].height = 24
+        for col_i, h in enumerate(TERMINAL_COLUMNS, start=1):
+            cell = ws.cell(row=header_row, column=col_i, value=h)
+            cell.font = white_bold
+            cell.fill = slate_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = header_border
+
+        for r_offset, (_, r) in enumerate(df.iterrows()):
+            r_idx = header_row + 1 + r_offset
+            s_out = int(r["Start"]) if (pd.notna(r["Start"]) and int(r["Start"]) > 0) else None
+            e_out = int(r["End"]) if (pd.notna(r["End"]) and int(r["End"]) > 0) else None
+            row_vals = [
+                r["RowID"],
+                s_out,
+                e_out,
+                r["Function"],
+                r["GroupHeader"],
+                r["TopCable"],
+                "Y" if r["Looped"] else "N",
+                r["CableDetail"],
+                r["Symbol"],
+            ]
+            fill = zebra_fill if r_offset % 2 == 1 else white_fill
+            for col_i, val in enumerate(row_vals, start=1):
+                c = ws.cell(row=r_idx, column=col_i, value=val)
+                c.font = key_font if col_i == 1 else val_font
+                c.fill = accent_fill if (col_i == 7 and val == "Y") else fill
+                c.border = cell_border
+                if col_i in (1, 2, 3, 7, 9):
+                    c.alignment = Alignment(horizontal="center", vertical="center")
+                else:
+                    c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            ws.row_dimensions[r_idx].height = (
+                26 if ("\n" in str(r["Function"]) or "\n" in str(r["GroupHeader"]) or "\n" in str(r["TopCable"])) else 19
+            )
+
+        dv_loop = DataValidation(type="list", formula1='"Y,N"', allow_blank=True, showDropDown=False)
+        ws.add_data_validation(dv_loop)
+        dv_loop.add(f"G{header_row + 1}:G500")
+
+        dv_pin = DataValidation(type="whole", operator="between", formula1="1", formula2="99", allow_blank=True)
+        ws.add_data_validation(dv_pin)
+        dv_pin.add(f"B{header_row + 1}:C500")
+
+        if sym_formula:
+            dv_sym = DataValidation(type="list", formula1=sym_formula, allow_blank=True, showDropDown=False)
+            dv_sym.errorStyle = "information"
+            ws.add_data_validation(dv_sym)
+            dv_sym.add(f"I{header_row + 1}:I500")
+
+        ws.auto_filter.ref = f"A{header_row}:I{max(header_row + 1, header_row + len(df))}"
+        ws.freeze_panes = f"A{header_row + 1}"
+
+        for col_i, width in {1: 14, 2: 8, 3: 8, 4: 22, 5: 25, 6: 26, 7: 9, 8: 44, 9: 16}.items():
+            ws.column_dimensions[openpyxl.utils.get_column_letter(col_i)].width = width
+
+    # ---------------- TAB: Alterations ----------------
+    ws_alt = wb.create_sheet("Alterations")
+    ws_alt.merge_cells("A1:D1")
+    ws_alt["A1"] = "ALTERATION LOG (Printed inside the left-most ALTERATION column on every A3 sheet)"
+    ws_alt["A1"].font = title_font
+    ws_alt["A1"].fill = navy_fill
+    ws_alt["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws_alt.row_dimensions[1].height = 24
+
+    ws_alt.row_dimensions[2].height = 22
+    for col_i, h in enumerate(ALT_COLUMNS, start=1):
+        c = ws_alt.cell(row=2, column=col_i, value=h)
+        c.font = white_bold
+        c.fill = slate_fill
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        c.border = header_border
+
+    total_alt_rows = max(10, len(alterations) + 4)
+    for idx_a in range(total_alt_rows):
+        r_idx = 3 + idx_a
+        ws_alt.row_dimensions[r_idx].height = 20
+        rec = alterations[idx_a] if idx_a < len(alterations) else {}
+        for col_i, col_name in enumerate(ALT_COLUMNS, start=1):
+            c = ws_alt.cell(row=r_idx, column=col_i, value=rec.get(col_name, ""))
+            c.font = val_font
+            c.fill = zebra_fill if r_idx % 2 == 0 else white_fill
+            c.border = cell_border
+            c.alignment = Alignment(
+                horizontal="center" if col_i != 3 else "left", vertical="center", wrap_text=True
+            )
+
+    for col_i, width in {1: 12, 2: 16, 3: 54, 4: 18}.items():
+        ws_alt.column_dimensions[openpyxl.utils.get_column_letter(col_i)].width = width
+
+    # ---------------- TAB: Instructions ----------------
+    ws_ins = wb.create_sheet("Instructions")
+    ws_ins.merge_cells("A1:B1")
+    ws_ins["A1"] = "CTR GENERATOR PRO — EXCEL INPUT, SYMBOL & CAD EXPORT GUIDE"
+    ws_ins["A1"].font = title_font
+    ws_ins["A1"].fill = navy_fill
+    ws_ins["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws_ins.row_dimensions[1].height = 24
+
+    guide_rows = [
+        ("1. Dynamic Terminals (No Extra Pins)", "ONLY terminals entered in this sheet are drawn. If pins 1–30 are listed and 31–36 are omitted, pins 31–36 will NOT appear."),
+        ("2. Special Symbols (No Grouping Bracket)", "Enter the symbol name in Column H (Symbol), e.g., CHARGER, CHOKE, FUSE. When a symbol spans 2+ positions (like 27–28), a single clean symbol is drawn across those positions with NO top grouping bracket."),
+        ("3. Permanent Symbol Library", "Store reusable PNG/JPG symbols inside the 'Symbol_Library/' (or 'symbols/') folder next to app.py in your GitHub repo."),
+        ("4. CAD Export (.DXF & .DWG)", "Export layered A3 vector CAD drawings (.dxf for AutoCAD/LibreCAD, and direct .dwg when ODA File Converter or LibreDWG dxf2dwg is installed)."),
+        ("5. Multiple A3 Sheets", "Each worksheet tab (except 'Alterations' and 'Instructions') becomes one A3 Landscape sheet."),
+        ("6. Single Terminals", "For a single pin (e.g., Pin 17 = B24), put the same number in Start and End (or leave End blank). Its label prints vertically above the pin."),
+        ("7. Multi-line Labels", "Press Alt+Enter inside a cell (or type \\n) to stack text on 2 lines (e.g., '1' over 'TPPR')."),
+        ("8. Looped / Shorted Pairs", "Select 'Y' in Column F (Looped) for shorted power pairs (e.g., B60V, N60V) to draw the horizontal jumper bar."),
+        ("9. Blank Row / Terminal Gaps", "Leave a whole row empty by setting RowID = BLANK_1 (or Row letter C) with blank Start/End and Function = BLANK. Leave a blank gap on specific pins (e.g. 25–26) by setting Start=25, End=26, Function=BLANK."),
+    ]
+    for idx, (topic, desc) in enumerate(guide_rows, start=2):
+        c1 = ws_ins.cell(row=idx, column=1, value=topic)
+        c2 = ws_ins.cell(row=idx, column=2, value=desc)
+        c1.font = key_font
+        c1.fill = meta_key_fill
+        c1.border = cell_border
+        c1.alignment = Alignment(horizontal="left", vertical="center")
+        c2.font = val_font
+        c2.fill = white_fill
+        c2.border = cell_border
+        c2.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        ws_ins.row_dimensions[idx].height = 34
+
+    ws_ins.column_dimensions["A"].width = 32
+    ws_ins.column_dimensions["B"].width = 96
+
+    if use_named_range and clean_symbol_keys:
+        ws_sym = wb.create_sheet("SymbolList")
+        for idx_s, s_val in enumerate(clean_symbol_keys, start=1):
+            ws_sym.cell(row=idx_s, column=1, value=s_val)
+        ws_sym.sheet_state = "hidden"
+        wb.defined_names.add(
+            DefinedName("CTR_SYMBOLS", attr_text=f"'SymbolList'!$A$1:$A${len(clean_symbol_keys)}")
+        )
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def create_excel_template(symbol_keys: Optional[List[str]] = None) -> bytes:
+    """Generate the default pre-filled MRDL CTR-3 Excel template."""
+    meta, df, alts = get_sample_mrdl_data()
+    return build_excel_workbook_bytes([(meta, df)], alterations=alts, symbol_keys=symbol_keys)
+
+
+# ---------------------------------------------------------------------------
+# Input Parsers (Excel .xlsx & Legacy Text .txt)
+# ---------------------------------------------------------------------------
+def parse_ctr_excel(
+    file_obj, filename: str = "Workbook.xlsx"
+) -> Tuple[List[Tuple[Dict[str, str], pd.DataFrame]], List[Dict[str, str]]]:
+    """Parse worksheets in an Excel workbook into (sheets, alterations)."""
+    xls = pd.ExcelFile(file_obj, engine="openpyxl")
+    sheets_out: List[Tuple[Dict[str, str], pd.DataFrame]] = []
+    alterations_out: List[Dict[str, str]] = []
+
+    col_aliases = {
+        "rowid": "RowID",
+        "row": "RowID",
+        "start": "Start",
+        "startterm": "Start",
+        "end": "End",
+        "endterm": "End",
+        "function": "Function",
+        "circuit": "Function",
+        "circuitfunction": "Function",
+        "groupheader": "GroupHeader",
+        "superheader": "GroupHeader",
+        "group": "GroupHeader",
+        "topcable": "TopCable",
+        "cableabove": "TopCable",
+        "abovecable": "TopCable",
+        "uppercable": "TopCable",
+        "looped": "Looped",
+        "loop": "Looped",
+        "link": "Looped",
+        "cabledetail": "CableDetail",
+        "cable": "CableDetail",
+        "symbol": "Symbol",
+        "specialsymbol": "Symbol",
+        "symbolname": "Symbol",
+    }
+
+    sheet_counter = 0
+    for sheet_name in xls.sheet_names:
+        norm_tab = sheet_name.strip().upper()
+        if norm_tab in IGNORED_EXCEL_SHEETS:
+            continue
+
+        raw_df = pd.read_excel(xls, sheet_name=sheet_name, header=None, dtype=object)
+
+        if norm_tab in {"ALTERATION", "ALTERATIONS"}:
+            alt_hdr_idx = None
+            alt_map = {}
+            for idx, row in raw_df.iterrows():
+                vals = [re.sub(r"[^a-z0-9]", "", str(v).lower()) if pd.notna(v) else "" for v in row]
+                if "altno" in vals or "particulars" in vals:
+                    alt_hdr_idx = idx
+                    for ci, v in enumerate(vals):
+                        if v in {"altno", "alt", "no"}:
+                            alt_map["AltNo"] = ci
+                        elif v == "date":
+                            alt_map["Date"] = ci
+                        elif "particular" in v or "desc" in v:
+                            alt_map["Particulars"] = ci
+                        elif "sign" in v:
+                            alt_map["Sign"] = ci
+                    break
+            if alt_hdr_idx is not None:
+                for idx in range(alt_hdr_idx + 1, len(raw_df)):
+                    row = raw_df.iloc[idx]
+                    if row.isna().all():
+                        continue
+
+                    def a_cell(k: str) -> str:
+                        ci = alt_map.get(k)
+                        if ci is None or ci >= len(row) or pd.isna(row.iloc[ci]):
+                            return ""
+                        return str(row.iloc[ci]).strip()
+
+                    rec = {k: a_cell(k) for k in ALT_COLUMNS}
+                    if any(rec.values()):
+                        alterations_out.append(rec)
+            continue
+
+        sheet_counter += 1
+        metadata = dict(DEFAULT_META)
+        metadata["SHEET"] = f"{sheet_counter:03d}"
+        metadata["FILENAME"] = f"{filename} [{sheet_name}]"
+
+        header_row_idx = None
+        col_map = {}
+
+        for idx, row in raw_df.iterrows():
+            first_cell = str(row.iloc[0]).strip() if pd.notna(row.iloc[0]) else ""
+            norm_first = re.sub(r"[^a-z0-9]", "", first_cell.lower())
+
+            if norm_first in {"rowid", "row"}:
+                header_row_idx = idx
+                for col_i, val in enumerate(row):
+                    norm_col = re.sub(r"[^a-z0-9]", "", str(val).lower()) if pd.notna(val) else ""
+                    if norm_col in col_aliases:
+                        col_map[col_aliases[norm_col]] = col_i
+                break
+
+            meta_key = first_cell.rstrip(":").upper().replace(" ", "_")
+            if meta_key in META_KEYS:
+                val = str(row.iloc[1]).strip() if len(row) > 1 and pd.notna(row.iloc[1]) else ""
+                if meta_key == "SIP":
+                    metadata["SIP_REF"] = val
+                elif meta_key == "PINS_PER_ROW":
+                    num = pd.to_numeric(val, errors="coerce")
+                    metadata["PINS_PER_ROW"] = str(int(num)) if pd.notna(num) else "36"
+                else:
+                    metadata[meta_key] = val
+
+        rows = []
+        if header_row_idx is not None:
+            last_row_id = ""
+            used_blank_rids: List[str] = []
+            for idx in range(header_row_idx + 1, len(raw_df)):
+                row = raw_df.iloc[idx]
+                if row.isna().all():
+                    continue
+
+                def get_cell(field: str) -> str:
+                    c_idx = col_map.get(field)
+                    if c_idx is None or c_idx >= len(row) or pd.isna(row.iloc[c_idx]):
+                        return ""
+                    return str(row.iloc[c_idx]).strip().replace("\\n", "\n")
+
+                raw_rid = get_cell("RowID")
+                func_clean = get_cell("Function")
+                group_hdr = get_cell("GroupHeader")
+                top_cable = get_cell("TopCable")
+                looped_flag = get_cell("Looped").upper() in {"Y", "YES", "TRUE", "1"}
+                cable_raw = get_cell("CableDetail")
+                symbol_clean = get_cell("Symbol").upper()
+                start_val = pd.to_numeric(get_cell("Start"), errors="coerce")
+                end_val = pd.to_numeric(get_cell("End"), errors="coerce")
+
+                if pd.isna(start_val):
+                    is_blank_row = (
+                        _is_blank_row_id(raw_rid)
+                        or func_clean.strip().upper() in BLANK_KEYWORDS
+                        or symbol_clean in BLANK_KEYWORDS
+                    )
+                    if not is_blank_row:
+                        continue
+                    if not raw_rid or (_is_blank_row_id(raw_rid) and raw_rid.upper() in {u.upper() for u in used_blank_rids}):
+                        row_id = _next_blank_row_id(used_blank_rids)
+                    else:
+                        row_id = raw_rid
+                    if _is_blank_row_id(row_id):
+                        used_blank_rids.append(row_id)
+                    rows.append(
+                        {
+                            "RowID": row_id,
+                            "Start": pd.NA,
+                            "End": pd.NA,
+                            "Function": "BLANK",
+                            "GroupHeader": "",
+                            "TopCable": "",
+                            "Looped": False,
+                            "CableDetail": "",
+                            "Symbol": "",
+                        }
+                    )
+                    continue
+
+                row_id = raw_rid or last_row_id
+                if raw_rid and not _is_blank_row_id(raw_rid):
+                    last_row_id = raw_rid
+                elif not last_row_id and not _is_blank_row_id(row_id):
+                    last_row_id = row_id
+
+                start_term = int(start_val)
+                end_term = int(end_val) if pd.notna(end_val) else start_term
+
+                if cable_raw.upper() in SPECIAL_KEYWORDS:
+                    if not func_clean:
+                        func_clean = cable_raw.upper()
+                    cable_clean = ""
+                else:
+                    cable_clean = cable_raw
+
+                rows.append(
+                    {
+                        "RowID": row_id,
+                        "Start": start_term,
+                        "End": end_term,
+                        "Function": func_clean,
+                        "GroupHeader": group_hdr,
+                        "TopCable": top_cable,
+                        "Looped": looped_flag,
+                        "CableDetail": cable_clean,
+                        "Symbol": symbol_clean,
+                    }
+                )
+
+        df = normalize_editor_df(pd.DataFrame(rows, columns=TERMINAL_COLUMNS))
+        sheets_out.append((metadata, df))
+
+    return sheets_out, alterations_out
+
+
+def parse_ctr_text(content: str, filename: str = "Sheet.txt") -> Tuple[Dict[str, str], pd.DataFrame]:
+    """Legacy parser for plain-text (.txt) CTR input files."""
+    metadata = dict(DEFAULT_META)
+    metadata["FILENAME"] = filename
+    rows = []
+
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+
+        header_match = re.match(r"^([A-Z0-9_ ]+)\s*:\s*(.*)$", line, re.IGNORECASE)
+        if header_match:
+            key = header_match.group(1).strip().upper().replace(" ", "_")
+            if key in META_KEYS:
+                val = header_match.group(2).strip()
+                if key == "SIP":
+                    metadata["SIP_REF"] = val
+                else:
+                    metadata[key] = val
+                continue
+
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            continue
+
+        row_id = parts[0]
+        func_raw = parts[1]
+        cable_raw = parts[2] if len(parts) >= 3 else ""
+        symbol_raw = parts[3].upper() if len(parts) >= 4 else ""
+
+        start_term, end_term = 0, 0
+        range_match = re.search(r"\[\s*(\d+)\s*(?:to|-)\s*(\d+)\s*\]", func_raw, re.IGNORECASE)
+        single_match = re.search(r"\[\s*(\d+)\s*\]", func_raw)
+
+        if range_match:
+            start_term = int(range_match.group(1))
+            end_term = int(range_match.group(2))
+            func_clean = re.sub(r"\[\s*\d+\s*(?:to|-)\s*\d+\s*\]", "", func_raw, flags=re.IGNORECASE).strip()
+        elif single_match:
+            start_term = int(single_match.group(1))
+            end_term = start_term
+            func_clean = re.sub(r"\[\s*\d+\s*\]", "", func_raw).strip()
+        else:
+            func_clean = func_raw
+
+        if cable_raw.upper() in SPECIAL_KEYWORDS:
+            if not func_clean:
+                func_clean = cable_raw.upper()
+            cable_clean = ""
+        else:
+            cable_clean = cable_raw
+
+        if start_term == 0 and (_is_blank_row_id(row_id) or func_clean.strip().upper() in BLANK_KEYWORDS):
+            rows.append(
+                {
+                    "RowID": row_id if row_id else "BLANK",
+                    "Start": pd.NA,
+                    "End": pd.NA,
+                    "Function": "BLANK",
+                    "GroupHeader": "",
+                    "Looped": False,
+                    "CableDetail": "",
+                    "Symbol": "",
+                }
+            )
+            continue
+
+        rows.append(
+            {
+                "RowID": row_id,
+                "Start": start_term,
+                "End": end_term,
+                "Function": func_clean.replace("\\n", "\n"),
+                "GroupHeader": "",
+                "TopCable": "",
+                "Looped": False,
+                "CableDetail": cable_clean,
+                "Symbol": symbol_raw,
+            }
+        )
+
+    df = normalize_editor_df(pd.DataFrame(rows, columns=TERMINAL_COLUMNS))
+    return metadata, df
+
+
+def parse_uploaded_batch(
+    uploaded_files,
+) -> Tuple[List[Tuple[Dict[str, str], pd.DataFrame]], List[Dict[str, str]]]:
+    """Parse a list of Streamlit UploadedFile objects without mutating their stream offsets."""
+    parsed_sheets: List[Tuple[Dict[str, str], pd.DataFrame]] = []
+    parsed_alts: List[Dict[str, str]] = []
+
+    for uf in uploaded_files:
+        raw_bytes = uf.getvalue()
+        fname = uf.name.lower()
+        if fname.endswith(".xlsx"):
+            s_list, a_list = parse_ctr_excel(io.BytesIO(raw_bytes), filename=uf.name)
+            parsed_sheets.extend(s_list)
+            parsed_alts.extend(a_list)
+        elif fname.endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                for name in sorted(zf.namelist()):
+                    if name.lower().endswith(".txt") and not name.startswith("__MACOSX"):
+                        text = zf.read(name).decode("utf-8", errors="replace")
+                        parsed_sheets.append(parse_ctr_text(text, filename=os.path.basename(name)))
+        else:
+            text = raw_bytes.decode("utf-8", errors="replace")
+            parsed_sheets.append(parse_ctr_text(text, filename=uf.name))
+
+    return parsed_sheets, parsed_alts
+
+
+def compute_upload_signature(uploaded_files) -> Tuple[Tuple[str, int, str], ...]:
+    """Compute a stable content fingerprint for uploaded files so edits are never overwritten on rerun."""
+    sig = []
+    for uf in uploaded_files:
+        data = uf.getvalue()
+        sig.append((uf.name, len(data), hashlib.md5(data).hexdigest()))
+    return tuple(sig)
+
+
+# ---------------------------------------------------------------------------
+# Sequence & Symbol Validator (Per RowID)
+# ---------------------------------------------------------------------------
+def validate_sequence(
+    df: pd.DataFrame,
+    pins_per_row: int = 36,
+    symbol_library: Optional[Dict[str, Image.Image]] = None,
+    extra_symbol_keys: Optional[List[str]] = None,
+) -> List[str]:
+    """Validate terminal ranges per RowID and flag missing symbols referenced in Excel."""
+    clean_df = sanitize_for_render(df)
+    warnings = []
+    if clean_df.empty:
+        return ["No valid terminal rows found (check RowID and Start terminal numbers)."]
+
+    avail_syms = {k.upper() for k in (symbol_library or {}).keys()}
+    if extra_symbol_keys:
+        avail_syms |= {str(k).strip().upper() for k in extra_symbol_keys if str(k).strip()}
+
+    for row_id, grp in clean_df.groupby("RowID", sort=False):
+        valid_ranges = []
+        for idx, row in grp.iterrows():
+            s = int(row["Start"])
+            e = int(row["End"])
+            func_lbl = str(row.get("Function", "")).replace("\n", " ").strip() or f"Entry {idx + 1}"
+            sym_name = str(row.get("Symbol", "")).strip().upper()
+            is_blank = _is_blank_entry(row_id, s, e, func_lbl, sym_name)
+
+            # Whole-row blank placeholder (Start=0, End=0): intentional vertical blank space
+            if is_blank and s <= 0:
+                continue
+
+            if sym_name and sym_name not in BLANK_KEYWORDS:
+                stem = os.path.splitext(sym_name)[0]
+                slash_norm = re.sub(r"\s+", " ", stem.replace("/", "-")).strip()
+                if sym_name not in avail_syms and stem not in avail_syms and slash_norm not in avail_syms:
+                    warnings.append(
+                        f"Row {row_id} [{s}–{e}]: Symbol '{sym_name}' not found in 'Symbol_Library/' folder or Symbol Repository tab."
+                    )
+
+            if s <= 0 or e <= 0:
+                warnings.append(f"Row {row_id} ({func_lbl}): Missing or invalid terminal number (Start={s}, End={e}).")
+                continue
+            if e < s:
+                warnings.append(f"Row {row_id} ({func_lbl}): End terminal ({e}) is less than Start terminal ({s}).")
+                continue
+            if e > pins_per_row:
+                warnings.append(f"Row {row_id} ({func_lbl}): Terminal {e} exceeds PINS_PER_ROW ({pins_per_row}).")
+                continue
+            valid_ranges.append((s, e, func_lbl))
+
+        valid_ranges.sort(key=lambda x: x[0])
+        for i in range(1, len(valid_ranges)):
+            prev_s, prev_e, prev_f = valid_ranges[i - 1]
+            curr_s, curr_e, curr_f = valid_ranges[i]
+            if curr_s <= prev_e:
+                warnings.append(
+                    f"Row {row_id}: Overlap between [{prev_s}–{prev_e}] ({prev_f}) and [{curr_s}–{curr_e}] ({curr_f})."
+                )
+            elif curr_s > prev_e + 1:
+                m_s, m_e = prev_e + 1, curr_s - 1
+                if m_s == m_e:
+                    warnings.append(
+                        f"Row {row_id}: Sequence gap — terminal {m_s} omitted between ({prev_f}) and ({curr_f})."
+                    )
+                else:
+                    warnings.append(
+                        f"Row {row_id}: Sequence gap — terminals {m_s}–{m_e} omitted between ({prev_f}) and ({curr_f})."
+                    )
+
+    return warnings
+
+
+# ---------------------------------------------------------------------------
+# Symbol Resolution Helpers (Shared by PDF & CAD Engines)
+# ---------------------------------------------------------------------------
+def resolve_symbol_key(
+    symbol_col_val: str,
+    func_text: str,
+    available_keys: List[str],
+    auto_match_keys: Optional[List[str]] = None,
+) -> Optional[str]:
+    """Return matched symbol key from explicit Excel Symbol column or whole-word Function keyword.
+
+    - Explicit values in the Symbol column match any key in `available_keys`.
+    - Implicit matching inside Function scans `auto_match_keys` using whole-word boundaries
+      and >= 3 characters so short filenames (e.g., 'R.png') never alter existing labels.
+    """
+    if not available_keys:
+        return None
+    upper_map = {k.upper(): k for k in available_keys}
+
+    sym_key = str(symbol_col_val or "").strip().upper()
+    if sym_key:
+        if sym_key in upper_map:
+            return upper_map[sym_key]
+        stem = os.path.splitext(sym_key)[0]
+        if stem in upper_map:
+            return upper_map[stem]
+        slash_norm = re.sub(r"\s+", " ", stem.replace("/", "-")).strip()
+        if slash_norm in upper_map:
+            return upper_map[slash_norm]
+
+    scan_pool = available_keys if auto_match_keys is None else auto_match_keys
+    if not scan_pool:
+        return None
+    scan_map = {k.upper(): upper_map[k.upper()] for k in scan_pool if k.upper() in upper_map}
+
+    upper_func = str(func_text or "").upper()
+    if upper_func and scan_map:
+        for up_k, orig_k in sorted(scan_map.items(), key=lambda kv: len(kv[0]), reverse=True):
+            if len(up_k) < 3:
+                continue
+            if re.search(rf"(?<![A-Z0-9]){re.escape(up_k)}(?![A-Z0-9])", upper_func):
+                return orig_k
+    return None
+
+
+def resolve_symbol(
+    symbol_col_val: str,
+    func_text: str,
+    symbol_library: Dict[str, Image.Image],
+    auto_match_keys: Optional[List[str]] = None,
+) -> Tuple[Optional[str], Optional[Image.Image]]:
+    """Return (matched_key, PIL Image) if matched, else (None, None)."""
+    matched_key = resolve_symbol_key(
+        symbol_col_val,
+        func_text,
+        list(symbol_library.keys()),
+        auto_match_keys=auto_match_keys,
+    )
+    if matched_key is not None:
+        return matched_key, symbol_library[matched_key]
+    return None, None
+
+
+def compute_contiguous_spans(sorted_df: pd.DataFrame, field: str) -> List[Tuple[str, int, int]]:
+    """Merge contiguous rows in a RowID that share the exact same non-empty string field."""
+    spans: List[Tuple[str, int, int]] = []
+    cur_val, span_s, span_e = "", None, None
+    for _, r in sorted_df.iterrows():
+        s = int(r["Start"])
+        e = int(r["End"])
+        if s <= 0 or e < s:
+            continue
+        val = str(r.get(field, "")).strip()
+        if val and val == cur_val:
+            span_e = e
+        else:
+            if cur_val and span_s is not None and span_e is not None:
+                spans.append((cur_val, span_s, span_e))
+            cur_val = val
+            span_s, span_e = (s, e) if val else (None, None)
+    if cur_val and span_s is not None and span_e is not None:
+        spans.append((cur_val, span_s, span_e))
+    return spans
+
+
+
+# ---------------------------------------------------------------------------
+# Central Version Control, GitHub Registry & Site Verification Engine
+# ---------------------------------------------------------------------------
+LOCAL_REGISTRY_DIR = os.path.join(BASE_DIR, "registry")
+REGISTRY_INDEX_REL = "registry/drawings_registry.json"
+DEFAULT_LOCAL_PUBLISHER_PIN = "1234"
+SIGNATURE_MODE_OPTIONS = [
+    "Manual Signature After Printing",
+    "DSC Digital Signature (USB Token)",
+    "Electronic Approval Stamp",
+]
+
+
+def _get_app_secret(key: str, default: str = "") -> str:
+    """Safely read a secret from st.secrets or environment variables without raising if secrets.toml is absent."""
+    try:
+        secrets_obj = getattr(st, "secrets", None)
+        if secrets_obj is not None and key in secrets_obj:
+            val = secrets_obj[key]
+            if val is not None and str(val).strip():
+                return str(val).strip()
+    except Exception:
+        pass
+    env_val = os.environ.get(key, "")
+    if env_val and str(env_val).strip():
+        return str(env_val).strip()
+    return default
+
+
+def _vc_github_config() -> Tuple[str, str, str, str]:
+    """Return (github_token, github_repo, github_branch, app_public_url)."""
+    token = _get_app_secret("GITHUB_TOKEN", "")
+    repo = _get_app_secret("GITHUB_REPO", "").strip("/")
+    branch = _get_app_secret("GITHUB_BRANCH", "main") or "main"
+    public_url = _get_app_secret("APP_PUBLIC_URL", "").rstrip("/")
+    return token, repo, branch, public_url
+
+
+def _vc_is_github_configured() -> bool:
+    token, repo, _, _ = _vc_github_config()
+    return bool(token and repo and "/" in repo)
+
+
+
+# ---------------------------------------------------------------------------
+# Google Sheets + Apps Script Backend (Zero OAuth / Zero GitHub Token Setup)
+# ---------------------------------------------------------------------------
+def _gas_config() -> Tuple[str, str, str]:
+    """Return (web_app_url, shared_secret, root_folder_name)."""
+    url = _get_app_secret("APPS_SCRIPT_URL", "").strip()
+    secret = _get_app_secret("APPS_SCRIPT_SECRET", "").strip()
+    root_name = _get_app_secret("GDRIVE_ROOT_FOLDER_NAME", "CTR_Studio_Archive") or "CTR_Studio_Archive"
+    return url, secret, root_name
+
+
+def _gas_is_configured() -> bool:
+    url, secret, _ = _gas_config()
+    return bool(url and secret and url.lower().startswith("http"))
+
+
+def _gas_post(action: str, payload: Optional[Dict] = None, timeout: int = 45) -> Tuple[Optional[Dict], str]:
+    """Send an authenticated JSON POST to the Google Apps Script Web App (/exec).
+
+    Google Apps Script doPost() responds with HTTP 302 redirecting to script.googleusercontent.com;
+    Python's urllib.request automatically converts 302 on POST into GET to fetch the JSON output.
+    """
+    url, secret, root_name = _gas_config()
+    if not (url and secret):
+        return None, "APPS_SCRIPT_URL / APPS_SCRIPT_SECRET are not configured."
+
+    body_dict = dict(payload or {})
+    body_dict["action"] = action
+    body_dict["secret"] = secret
+    body_dict.setdefault("root_folder_name", root_name)
+    data_bytes = json.dumps(body_dict, ensure_ascii=False).encode("utf-8")
+
+    req = urllib.request.Request(url, data=data_bytes, method="POST")
+    req.add_header("Content-Type", "application/json; charset=UTF-8")
+    req.add_header("Accept", "application/json")
+    req.add_header("User-Agent", "CTR-Studio-AppsScript/1.0")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_txt = resp.read().decode("utf-8", errors="replace").strip()
+        if not raw_txt:
+            return None, "Apps Script returned an empty response."
+        if raw_txt.startswith("<"):
+            return None, (
+                "Apps Script returned an HTML page instead of JSON. "
+                "Verify the URL ends with `/exec` and deployment access is set to **Execute as: Me** and **Who has access: Anyone**."
+            )
+        parsed = json.loads(raw_txt)
+        if not isinstance(parsed, dict):
+            return None, "Apps Script returned non-object JSON."
+        if not parsed.get("ok"):
+            return None, str(parsed.get("error") or "Apps Script reported an error.")
+        return parsed, ""
+    except urllib.error.HTTPError as e:
+        err_txt = ""
+        try:
+            err_txt = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        return None, f"Apps Script HTTP {e.code}: {err_txt[:220]}"
+    except Exception as exc:
+        return None, f"Apps Script connection error: {exc}"
+
+
+def _gas_test_connection() -> Tuple[bool, str, Dict]:
+    res, err = _gas_post("ping", timeout=25)
+    if not res:
+        return False, err, {}
+    who = f" as `{res.get('email')}`" if res.get("email") else ""
+    st.session_state["_gas_last_meta"] = {
+        "sheet_name": res.get("sheet_name", ""),
+        "sheet_url": res.get("sheet_url", ""),
+        "root_folder_name": res.get("root_folder_name", ""),
+        "root_folder_url": res.get("root_folder_url", ""),
+    }
+    return (
+        True,
+        f"Connected to Google Sheets & 5 TB Drive{who}. Sheet `{res.get('sheet_name', '')}` and folder `{res.get('root_folder_name', '')}` are ready.",
+        res,
+    )
+
+
+def _gas_upload_binary(
+    filename: str,
+    raw_bytes: bytes,
+    mime_type: str,
+    folder_parts: List[str],
+    replace_existing: bool = True,
+) -> Tuple[Optional[Dict], str]:
+    res, err = _gas_post(
+        "upload_file",
+        {
+            "filename": filename,
+            "mime_type": mime_type,
+            "folder_parts": folder_parts,
+            "replace_existing": bool(replace_existing),
+            "content_b64": base64.b64encode(raw_bytes).decode("ascii"),
+        },
+        timeout=60,
+    )
+    if not res or not res.get("id"):
+        return None, err or "Apps Script file upload failed."
+    return {
+        "id": str(res["id"]),
+        "name": str(res.get("name", filename)),
+        "webViewLink": str(res.get("webViewLink", f"https://drive.google.com/file/d/{res['id']}/view")),
+    }, ""
+
+
+def _gas_download_file(drive_file_id: str) -> Tuple[Optional[bytes], str]:
+    fid = str(drive_file_id or "").strip()
+    if not fid:
+        return None, "Empty Google Drive file ID."
+    res, err = _gas_post("download_file", {"file_id": fid}, timeout=45)
+    if not res or not res.get("content_b64"):
+        return None, err or "Apps Script download returned empty content."
+    try:
+        return base64.b64decode(res["content_b64"]), ""
+    except Exception as exc:
+        return None, f"Failed to decode downloaded file: {exc}"
+
+
+# ---------------------------------------------------------------------------
+# Personal 5 TB Google Drive Connector (OAuth 2.0 Refresh Token, drive.file)
+# ---------------------------------------------------------------------------
+GDRIVE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GDRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
+GDRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
+GDRIVE_ABOUT_URL = "https://www.googleapis.com/drive/v3/about"
+
+
+def _gdrive_config() -> Tuple[str, str, str, str]:
+    """Return (client_id, client_secret, refresh_token, root_folder_name)."""
+    cid = _get_app_secret("GDRIVE_CLIENT_ID", "")
+    csec = _get_app_secret("GDRIVE_CLIENT_SECRET", "")
+    rtok = _get_app_secret("GDRIVE_REFRESH_TOKEN", "")
+    root_name = _get_app_secret("GDRIVE_ROOT_FOLDER_NAME", "CTR_Studio_Archive") or "CTR_Studio_Archive"
+    return cid, csec, rtok, root_name
+
+
+def _gdrive_is_configured() -> bool:
+    cid, csec, rtok, _ = _gdrive_config()
+    return bool(cid and csec and rtok)
+
+
+def _gdrive_get_access_token(force_refresh: bool = False) -> Tuple[Optional[str], str]:
+    """Exchange stored OAuth2 refresh token for a short-lived Google Drive access token."""
+    cid, csec, rtok, _ = _gdrive_config()
+    if not (cid and csec and rtok):
+        return None, "Google Drive OAuth secrets are not configured."
+
+    now_ts = time.time()
+    cached = st.session_state.get("_gdrive_token_cache")
+    if (
+        not force_refresh
+        and isinstance(cached, dict)
+        and cached.get("rtok_fp") == hashlib.md5(rtok.encode("utf-8")).hexdigest()
+        and cached.get("access_token")
+        and float(cached.get("expires_at", 0)) > now_ts + 90.0
+    ):
+        return str(cached["access_token"]), ""
+
+    form_data = urllib.parse.urlencode({
+        "client_id": cid,
+        "client_secret": csec,
+        "refresh_token": rtok,
+        "grant_type": "refresh_token",
+    }).encode("utf-8")
+    req = urllib.request.Request(GDRIVE_TOKEN_URL, data=form_data, method="POST")
+    req.add_header("Content-Type", "application/x-www-form-urlencoded")
+    req.add_header("User-Agent", "CTR-Studio-HybridDrive/1.0")
+    try:
+        with urllib.request.urlopen(req, timeout=18) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        tok = str(payload.get("access_token", "")).strip()
+        exp_in = int(payload.get("expires_in", 3600) or 3600)
+        if not tok:
+            return None, "Google OAuth response did not include an access_token."
+        st.session_state["_gdrive_token_cache"] = {
+            "rtok_fp": hashlib.md5(rtok.encode("utf-8")).hexdigest(),
+            "access_token": tok,
+            "expires_at": now_ts + max(300, exp_in),
+        }
+        return tok, ""
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        if "invalid_grant" in body.lower():
+            return None, (
+                "Google Drive refresh token expired or was revoked (`invalid_grant`). "
+                "Ensure your Google Cloud OAuth Consent Screen is set to **In Production**, "
+                "then re-run `get_gdrive_token.py` and update `GDRIVE_REFRESH_TOKEN`."
+            )
+        return None, f"Google OAuth HTTP {e.code}: {body[:220]}"
+    except Exception as exc:
+        return None, f"Google OAuth connection error: {exc}"
+
+
+def _gdrive_escape_q(val: str) -> str:
+    return str(val or "").replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _gdrive_json_request(
+    method: str,
+    url: str,
+    access_token: str,
+    body_obj: Optional[Dict] = None,
+    timeout: int = 20,
+) -> Tuple[int, Optional[Dict], str]:
+    data_bytes = json.dumps(body_obj).encode("utf-8") if body_obj is not None else None
+    req = urllib.request.Request(url, data=data_bytes, method=method.upper())
+    req.add_header("Authorization", f"Bearer {access_token}")
+    req.add_header("Accept", "application/json")
+    req.add_header("User-Agent", "CTR-Studio-HybridDrive/1.0")
+    if data_bytes is not None:
+        req.add_header("Content-Type", "application/json; charset=UTF-8")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            txt = resp.read().decode("utf-8", errors="replace")
+            return resp.status, (json.loads(txt) if txt.strip() else {}), ""
+    except urllib.error.HTTPError as e:
+        err_txt = ""
+        try:
+            err_txt = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        return e.code, None, f"Google Drive HTTP {e.code}: {err_txt[:240]}"
+    except Exception as exc:
+        return 0, None, f"Google Drive request error: {exc}"
+
+
+def _gdrive_find_or_create_folder(
+    folder_name: str,
+    parent_id: Optional[str],
+    access_token: str,
+) -> Tuple[Optional[str], str]:
+    clean_name = str(folder_name or "").strip() or "CTR_Studio_Archive"
+    cache_key = (parent_id or "root", clean_name)
+    fcache = st.session_state.setdefault("_gdrive_folder_cache", {})
+    if cache_key in fcache:
+        return fcache[cache_key], ""
+
+    parent_clause = f"'{_gdrive_escape_q(parent_id)}' in parents" if parent_id else "'root' in parents"
+    q_str = (
+        f"mimeType='application/vnd.google-apps.folder' "
+        f"and name='{_gdrive_escape_q(clean_name)}' "
+        f"and {parent_clause} and trashed=false"
+    )
+    list_url = f"{GDRIVE_FILES_URL}?q={urllib.parse.quote(q_str)}&fields=files(id,name)&pageSize=5"
+    status, data, err = _gdrive_json_request("GET", list_url, access_token)
+    if status == 200 and isinstance(data, dict) and data.get("files"):
+        fid = str(data["files"][0]["id"])
+        fcache[cache_key] = fid
+        return fid, ""
+    if status != 200 and err:
+        return None, err
+
+    create_body: Dict = {
+        "name": clean_name,
+        "mimeType": "application/vnd.google-apps.folder",
+    }
+    if parent_id:
+        create_body["parents"] = [parent_id]
+    c_status, c_data, c_err = _gdrive_json_request(
+        "POST",
+        f"{GDRIVE_FILES_URL}?fields=id,name,webViewLink",
+        access_token,
+        body_obj=create_body,
+    )
+    if c_status in (200, 201) and isinstance(c_data, dict) and c_data.get("id"):
+        fid = str(c_data["id"])
+        fcache[cache_key] = fid
+        return fid, ""
+    return None, c_err or f"Could not create Google Drive folder '{clean_name}'."
+
+
+def _gdrive_ensure_folder_path(parts: List[str], access_token: str) -> Tuple[Optional[str], str]:
+    parent_id: Optional[str] = None
+    for part in parts:
+        clean_p = str(part or "").strip()
+        if not clean_p:
+            continue
+        parent_id, err = _gdrive_find_or_create_folder(clean_p, parent_id, access_token)
+        if not parent_id:
+            return None, err
+    return parent_id, ""
+
+
+def _gdrive_upload_binary(
+    filename: str,
+    raw_bytes: bytes,
+    mime_type: str,
+    folder_parts: List[str],
+    replace_existing: bool = True,
+) -> Tuple[Optional[Dict], str]:
+    """Upload binary file (PDF / Excel) into nested Google Drive folders using multipart/related."""
+    tok, tok_err = _gdrive_get_access_token()
+    if not tok:
+        return None, tok_err
+
+    folder_id, f_err = _gdrive_ensure_folder_path(folder_parts, tok)
+    if not folder_id:
+        return None, f_err
+
+    existing_id = None
+    if replace_existing:
+        q_str = (
+            f"name='{_gdrive_escape_q(filename)}' "
+            f"and '{_gdrive_escape_q(folder_id)}' in parents and trashed=false"
+        )
+        list_url = f"{GDRIVE_FILES_URL}?q={urllib.parse.quote(q_str)}&fields=files(id,name)&pageSize=5"
+        st_l, d_l, _ = _gdrive_json_request("GET", list_url, tok)
+        if st_l == 200 and isinstance(d_l, dict) and d_l.get("files"):
+            existing_id = str(d_l["files"][0]["id"])
+
+    boundary = f"CTRStudioBoundary{uuid.uuid4().hex}"
+    meta_dict: Dict = {"name": filename}
+    if not existing_id:
+        meta_dict["parents"] = [folder_id]
+
+    meta_json = json.dumps(meta_dict, ensure_ascii=False).encode("utf-8")
+    body = (
+        f"--{boundary}\r\n"
+        f"Content-Type: application/json; charset=UTF-8\r\n\r\n"
+    ).encode("utf-8") + meta_json + (
+        f"\r\n--{boundary}\r\n"
+        f"Content-Type: {mime_type}\r\n\r\n"
+    ).encode("utf-8") + raw_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    if existing_id:
+        up_url = f"{GDRIVE_UPLOAD_URL}/{urllib.parse.quote(existing_id)}?uploadType=multipart&fields=id,name,webViewLink"
+        method = "PATCH"
+    else:
+        up_url = f"{GDRIVE_UPLOAD_URL}?uploadType=multipart&fields=id,name,webViewLink"
+        method = "POST"
+
+    req = urllib.request.Request(up_url, data=body, method=method)
+    req.add_header("Authorization", f"Bearer {tok}")
+    req.add_header("Content-Type", f"multipart/related; boundary={boundary}")
+    req.add_header("Content-Length", str(len(body)))
+    req.add_header("User-Agent", "CTR-Studio-HybridDrive/1.0")
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            res = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if res.get("id"):
+            if not res.get("webViewLink"):
+                res["webViewLink"] = f"https://drive.google.com/file/d/{res['id']}/view"
+            return res, ""
+        return None, "Google Drive upload returned no file ID."
+    except urllib.error.HTTPError as e:
+        err_txt = ""
+        try:
+            err_txt = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        return None, f"Google Drive upload HTTP {e.code}: {err_txt[:240]}"
+    except Exception as exc:
+        return None, f"Google Drive upload error: {exc}"
+
+
+def _gdrive_download_file(drive_file_id: str) -> Tuple[Optional[bytes], str]:
+    """Stream binary bytes from personal Google Drive using stored OAuth2 refresh token."""
+    fid = str(drive_file_id or "").strip()
+    if not fid:
+        return None, "Empty Google Drive file reference."
+    tok, tok_err = _gdrive_get_access_token()
+    if not tok:
+        return None, tok_err
+    dl_url = f"{GDRIVE_FILES_URL}/{urllib.parse.quote(fid)}?alt=media"
+    req = urllib.request.Request(dl_url, method="GET")
+    req.add_header("Authorization", f"Bearer {tok}")
+    req.add_header("User-Agent", "CTR-Studio-HybridDrive/1.0")
+    try:
+        with urllib.request.urlopen(req, timeout=35) as resp:
+            return resp.read(), ""
+    except urllib.error.HTTPError as e:
+        err_txt = ""
+        try:
+            err_txt = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        return None, f"Google Drive download HTTP {e.code}: {err_txt[:220]}"
+    except Exception as exc:
+        return None, f"Google Drive download error: {exc}"
+
+
+def _gdrive_test_connection() -> Tuple[bool, str]:
+    """Verify personal Google Drive OAuth2 credentials and ensure root archive folder exists."""
+    tok, err = _gdrive_get_access_token(force_refresh=True)
+    if not tok:
+        return False, err
+    _, _, _, root_name = _gdrive_config()
+    fid, f_err = _gdrive_find_or_create_folder(root_name, None, tok)
+    if not fid:
+        return False, f_err
+
+    # Read account email & quota if permitted
+    about_url = f"{GDRIVE_ABOUT_URL}?fields=user(emailAddress),storageQuota(limit,usage)"
+    st_a, d_a, _ = _gdrive_json_request("GET", about_url, tok)
+    if st_a == 200 and isinstance(d_a, dict):
+        email = (d_a.get("user") or {}).get("emailAddress", "")
+        quota = d_a.get("storageQuota") or {}
+        try:
+            lim_gb = int(quota.get("limit", 0)) / (1024 ** 3)
+            use_gb = int(quota.get("usage", 0)) / (1024 ** 3)
+            quota_txt = f" ({use_gb:.1f} GB / {lim_gb:.0f} GB used)" if lim_gb > 0 else ""
+        except Exception:
+            quota_txt = ""
+        who = f" as `{email}`" if email else ""
+        return True, f"Connected to Google Drive{who}{quota_txt}. Archive folder `{root_name}` is ready."
+    return True, f"Connected to Google Drive. Archive folder `{root_name}` is ready."
+
+
+def _gdrive_drawing_folder_parts(meta: Dict[str, str]) -> List[str]:
+    _, _, _, root_name = _gdrive_config()
+    rly = _vc_safe_slug(meta.get("RAILWAY", "RLY"))
+    div = _vc_safe_slug(meta.get("DIVISION", "DIV"))
+    stn = _vc_safe_slug(meta.get("STATION", "STATION"))
+    drg = _vc_safe_slug(meta.get("DRG_NO", "NO_DRG"))
+    return [root_name, f"{rly}_{div}", stn, drg]
+
+
+def _vc_fetch_revision_pdf(rev_rec: Optional[Dict], prefer: str = "signed") -> Tuple[Optional[bytes], str, str]:
+    """Fetch archived PDF bytes from Google Drive (Hybrid) or GitHub/local fallback.
+
+    prefer='signed' tries signed copy first, then approved copy.
+    prefer='approved' fetches the generated approved copy only.
+    prefer='signed_only' fetches the signed copy only.
+    Returns (bytes_or_none, filename, error_msg).
+    """
+    if not rev_rec:
+        return None, "", "No revision record provided."
+
+    order = (
+        ["signed", "approved"] if prefer == "signed"
+        else (["approved"] if prefer == "approved" else ["signed"])
+    )
+    last_err = ""
+    for kind in order:
+        if kind == "signed":
+            gid = str(rev_rec.get("drive_signed_file_id", "")).strip()
+            gname = str(rev_rec.get("signed_pdf_name", "")).strip() or f"CTR_{rev_rec.get('rev', 'REV')}_SIGNED.pdf"
+            if gid:
+                if _gas_is_configured():
+                    data, err = _gas_download_file(gid)
+                else:
+                    data, err = _gdrive_download_file(gid)
+                if data:
+                    return data, gname, ""
+                last_err = err
+            rel = str(rev_rec.get("signed_pdf_path", "")).strip()
+            if rel:
+                data, _, err = _vc_read_file_bytes(rel)
+                if data:
+                    return data, os.path.basename(rel), ""
+                last_err = err
+        else:
+            gid = str(rev_rec.get("drive_approved_file_id", "")).strip()
+            gname = str(rev_rec.get("approved_pdf_name", "")).strip() or f"CTR_{rev_rec.get('rev', 'REV')}_APPROVED.pdf"
+            if gid:
+                if _gas_is_configured():
+                    data, err = _gas_download_file(gid)
+                else:
+                    data, err = _gdrive_download_file(gid)
+                if data:
+                    return data, gname, ""
+                last_err = err
+            rel = str(rev_rec.get("approved_pdf_path", "")).strip()
+            if rel:
+                data, _, err = _vc_read_file_bytes(rel)
+                if data:
+                    return data, os.path.basename(rel), ""
+                last_err = err
+
+    return None, "", last_err or "No archived PDF available for this revision."
+
+
+def _vc_publisher_pin() -> Tuple[str, bool]:
+    """Return (expected_pin, is_using_default_pin)."""
+    pin = _get_app_secret("PUBLISHER_PIN", "")
+    if pin:
+        return pin, False
+    return DEFAULT_LOCAL_PUBLISHER_PIN, True
+
+
+def _vc_safe_slug(val: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(val or "").strip()).strip("_")
+    return cleaned or "UNTITLED"
+
+
+def _vc_drawing_key(drg_no: str, sheet_no: str) -> str:
+    d = str(drg_no or "").strip().upper() or "NO_DRG"
+    s = str(sheet_no or "").strip().upper() or "001"
+    return f"{d}::SH{s}"
+
+
+def _vc_drawing_key_from_meta(meta: Dict[str, str]) -> str:
+    return _vc_drawing_key(meta.get("DRG_NO", ""), meta.get("SHEET", ""))
+
+
+def compute_sheet_content_hash(
+    meta: Dict[str, str],
+    df: pd.DataFrame,
+    alterations: Optional[List[Dict[str, str]]] = None,
+    symbol_placement: str = "replace",
+    group_style: str = "detached_bracket",
+    symbol_scale: float = 1.35,
+    show_symbol_pin_nums: bool = False,
+    symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]] = None,
+    sheet_id: int = 0,
+) -> Tuple[str, str]:
+    """Compute a deterministic tamper-evident (full_sha256, short_8char_hash) for one CTR sheet."""
+    clean_meta = {
+        str(k): str(v).strip()
+        for k, v in sorted((meta or {}).items())
+        if str(k).upper() != "FILENAME"
+    }
+    clean_df = sanitize_for_render(df)
+    rows_payload = []
+    if not clean_df.empty:
+        for _, r in clean_df.iterrows():
+            rows_payload.append({
+                "RowID": str(r.get("RowID", "")),
+                "Start": int(r["Start"]) if pd.notna(r["Start"]) else 0,
+                "End": int(r["End"]) if pd.notna(r["End"]) else 0,
+                "Function": str(r.get("Function", "")),
+                "GroupHeader": str(r.get("GroupHeader", "")),
+                "TopCable": str(r.get("TopCable", "")),
+                "Looped": bool(r.get("Looped", False)),
+                "CableDetail": str(r.get("CableDetail", "")),
+                "Symbol": str(r.get("Symbol", "")).upper(),
+            })
+
+    clean_alts = [
+        {col: str(a.get(col, "")).strip() for col in ALT_COLUMNS}
+        for a in (alterations or [])
+        if any(str(a.get(col, "")).strip() for col in ALT_COLUMNS)
+    ]
+
+    sheet_adjs = []
+    for k, v in sorted((symbol_adjustments or {}).items()):
+        if len(k) == 4 and int(k[0]) == int(sheet_id):
+            sheet_adjs.append([
+                str(k[1]).strip(),
+                int(k[2]),
+                int(k[3]),
+                round(float(v.get("scale", symbol_scale)), 3),
+                round(float(v.get("dx", 0.0)), 2),
+                round(float(v.get("dy", 0.0)), 2),
+                round(float(v.get("func_dy", 0.0)), 2),
+            ])
+
+    canonical = {
+        "schema": "CTR_VC_V1",
+        "meta": clean_meta,
+        "rows": rows_payload,
+        "alterations": clean_alts,
+        "render": {
+            "symbol_placement": str(symbol_placement),
+            "group_style": str(group_style),
+            "symbol_scale": round(float(symbol_scale), 3),
+            "show_symbol_pin_nums": bool(show_symbol_pin_nums),
+            "symbol_adjustments": sheet_adjs,
+        },
+    }
+    raw = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    full_hex = hashlib.sha256(raw).hexdigest().upper()
+    return full_hex, full_hex[:8]
+
+
+def _gh_api_request(
+    method: str,
+    api_path: str,
+    payload: Optional[Dict] = None,
+    timeout: int = 18,
+) -> Tuple[int, Optional[Dict], str]:
+    """Perform an authenticated GitHub REST API v3 request using Python stdlib."""
+    token, repo, _, _ = _vc_github_config()
+    if not token or not repo:
+        return 0, None, "GitHub secrets not configured."
+    url = f"https://api.github.com/repos/{repo}/{api_path.lstrip('/')}"
+    data_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data_bytes, method=method.upper())
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("X-GitHub-Api-Version", "2022-11-28")
+    req.add_header("User-Agent", "CTR-Studio-VersionControl/1.0")
+    if data_bytes is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return resp.status, (json.loads(body) if body.strip() else {}), ""
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        return e.code, None, f"GitHub HTTP {e.code}: {err_body[:240]}"
+    except Exception as exc:
+        return 0, None, f"GitHub connection error: {exc}"
+
+
+def _vc_read_file_bytes(rel_path: str) -> Tuple[Optional[bytes], Optional[str], str]:
+    """Read bytes from Google Apps Script (if configured), GitHub repository, or local registry/ folder.
+    Returns (bytes_or_none, remote_id_or_sha, error_msg)."""
+    rel_clean = rel_path.replace("\\", "/").lstrip("/")
+    if _gas_is_configured():
+        res, err = _gas_post("read_registry_file", {"rel_path": rel_clean}, timeout=30)
+        if err:
+            return None, None, err
+        if not res or not res.get("found"):
+            return None, None, ""
+        try:
+            return base64.b64decode(res.get("content_b64", "")), str(res.get("id", "")), ""
+        except Exception as exc:
+            return None, None, f"Apps Script file decode error: {exc}"
+
+    if _vc_is_github_configured():
+        _, _, branch, _ = _vc_github_config()
+        q_branch = urllib.parse.quote(branch, safe="")
+        q_path = urllib.parse.quote(rel_clean, safe="/")
+        status, data, err = _gh_api_request("GET", f"contents/{q_path}?ref={q_branch}")
+        if status == 404:
+            return None, None, ""
+        if status != 200 or not isinstance(data, dict):
+            return None, None, err or f"Unable to read {rel_clean} from GitHub."
+        sha = data.get("sha")
+        content_b64 = data.get("content", "")
+        if content_b64:
+            try:
+                return base64.b64decode(content_b64), sha, ""
+            except Exception as exc:
+                return None, sha, f"Base64 decode failed: {exc}"
+        dl_url = data.get("download_url")
+        if dl_url:
+            try:
+                token, _, _, _ = _vc_github_config()
+                req = urllib.request.Request(dl_url)
+                req.add_header("Authorization", f"Bearer {token}")
+                req.add_header("User-Agent", "CTR-Studio-VersionControl/1.0")
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    return r.read(), sha, ""
+            except Exception as exc:
+                return None, sha, f"Download fallback failed: {exc}"
+        return None, sha, "Empty GitHub file payload."
+
+    local_full = os.path.join(BASE_DIR, rel_clean)
+    if not os.path.isfile(local_full):
+        return None, None, ""
+    try:
+        with open(local_full, "rb") as f:
+            return f.read(), None, ""
+    except Exception as exc:
+        return None, None, f"Local read error: {exc}"
+
+
+def _vc_write_file_bytes(rel_path: str, raw_bytes: bytes, commit_message: str) -> Tuple[bool, str]:
+    """Write bytes to Google Apps Script (if configured), GitHub repository, or local registry/ folder."""
+    rel_clean = rel_path.replace("\\", "/").lstrip("/")
+    if _gas_is_configured():
+        mime = "application/json" if rel_clean.lower().endswith(".json") else (
+            "application/pdf" if rel_clean.lower().endswith(".pdf") else "application/octet-stream"
+        )
+        res, err = _gas_post(
+            "write_registry_file",
+            {
+                "rel_path": rel_clean,
+                "mime_type": mime,
+                "content_b64": base64.b64encode(raw_bytes).decode("ascii"),
+            },
+            timeout=45,
+        )
+        if not res:
+            return False, err or f"Apps Script failed to save {rel_clean}."
+        st.session_state["_gas_last_written_file"] = {
+            "rel_path": rel_clean,
+            "id": str(res.get("id", "")),
+            "url": str(res.get("webViewLink", "")),
+        }
+        return True, f"Saved `{rel_clean}` to Google Drive via Apps Script."
+
+    if _vc_is_github_configured():
+        _, _, branch, _ = _vc_github_config()
+        _, existing_sha, read_err = _vc_read_file_bytes(rel_clean)
+        if read_err and "404" not in read_err:
+            return False, read_err
+        q_path = urllib.parse.quote(rel_clean, safe="/")
+        payload = {
+            "message": commit_message,
+            "content": base64.b64encode(raw_bytes).decode("ascii"),
+            "branch": branch,
+        }
+        if existing_sha:
+            payload["sha"] = existing_sha
+        status, _, err = _gh_api_request("PUT", f"contents/{q_path}", payload=payload)
+        if status in (200, 201):
+            return True, f"Committed `{rel_clean}` to GitHub ({branch})."
+        return False, err or f"GitHub write failed (HTTP {status})."
+
+    local_full = os.path.join(BASE_DIR, rel_clean)
+    try:
+        os.makedirs(os.path.dirname(local_full), exist_ok=True)
+        with open(local_full, "wb") as f:
+            f.write(raw_bytes)
+        return True, f"Saved `{rel_clean}` to local registry."
+    except Exception as exc:
+        return False, f"Local write error: {exc}"
+
+
+def _empty_registry() -> Dict:
+    return {"schema": "CTR_REGISTRY_V1", "updated_at": "", "drawings": {}}
+
+
+def vc_load_registry(force_refresh: bool = False) -> Tuple[Dict, str]:
+    """Load central drawings registry with session caching so UI interactions stay fast."""
+    cache = st.session_state.get("_vc_registry_cache")
+    if cache is not None and not force_refresh:
+        return cache, st.session_state.get("_vc_registry_err", "")
+
+    if _gas_is_configured():
+        res, err = _gas_post("get_registry", timeout=25)
+        if err or not res:
+            reg = cache if cache is not None else _empty_registry()
+            st.session_state["_vc_registry_err"] = err or "Unable to fetch registry from Apps Script."
+            return reg, st.session_state["_vc_registry_err"]
+        reg = res.get("registry")
+        if not isinstance(reg, dict) or "drawings" not in reg:
+            reg = _empty_registry()
+        st.session_state["_vc_registry_cache"] = reg
+        st.session_state["_vc_registry_err"] = ""
+        return reg, ""
+
+    raw, _, err = _vc_read_file_bytes(REGISTRY_INDEX_REL)
+    if err:
+        reg = cache if cache is not None else _empty_registry()
+        st.session_state["_vc_registry_err"] = err
+        return reg, err
+    if not raw:
+        reg = _empty_registry()
+    else:
+        try:
+            reg = json.loads(raw.decode("utf-8"))
+            if not isinstance(reg, dict) or "drawings" not in reg:
+                reg = _empty_registry()
+        except Exception as exc:
+            reg = _empty_registry()
+            err = f"Registry JSON parse warning: {exc}"
+
+    st.session_state["_vc_registry_cache"] = reg
+    st.session_state["_vc_registry_err"] = err
+    return reg, err
+
+
+def vc_save_registry(registry: Dict, commit_message: str) -> Tuple[bool, str]:
+    registry["updated_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if _gas_is_configured():
+        res, err = _gas_post("save_registry", {"registry": registry}, timeout=35)
+        if not res:
+            return False, err or "Apps Script failed to save registry."
+        st.session_state["_vc_registry_cache"] = registry
+        st.session_state["_vc_registry_err"] = ""
+        if res.get("sheet_url"):
+            meta_g = dict(st.session_state.get("_gas_last_meta") or {})
+            meta_g["sheet_url"] = res["sheet_url"]
+            st.session_state["_gas_last_meta"] = meta_g
+        return True, "Synced Master Register & Revision History in Google Sheets."
+
+    raw = json.dumps(registry, indent=2, ensure_ascii=False).encode("utf-8")
+    ok, msg = _vc_write_file_bytes(REGISTRY_INDEX_REL, raw, commit_message)
+    if ok:
+        st.session_state["_vc_registry_cache"] = registry
+        st.session_state["_vc_registry_err"] = ""
+    return ok, msg
+
+
+def _next_revision_code(revisions: List[Dict]) -> str:
+    nums = []
+    for r in revisions or []:
+        m = re.search(r"(\d+)", str(r.get("rev", "")))
+        if m:
+            nums.append(int(m.group(1)))
+    nxt = (max(nums) + 1) if nums else 0
+    return f"R{nxt:02d}"
+
+
+def vc_get_sheet_stamp(
+    meta: Dict[str, str],
+    df: pd.DataFrame,
+    alterations: Optional[List[Dict[str, str]]] = None,
+    symbol_placement: str = "replace",
+    group_style: str = "detached_bracket",
+    symbol_scale: float = 1.35,
+    show_symbol_pin_nums: bool = False,
+    symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]] = None,
+    sheet_id: int = 0,
+    registry: Optional[Dict] = None,
+    show_stamp: bool = True,
+    show_draft_watermark: bool = True,
+) -> Dict:
+    """Resolve current live sheet's approval status, QR payload, and short hash against the registry."""
+    if registry is None:
+        registry, _ = vc_load_registry(force_refresh=False)
+
+    full_hash, short_hash = compute_sheet_content_hash(
+        meta=meta,
+        df=df,
+        alterations=alterations,
+        symbol_placement=symbol_placement,
+        group_style=group_style,
+        symbol_scale=symbol_scale,
+        show_symbol_pin_nums=show_symbol_pin_nums,
+        symbol_adjustments=symbol_adjustments,
+        sheet_id=sheet_id,
+    )
+    drg_no = str(meta.get("DRG_NO", "")).strip() or "NO_DRG"
+    sh_no = str(meta.get("SHEET", "")).strip() or "001"
+    dkey = _vc_drawing_key(drg_no, sh_no)
+
+    entry = (registry.get("drawings") or {}).get(dkey)
+    revs = (entry or {}).get("revisions", [])
+    latest_approved = None
+    for r in reversed(revs):
+        if str(r.get("status", "")).upper() == "APPROVED":
+            latest_approved = r
+            break
+
+    matched_rev = None
+    for r in reversed(revs):
+        if str(r.get("full_hash", "")).upper() == full_hash or str(r.get("short_hash", "")).upper() == short_hash:
+            matched_rev = r
+            break
+
+    if latest_approved and matched_rev and matched_rev.get("rev") == latest_approved.get("rev"):
+        status = "APPROVED"
+        rev_label = str(latest_approved.get("rev", "R00"))
+        approved_at = str(latest_approved.get("approved_at", ""))
+        approved_by = str(latest_approved.get("approved_by", ""))
+        sig_mode = str(latest_approved.get("signature_mode", ""))
+    elif matched_rev is not None:
+        status = "SUPERSEDED"
+        rev_label = str(matched_rev.get("rev", "R00"))
+        approved_at = str(matched_rev.get("approved_at", ""))
+        approved_by = str(matched_rev.get("approved_by", ""))
+        sig_mode = str(matched_rev.get("signature_mode", ""))
+    else:
+        status = "DRAFT"
+        rev_label = "DRAFT"
+        approved_at = ""
+        approved_by = ""
+        sig_mode = ""
+
+    _, _, _, public_url = _vc_github_config()
+    if public_url:
+        q = urllib.parse.urlencode({
+            "verify": drg_no,
+            "sh": sh_no,
+            "rev": rev_label,
+            "hash": short_hash,
+        })
+        qr_payload = f"{public_url}/?{q}"
+    else:
+        qr_payload = f"CTR_VERIFY|DRG={drg_no}|SH={sh_no}|REV={rev_label}|HASH={short_hash}|STATUS={status}"
+
+    verify_tag = f"CTR_VERIFY|DRG={drg_no}|SH={sh_no}|REV={rev_label}|HASH={short_hash}|STATUS={status}"
+
+    return {
+        "drg_key": dkey,
+        "drg_no": drg_no,
+        "sheet": sh_no,
+        "status": status,
+        "rev": rev_label,
+        "latest_rev": str(latest_approved.get("rev", "")) if latest_approved else "",
+        "latest_hash": str(latest_approved.get("short_hash", "")) if latest_approved else "",
+        "full_hash": full_hash,
+        "short_hash": short_hash,
+        "approved_at": approved_at,
+        "approved_by": approved_by,
+        "signature_mode": sig_mode,
+        "qr_payload": qr_payload,
+        "verify_tag": verify_tag,
+        "show_stamp": bool(show_stamp),
+        "show_draft_watermark": bool(show_draft_watermark),
+    }
+
+
+def vc_publish_revision(
+    entered_pin: str,
+    meta: Dict[str, str],
+    df: pd.DataFrame,
+    alterations: List[Dict[str, str]],
+    publisher_name: str,
+    particulars: str,
+    signature_mode: str,
+    auto_append_alt: bool,
+    symbol_placement: str,
+    group_style: str,
+    symbol_scale: float,
+    show_symbol_pin_nums: bool,
+    symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]],
+    sheet_id: int = 0,
+    signed_pdf_bytes: Optional[bytes] = None,
+    symbol_library: Optional[Dict[str, Image.Image]] = None,
+    auto_match_keys: Optional[List[str]] = None,
+    archive_approved_pdf: bool = True,
+) -> Tuple[bool, str, Optional[Dict], List[Dict[str, str]]]:
+    """Single-Publisher PIN gated approval & hybrid publication (GitHub registry/snapshots + 5 TB Google Drive PDFs)."""
+    expected_pin, _ = _vc_publisher_pin()
+    if not hmac.compare_digest(str(entered_pin or "").strip(), str(expected_pin)):
+        return False, "Invalid Publisher PIN.", None, alterations
+
+    reg, err = vc_load_registry(force_refresh=True)
+    if err and (_gas_is_configured() or _vc_is_github_configured()):
+        return False, f"Could not reach central registry before publishing: {err}", None, alterations
+
+    drg_no = str(meta.get("DRG_NO", "")).strip() or "NO_DRG"
+    sh_no = str(meta.get("SHEET", "")).strip() or "001"
+    stn_slug = _vc_safe_slug(meta.get("STATION", "GENERAL"))
+    dkey = _vc_drawing_key(drg_no, sh_no)
+    drawings = reg.setdefault("drawings", {})
+    d_entry = drawings.setdefault(
+        dkey,
+        {
+            "drg_no": drg_no,
+            "sheet": sh_no,
+            "railway": str(meta.get("RAILWAY", "E.Co.R.")).strip(),
+            "division": str(meta.get("DIVISION", "DIV-KUR")).strip(),
+            "station": str(meta.get("STATION", "")).strip(),
+            "location": str(meta.get("LOCATION", "")).strip(),
+            "heading": str(meta.get("HEADING", "")).strip(),
+            "latest_rev": "",
+            "revisions": [],
+        },
+    )
+
+    revs = d_entry.setdefault("revisions", [])
+    next_rev = _next_revision_code(revs)
+    now_dt = datetime.datetime.now()
+    date_str = now_dt.strftime("%d-%m-%Y")
+    ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    pub_clean = str(publisher_name or "").strip() or str(meta.get("APPROVED_BY", "")).strip() or "CENTRAL PUBLISHER"
+    part_clean = str(particulars or "").strip() or ("Initial Approved Issue" if next_rev == "R00" else f"Approved Revision {next_rev}")
+
+    final_alts = [dict(a) for a in (alterations or [])]
+    if auto_append_alt:
+        final_alts.append({
+            "AltNo": next_rev,
+            "Date": date_str,
+            "Particulars": part_clean,
+            "Sign": pub_clean[:16],
+        })
+
+    full_hash, short_hash = compute_sheet_content_hash(
+        meta=meta,
+        df=df,
+        alterations=final_alts,
+        symbol_placement=symbol_placement,
+        group_style=group_style,
+        symbol_scale=symbol_scale,
+        show_symbol_pin_nums=show_symbol_pin_nums,
+        symbol_adjustments=symbol_adjustments,
+        sheet_id=sheet_id,
+    )
+
+    for r in reversed(revs):
+        if str(r.get("status", "")).upper() == "APPROVED" and str(r.get("full_hash", "")).upper() == full_hash:
+            return False, f"This exact drawing content is already published as latest approved revision {r.get('rev')} ({short_hash}).", None, alterations
+
+    slug = f"{_vc_safe_slug(drg_no)}_SH{_vc_safe_slug(sh_no)}_{next_rev}"
+    snap_rel = f"registry/snapshots/{stn_slug}/{slug}.json"
+    approved_pdf_name = f"{slug}_APPROVED.pdf"
+    signed_pdf_name = f"{slug}_SIGNED.pdf"
+    approved_rel = ""
+    signed_rel = ""
+    drive_approved_id = ""
+    drive_approved_url = ""
+    drive_signed_id = ""
+    drive_signed_url = ""
+    use_gas = _gas_is_configured()
+    use_gdrive = use_gas or _gdrive_is_configured()
+    drive_folders = _gdrive_drawing_folder_parts(meta)
+
+    # 1. Build & upload clean watermark-free Approved A3 PDF first (atomic before registry update)
+    if archive_approved_pdf:
+        _, _, _, public_url = _vc_github_config()
+        if public_url:
+            q_qr = urllib.parse.urlencode({"verify": drg_no, "sh": sh_no, "rev": next_rev, "hash": short_hash})
+            qr_payload = f"{public_url}/?{q_qr}"
+        else:
+            qr_payload = f"CTR_VERIFY|DRG={drg_no}|SH={sh_no}|REV={next_rev}|HASH={short_hash}|STATUS=APPROVED"
+        approved_stamp = {
+            "drg_key": dkey,
+            "drg_no": drg_no,
+            "sheet": sh_no,
+            "status": "APPROVED",
+            "rev": next_rev,
+            "full_hash": full_hash,
+            "short_hash": short_hash,
+            "approved_at": ts_str,
+            "approved_by": pub_clean,
+            "signature_mode": signature_mode,
+            "qr_payload": qr_payload,
+            "verify_tag": f"CTR_VERIFY|DRG={drg_no}|SH={sh_no}|REV={next_rev}|HASH={short_hash}|STATUS=APPROVED",
+            "show_stamp": True,
+            "show_draft_watermark": False,
+        }
+        approved_pdf_bytes = generate_ctr_pdf(
+            [(meta, df)],
+            symbol_library or {},
+            alterations=final_alts,
+            symbol_placement=symbol_placement,
+            group_style=group_style,
+            auto_match_keys=auto_match_keys,
+            symbol_scale=symbol_scale,
+            show_symbol_pin_nums=show_symbol_pin_nums,
+            symbol_adjustments=symbol_adjustments,
+            sheet_ids=[sheet_id],
+            vc_stamps=[approved_stamp],
+        )
+        if use_gdrive:
+            if use_gas:
+                g_res, g_err = _gas_upload_binary(
+                    approved_pdf_name, approved_pdf_bytes, "application/pdf", drive_folders, replace_existing=True
+                )
+            else:
+                g_res, g_err = _gdrive_upload_binary(
+                    approved_pdf_name, approved_pdf_bytes, "application/pdf", drive_folders, replace_existing=True
+                )
+            if not g_res:
+                return False, f"Google Drive upload failed for Approved PDF: {g_err}", None, alterations
+            drive_approved_id = str(g_res["id"])
+            drive_approved_url = str(g_res.get("webViewLink", ""))
+        else:
+            approved_rel = f"registry/approved_pdfs/{stn_slug}/{approved_pdf_name}"
+            ok_apdf, msg_apdf = _vc_write_file_bytes(
+                approved_rel,
+                approved_pdf_bytes,
+                f"CTR Archive Approved PDF {drg_no} SH-{sh_no} {next_rev}",
+            )
+            if not ok_apdf:
+                return False, f"Failed to archive Approved PDF: {msg_apdf}", None, alterations
+
+    # 2. Optionally upload DSC-signed or wet-signed scanned PDF (to 5 TB Google Drive when configured)
+    if signed_pdf_bytes:
+        if use_gdrive:
+            if use_gas:
+                gs_res, gs_err = _gas_upload_binary(
+                    signed_pdf_name, signed_pdf_bytes, "application/pdf", drive_folders, replace_existing=True
+                )
+            else:
+                gs_res, gs_err = _gdrive_upload_binary(
+                    signed_pdf_name, signed_pdf_bytes, "application/pdf", drive_folders, replace_existing=True
+                )
+            if not gs_res:
+                return False, f"Google Drive upload failed for Signed PDF: {gs_err}", None, alterations
+            drive_signed_id = str(gs_res["id"])
+            drive_signed_url = str(gs_res.get("webViewLink", ""))
+        else:
+            signed_rel = f"registry/signed_pdfs/{stn_slug}/{signed_pdf_name}"
+            ok_pdf, msg_pdf = _vc_write_file_bytes(
+                signed_rel,
+                signed_pdf_bytes,
+                f"CTR Archive Signed PDF {drg_no} SH-{sh_no} {next_rev}",
+            )
+            if not ok_pdf:
+                return False, f"Failed to archive Signed PDF: {msg_pdf}", None, alterations
+
+    # 3. Write lightweight immutable JSON snapshot to GitHub / local registry
+    clean_df = sanitize_for_render(df)
+    rows_out = []
+    if not clean_df.empty:
+        for _, r in clean_df.iterrows():
+            rows_out.append({
+                "RowID": str(r["RowID"]),
+                "Start": int(r["Start"]) if pd.notna(r["Start"]) else None,
+                "End": int(r["End"]) if pd.notna(r["End"]) else None,
+                "Function": str(r["Function"]),
+                "GroupHeader": str(r["GroupHeader"]),
+                "TopCable": str(r["TopCable"]),
+                "Looped": bool(r["Looped"]),
+                "CableDetail": str(r["CableDetail"]),
+                "Symbol": str(r["Symbol"]),
+            })
+
+    sheet_adjs_out = {}
+    for k, v in (symbol_adjustments or {}).items():
+        if len(k) == 4 and int(k[0]) == int(sheet_id):
+            sheet_adjs_out[f"{k[1]}|{k[2]}|{k[3]}"] = dict(v)
+
+    snapshot_obj = {
+        "schema": "CTR_SNAPSHOT_V1",
+        "drg_key": dkey,
+        "rev": next_rev,
+        "full_hash": full_hash,
+        "short_hash": short_hash,
+        "approved_at": ts_str,
+        "approved_date": date_str,
+        "approved_by": pub_clean,
+        "particulars": part_clean,
+        "signature_mode": signature_mode,
+        "meta": dict(meta),
+        "rows": rows_out,
+        "alterations": final_alts,
+        "render_settings": {
+            "symbol_placement": symbol_placement,
+            "group_style": group_style,
+            "symbol_scale": round(float(symbol_scale), 3),
+            "show_symbol_pin_nums": bool(show_symbol_pin_nums),
+            "symbol_adjustments": sheet_adjs_out,
+        },
+    }
+    ok_snap, msg_snap = _vc_write_file_bytes(
+        snap_rel,
+        json.dumps(snapshot_obj, indent=2, ensure_ascii=False).encode("utf-8"),
+        f"CTR Publish {drg_no} SH-{sh_no} {next_rev} ({short_hash}) snapshot",
+    )
+    if not ok_snap:
+        return False, f"Failed to write snapshot: {msg_snap}", None, alterations
+
+    # 4. Mark prior active revisions as SUPERSEDED and commit updated central registry
+    for r in revs:
+        if str(r.get("status", "")).upper() == "APPROVED":
+            r["status"] = "SUPERSEDED"
+            r["superseded_by"] = next_rev
+            r["superseded_at"] = ts_str
+
+    new_rec = {
+        "rev": next_rev,
+        "status": "APPROVED",
+        "full_hash": full_hash,
+        "short_hash": short_hash,
+        "approved_at": ts_str,
+        "approved_date": date_str,
+        "approved_by": pub_clean,
+        "particulars": part_clean,
+        "signature_mode": signature_mode,
+        "snapshot_path": snap_rel,
+        "snapshot_file_id": (st.session_state.get("_gas_last_written_file") or {}).get("id", "") if use_gas else "",
+        "snapshot_url": (st.session_state.get("_gas_last_written_file") or {}).get("url", "") if use_gas else "",
+        "approved_pdf_path": approved_rel,
+        "approved_pdf_name": approved_pdf_name if (approved_rel or drive_approved_id) else "",
+        "drive_approved_file_id": drive_approved_id,
+        "drive_approved_url": drive_approved_url,
+        "signed_pdf_path": signed_rel,
+        "signed_pdf_name": signed_pdf_name if (signed_rel or drive_signed_id) else "",
+        "drive_signed_file_id": drive_signed_id,
+        "drive_signed_url": drive_signed_url,
+        "signed_pdf_uploaded_at": ts_str if (signed_rel or drive_signed_id) else "",
+    }
+    revs.append(new_rec)
+    d_entry["railway"] = str(meta.get("RAILWAY", "E.Co.R.")).strip()
+    d_entry["division"] = str(meta.get("DIVISION", "DIV-KUR")).strip()
+    d_entry["station"] = str(meta.get("STATION", "")).strip()
+    d_entry["location"] = str(meta.get("LOCATION", "")).strip()
+    d_entry["heading"] = str(meta.get("HEADING", "")).strip()
+    d_entry["latest_rev"] = next_rev
+
+    ok_reg, msg_reg = vc_save_registry(
+        reg,
+        f"CTR Approve {drg_no} SH-{sh_no} {next_rev} ({short_hash})",
+    )
+    if not ok_reg:
+        return False, f"Failed to update central registry: {msg_reg}", None, alterations
+
+    # 5. Best-effort mirror of Master Drawing Register (.xlsx) when using OAuth2 Drive (Apps Script updates live Google Sheets directly)
+    drive_note = ""
+    if use_gas:
+        drive_note = " Approved PDF archived to 5 TB Google Drive."
+    elif use_gdrive:
+        drive_note = " Approved PDF archived to Google Drive."
+        try:
+            _, _, _, root_name = _gdrive_config()
+            reg_xlsx = vc_build_master_register_xlsx(reg)
+            _gdrive_upload_binary(
+                "_Master_Drawing_Register.xlsx",
+                reg_xlsx,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                [root_name],
+                replace_existing=True,
+            )
+        except Exception:
+            pass
+
+    return True, f"Published **{drg_no} / SH-{sh_no} · {next_rev}** (`{short_hash}`). {msg_reg}{drive_note}", new_rec, final_alts
+
+
+def vc_attach_signed_pdf(
+    entered_pin: str,
+    drg_no: str,
+    sheet_no: str,
+    rev_code: str,
+    signed_pdf_bytes: bytes,
+    signature_mode: str,
+    meta: Optional[Dict[str, str]] = None,
+) -> Tuple[bool, str]:
+    """Attach a DSC-signed or wet-signed scanned PDF to an already-approved revision without changing its REV/hash."""
+    expected_pin, _ = _vc_publisher_pin()
+    if not hmac.compare_digest(str(entered_pin or "").strip(), str(expected_pin)):
+        return False, "Invalid Publisher PIN."
+    if not signed_pdf_bytes:
+        return False, "No PDF file provided."
+
+    reg, err = vc_load_registry(force_refresh=True)
+    if err and (_gas_is_configured() or _vc_is_github_configured()):
+        return False, f"Could not load central registry: {err}"
+
+    dkey = _vc_drawing_key(drg_no, sheet_no)
+    d_entry = (reg.get("drawings") or {}).get(dkey)
+    if not d_entry:
+        return False, f"Drawing `{dkey}` not found in central registry."
+
+    target_rev = None
+    for r in d_entry.get("revisions", []):
+        if str(r.get("rev", "")).upper() == str(rev_code).strip().upper():
+            target_rev = r
+            break
+    if target_rev is None:
+        return False, f"Revision `{rev_code}` not found for `{dkey}`."
+
+    folder_meta = dict(meta or {})
+    folder_meta.setdefault("RAILWAY", d_entry.get("railway", "E.Co.R."))
+    folder_meta.setdefault("DIVISION", d_entry.get("division", "DIV-KUR"))
+    folder_meta.setdefault("STATION", d_entry.get("station", "GENERAL"))
+    folder_meta.setdefault("DRG_NO", drg_no)
+
+    stn_slug = _vc_safe_slug(folder_meta.get("STATION", "GENERAL"))
+    slug = f"{_vc_safe_slug(drg_no)}_SH{_vc_safe_slug(sheet_no)}_{target_rev['rev']}"
+    signed_pdf_name = f"{slug}_SIGNED.pdf"
+
+    if _gas_is_configured() or _gdrive_is_configured():
+        if _gas_is_configured():
+            gs_res, gs_err = _gas_upload_binary(
+                signed_pdf_name,
+                signed_pdf_bytes,
+                "application/pdf",
+                _gdrive_drawing_folder_parts(folder_meta),
+                replace_existing=True,
+            )
+        else:
+            gs_res, gs_err = _gdrive_upload_binary(
+                signed_pdf_name,
+                signed_pdf_bytes,
+                "application/pdf",
+                _gdrive_drawing_folder_parts(folder_meta),
+                replace_existing=True,
+            )
+        if not gs_res:
+            return False, f"Google Drive upload failed: {gs_err}"
+        target_rev["drive_signed_file_id"] = str(gs_res["id"])
+        target_rev["drive_signed_url"] = str(gs_res.get("webViewLink", ""))
+        target_rev["signed_pdf_name"] = signed_pdf_name
+        dest_lbl = "5 TB Google Drive (Apps Script)" if _gas_is_configured() else "Google Drive"
+    else:
+        signed_rel = f"registry/signed_pdfs/{stn_slug}/{signed_pdf_name}"
+        ok_pdf, msg_pdf = _vc_write_file_bytes(
+            signed_rel,
+            signed_pdf_bytes,
+            f"CTR Attach Signed PDF {drg_no} SH-{sheet_no} {target_rev['rev']}",
+        )
+        if not ok_pdf:
+            return False, f"Failed to save signed PDF: {msg_pdf}"
+        target_rev["signed_pdf_path"] = signed_rel
+        target_rev["signed_pdf_name"] = signed_pdf_name
+        dest_lbl = "central repository"
+
+    target_rev["signed_pdf_uploaded_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if signature_mode:
+        target_rev["signature_mode"] = signature_mode
+
+    ok_reg, msg_reg = vc_save_registry(
+        reg,
+        f"CTR Link Signed PDF {drg_no} SH-{sheet_no} {target_rev['rev']}",
+    )
+    if not ok_reg:
+        return False, f"Signed PDF uploaded, but registry update failed: {msg_reg}"
+
+    if not _gas_is_configured() and _gdrive_is_configured():
+        try:
+            _, _, _, root_name = _gdrive_config()
+            _gdrive_upload_binary(
+                "_Master_Drawing_Register.xlsx",
+                vc_build_master_register_xlsx(reg),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                [root_name],
+                replace_existing=True,
+            )
+        except Exception:
+            pass
+
+    return True, f"Archived signed PDF to **{dest_lbl}** for **{drg_no} / SH-{sheet_no} · {target_rev['rev']}** (hash `{target_rev.get('short_hash', '')}` unchanged)."
+
+
+def vc_load_snapshot(snapshot_path: str, snapshot_file_id: str = "") -> Tuple[Optional[Dict], str]:
+    raw = None
+    err = ""
+    if snapshot_file_id and _gas_is_configured():
+        raw, err = _gas_download_file(snapshot_file_id)
+    if not raw and snapshot_path:
+        raw, _, err = _vc_read_file_bytes(snapshot_path)
+    if err or not raw:
+        return None, err or "Snapshot file not found."
+    try:
+        return json.loads(raw.decode("utf-8")), ""
+    except Exception as exc:
+        return None, f"Invalid snapshot JSON: {exc}"
+
+
+def vc_parse_verify_string(raw_text: str) -> Dict[str, str]:
+    """Parse a scanned QR URL, CTR_VERIFY|... tag, or compact 'R01-8F3A2C91' code."""
+    txt = str(raw_text or "").strip()
+    out = {"DRG": "", "SH": "", "REV": "", "HASH": ""}
+    if not txt:
+        return out
+    if "?" in txt and "verify=" in txt:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(txt).query)
+        out["DRG"] = (qs.get("verify", [""])[0] or "").strip()
+        out["SH"] = (qs.get("sh", [""])[0] or "").strip()
+        out["REV"] = (qs.get("rev", [""])[0] or "").strip().upper()
+        out["HASH"] = (qs.get("hash", [""])[0] or "").strip().upper()
+        return out
+    if "CTR_VERIFY|" in txt:
+        part = txt[txt.find("CTR_VERIFY|"):]
+        for token in part.split("|")[1:]:
+            if "=" in token:
+                k, v = token.split("=", 1)
+                k_u = k.strip().upper()
+                if k_u in out:
+                    out[k_u] = v.strip()
+        out["REV"] = out["REV"].upper()
+        out["HASH"] = out["HASH"].upper()
+        return out
+    m = re.fullmatch(r"(R\d+)\s*[-:|/ ]\s*([0-9A-Fa-f]{8,64})", txt)
+    if m:
+        out["REV"] = m.group(1).upper()
+        out["HASH"] = m.group(2).upper()[:8]
+        return out
+    if re.fullmatch(r"[0-9A-Fa-f]{8,64}", txt):
+        out["HASH"] = txt.upper()[:8]
+    return out
+
+
+def vc_extract_pdf_verify_tag(pdf_bytes: bytes) -> Optional[Dict[str, str]]:
+    """Extract embedded CTR_VERIFY metadata tag from an exported CTR Studio PDF."""
+    if not pdf_bytes:
+        return None
+    candidates: List[str] = []
+    if HAS_PYPDF:
+        try:
+            reader = _pypdf.PdfReader(io.BytesIO(pdf_bytes))
+            md = reader.metadata or {}
+            for k in ("/Subject", "/Keywords", "/Title"):
+                v = md.get(k)
+                if v:
+                    candidates.append(str(v))
+        except Exception:
+            pass
+    try:
+        latin = pdf_bytes.decode("latin-1", errors="ignore")
+        for m in re.finditer(r"CTR_VERIFY\|[A-Za-z0-9._=\-|/ ]{10,220}", latin):
+            candidates.append(m.group(0))
+    except Exception:
+        pass
+
+    for c_str in candidates:
+        if "CTR_VERIFY|" in c_str:
+            parsed = vc_parse_verify_string(c_str)
+            if parsed.get("HASH") or parsed.get("DRG"):
+                return parsed
+    return None
+
+
+def vc_verify_lookup(
+    drg_no: str,
+    sheet_no: str,
+    short_hash: str,
+    rev_hint: str = "",
+    registry: Optional[Dict] = None,
+) -> Dict:
+    """Cross-check a drawing's (DRG_NO, SHEET, HASH) against the central GitHub/local registry."""
+    if registry is None:
+        registry, _ = vc_load_registry(force_refresh=False)
+
+    h_clean = str(short_hash or "").strip().upper()[:8]
+    drg_clean = str(drg_no or "").strip()
+    sh_clean = str(sheet_no or "").strip()
+    drawings = registry.get("drawings") or {}
+
+    d_entry = None
+    dkey = ""
+    if drg_clean and sh_clean:
+        dkey = _vc_drawing_key(drg_clean, sh_clean)
+        d_entry = drawings.get(dkey)
+    elif h_clean:
+        for k, entry in drawings.items():
+            for r in entry.get("revisions", []):
+                if str(r.get("short_hash", "")).upper() == h_clean:
+                    dkey = k
+                    d_entry = entry
+                    break
+            if d_entry:
+                break
+
+    if not d_entry or not d_entry.get("revisions"):
+        return {
+            "verdict": "NOT_FOUND",
+            "title": "NOT FOUND IN CENTRAL REGISTRY",
+            "detail": f"No approved revision exists in the central repository for `{drg_clean or '?'} / SH-{sh_clean or '?'}` (hash `{h_clean or '?'}`). Treat this sheet as an UNAPPROVED DRAFT.",
+            "dkey": dkey,
+            "entry": None,
+            "matched_rev": None,
+            "latest_rev": None,
+        }
+
+    revs = d_entry.get("revisions", [])
+    latest = None
+    for r in reversed(revs):
+        if str(r.get("status", "")).upper() == "APPROVED":
+            latest = r
+            break
+
+    matched = None
+    for r in reversed(revs):
+        if h_clean and (
+            str(r.get("short_hash", "")).upper() == h_clean
+            or str(r.get("full_hash", "")).upper().startswith(h_clean)
+        ):
+            matched = r
+            break
+
+    if latest and matched and matched.get("rev") == latest.get("rev"):
+        return {
+            "verdict": "VALID_LATEST",
+            "title": "VALID & LATEST APPROVED DRAWING",
+            "detail": f"Matches central approved revision **{latest.get('rev')}** (`{latest.get('short_hash')}`), approved by **{latest.get('approved_by')}** on **{latest.get('approved_date')}**.",
+            "dkey": dkey,
+            "entry": d_entry,
+            "matched_rev": matched,
+            "latest_rev": latest,
+        }
+
+    if matched is not None and latest is not None:
+        return {
+            "verdict": "SUPERSEDED",
+            "title": "SUPERSEDED / OUTDATED VERSION — DO NOT EXECUTE",
+            "detail": f"This sheet is older revision **{matched.get('rev')}** (`{matched.get('short_hash')}`). Central repository now has newer approved revision **{latest.get('rev')}** (`{latest.get('short_hash')}`) dated **{latest.get('approved_date')}** ({latest.get('particulars')}).",
+            "dkey": dkey,
+            "entry": d_entry,
+            "matched_rev": matched,
+            "latest_rev": latest,
+        }
+
+    return {
+        "verdict": "UNAPPROVED_OR_MODIFIED",
+        "title": "UNAPPROVED DRAFT OR MODIFIED DRAWING",
+        "detail": f"Hash `{h_clean or '?'}` does NOT match any approved revision for `{d_entry.get('drg_no')} / SH-{d_entry.get('sheet')}`. Latest central approved revision is **{latest.get('rev') if latest else 'None'}** (`{latest.get('short_hash') if latest else '—'}`).",
+        "dkey": dkey,
+        "entry": d_entry,
+        "matched_rev": None,
+        "latest_rev": latest,
+    }
+
+
+def vc_compute_terminal_diff(old_rows: List[Dict], new_rows: List[Dict]) -> pd.DataFrame:
+    """Compute a terminal-level diff table between two snapshot row lists."""
+    def _index_rows(rows):
+        idx = {}
+        for r in rows or []:
+            k = (str(r.get("RowID", "")).strip(), int(r.get("Start") or 0), int(r.get("End") or 0))
+            idx[k] = r
+        return idx
+
+    old_map = _index_rows(old_rows)
+    new_map = _index_rows(new_rows)
+    all_keys = sorted(set(old_map.keys()) | set(new_map.keys()), key=lambda x: (x[0], x[1], x[2]))
+    cmp_fields = ["Function", "GroupHeader", "TopCable", "Looped", "CableDetail", "Symbol"]
+    diffs = []
+    for k in all_keys:
+        rid, s, e = k
+        pin_lbl = f"{s:02d}" if s == e else f"{s:02d}–{e:02d}"
+        if k not in old_map:
+            nr = new_map[k]
+            summary = f"Fn='{nr.get('Function', '')}' Sym='{nr.get('Symbol', '')}' Top='{nr.get('TopCable', '')}' Bot='{nr.get('CableDetail', '')}'"
+            diffs.append({"Change": "Added", "Row": rid, "Pins": pin_lbl, "Details": summary})
+        elif k not in new_map:
+            orw = old_map[k]
+            summary = f"Removed Fn='{orw.get('Function', '')}' Sym='{orw.get('Symbol', '')}'"
+            diffs.append({"Change": "Removed", "Row": rid, "Pins": pin_lbl, "Details": summary})
+        else:
+            orw, nr = old_map[k], new_map[k]
+            changed_parts = []
+            for f in cmp_fields:
+                ov = str(orw.get(f, "")).replace("\n", "\\n")
+                nv = str(nr.get(f, "")).replace("\n", "\\n")
+                if ov != nv:
+                    changed_parts.append(f"{f}: '{ov}' -> '{nv}'")
+            if changed_parts:
+                diffs.append({"Change": "Modified", "Row": rid, "Pins": pin_lbl, "Details": " | ".join(changed_parts)})
+    return pd.DataFrame(diffs, columns=["Change", "Row", "Pins", "Details"])
+
+
+def vc_build_master_register_xlsx(registry: Dict) -> bytes:
+    """Generate a styled Master Drawing Register (.xlsx) for CRS / S&T audits."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Master_Drawing_Register"
+    navy = PatternFill("solid", fgColor="0F3D4C")
+    zebra = PatternFill("solid", fgColor="F8FAFC")
+    white = PatternFill("solid", fgColor="FFFFFF")
+    thin = Side(style="thin", color="CBD5E1")
+    bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    headers = [
+        "Drawing No", "Sheet", "Station", "Location", "Heading",
+        "Latest Rev", "Short Hash", "Status", "Approved Date",
+        "Approved By", "Signature Mode", "Signed PDF Archived", "Particulars", "Total Revs",
+    ]
+    ws.merge_cells("A1:N1")
+    ws["A1"] = f"CTR STUDIO — CENTRAL MASTER DRAWING REGISTER (Generated {datetime.datetime.now().strftime('%d-%m-%Y %H:%M')})"
+    ws["A1"].font = Font(name="Calibri", size=12, bold=True, color="FFFFFF")
+    ws["A1"].fill = navy
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 24
+
+    ws.row_dimensions[2].height = 22
+    for ci, h in enumerate(headers, start=1):
+        c = ws.cell(row=2, column=ci, value=h)
+        c.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="334E68")
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        c.border = bdr
+
+    r_idx = 3
+    for dkey in sorted((registry.get("drawings") or {}).keys()):
+        entry = registry["drawings"][dkey]
+        revs = entry.get("revisions", [])
+        latest = next((r for r in reversed(revs) if str(r.get("status", "")).upper() == "APPROVED"), revs[-1] if revs else {})
+        vals = [
+            entry.get("drg_no", ""),
+            entry.get("sheet", ""),
+            entry.get("station", ""),
+            entry.get("location", ""),
+            entry.get("heading", ""),
+            latest.get("rev", ""),
+            latest.get("short_hash", ""),
+            latest.get("status", ""),
+            latest.get("approved_date", ""),
+            latest.get("approved_by", ""),
+            latest.get("signature_mode", ""),
+            "YES (Drive)" if latest.get("drive_signed_file_id") else ("YES" if latest.get("signed_pdf_path") else "NO"),
+            latest.get("particulars", ""),
+            len(revs),
+        ]
+        fill = zebra if r_idx % 2 == 0 else white
+        for ci, v in enumerate(vals, start=1):
+            c = ws.cell(row=r_idx, column=ci, value=v)
+            c.font = Font(name="Calibri", size=10, color="0F172A")
+            c.fill = fill
+            c.border = bdr
+            c.alignment = Alignment(horizontal="center" if ci in (2, 6, 7, 8, 9, 12, 14) else "left", vertical="center", wrap_text=True)
+        ws.row_dimensions[r_idx].height = 20
+        r_idx += 1
+
+    widths = {1: 22, 2: 8, 3: 16, 4: 18, 5: 18, 6: 11, 7: 12, 8: 12, 9: 14, 10: 18, 11: 26, 12: 18, 13: 36, 14: 11}
+    for ci, w in widths.items():
+        ws.column_dimensions[openpyxl.utils.get_column_letter(ci)].width = w
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# ReportLab A3 Landscape PDF Engine (E.Co.R. / MRDL CTR Layout)
+# ---------------------------------------------------------------------------
+def draw_mrdl_frame(
+    c: canvas.Canvas,
+    meta: Dict[str, str],
+    alterations: Optional[List[Dict[str, str]]] = None,
+    vc_stamp: Optional[Dict] = None,
+):
+    """Draw A3 border, left-most ALTERATION column, optional QR/version stamp, SIP line, and bottom title block."""
+    alterations = alterations or []
+    inner_x = MARGIN
+    inner_y = MARGIN
+    inner_w = PAGE_WIDTH - 2 * MARGIN
+    inner_h = PAGE_HEIGHT - 2 * MARGIN
+    footer_top = inner_y + FOOTER_H
+    draw_left = inner_x + ALT_COL_W
+
+    # 1. Outer A3 Border
+    c.setStrokeColor(colors.black)
+    c.setFillColor(colors.black)
+    c.setLineWidth(1.4)
+    c.rect(inner_x, inner_y, inner_w, inner_h)
+
+    # 2. Left-most ALTERATION column (top border down to footer_top)
+    c.setLineWidth(0.9)
+    c.line(draw_left, footer_top, draw_left, PAGE_HEIGHT - MARGIN)
+    c.setFont("Helvetica-Bold", 8.5)
+    c.drawCentredString(inner_x + ALT_COL_W / 2, PAGE_HEIGHT - MARGIN - 24, "ALTERATION")
+
+    has_vc_box = bool(vc_stamp and vc_stamp.get("show_stamp", True))
+    alt_floor_y = footer_top + (96.0 if has_vc_box else 14.0)
+    alt_y = PAGE_HEIGHT - MARGIN - 46
+    for alt in alterations:
+        if alt_y < alt_floor_y:
+            break
+        alt_no = str(alt.get("AltNo", "")).strip()
+        alt_dt = str(alt.get("Date", "")).strip()
+        alt_part = str(alt.get("Particulars", "")).strip()
+        alt_sign = str(alt.get("Sign", "")).strip()
+        header_line = f"{alt_no} {alt_dt}".strip()
+        if header_line:
+            c.setFont("Helvetica-Bold", 6.8)
+            c.drawString(inner_x + 4, alt_y, header_line[:18])
+            alt_y -= 9
+        c.setFont("Helvetica", 6.5)
+        cur_ln = ""
+        for w in alt_part.split():
+            if len(cur_ln) + len(w) + 1 <= 18:
+                cur_ln = f"{cur_ln} {w}".strip()
+            else:
+                if alt_y > alt_floor_y - 4:
+                    c.drawString(inner_x + 4, alt_y, cur_ln)
+                    alt_y -= 8.5
+                cur_ln = w
+        if cur_ln and alt_y > alt_floor_y - 4:
+            c.drawString(inner_x + 4, alt_y, cur_ln)
+            alt_y -= 8.5
+        if alt_sign and alt_y > alt_floor_y - 4:
+            c.setFont("Helvetica-Oblique", 6.2)
+            c.drawString(inner_x + 4, alt_y, f"Sign: {alt_sign[:12]}")
+            alt_y -= 9
+        c.setLineWidth(0.4)
+        c.line(inner_x + 3, alt_y + 3, draw_left - 3, alt_y + 3)
+        alt_y -= 7
+
+    # 2b. Compact Version Control QR Code & Short Hash Box at bottom of ALTERATION column
+    if has_vc_box:
+        box_top = footer_top + 88.0
+        cx_alt = inner_x + ALT_COL_W / 2.0
+        c.setStrokeColor(colors.black)
+        c.setFillColor(colors.black)
+        c.setLineWidth(0.75)
+        c.line(inner_x, box_top, draw_left, box_top)
+        c.setFont("Helvetica-Bold", 5.6)
+        c.drawCentredString(cx_alt, box_top - 7.5, "VERSION / VERIFY")
+
+        qr_payload = str(vc_stamp.get("qr_payload", "")).strip()
+        if HAS_RL_QR and qr_payload:
+            try:
+                qr_w = rl_qr.QrCodeWidget(qr_payload, barLevel="M")
+                b = qr_w.getBounds()
+                bw = max(1.0, b[2] - b[0])
+                bh = max(1.0, b[3] - b[1])
+                q_size = 46.0
+                d_qr = RLDrawing(q_size, q_size, transform=[q_size / bw, 0, 0, q_size / bh, 0, 0])
+                d_qr.add(qr_w)
+                rl_renderPDF.draw(d_qr, c, cx_alt - q_size / 2.0, footer_top + 28.0)
+            except Exception:
+                pass
+
+        rev_txt = str(vc_stamp.get("rev", "DRAFT"))
+        hash_txt = str(vc_stamp.get("short_hash", ""))
+        status_txt = str(vc_stamp.get("status", "DRAFT")).upper()
+        c.setFillColor(colors.black)
+        c.setFont("Helvetica-Bold", 5.8)
+        c.drawCentredString(cx_alt, footer_top + 20.0, f"{rev_txt} | {hash_txt}")
+        c.setFont("Helvetica-Bold", 5.2)
+        if status_txt == "APPROVED":
+            dt_short = str(vc_stamp.get("approved_at", ""))[:10]
+            c.drawCentredString(cx_alt, footer_top + 12.0, f"APPROVED {dt_short}".strip())
+        elif status_txt == "SUPERSEDED":
+            c.drawCentredString(cx_alt, footer_top + 12.0, "SUPERSEDED REV")
+        else:
+            c.drawCentredString(cx_alt, footer_top + 12.0, "UNAPPROVED DRAFT")
+        c.setFont("Helvetica", 4.8)
+        c.drawCentredString(cx_alt, footer_top + 4.5, "SCAN QR TO CROSS-CHECK")
+
+    # 2c. Optional subtle diagonal DRAFT / SUPERSEDED watermark drawn behind terminal rows
+    if vc_stamp and vc_stamp.get("show_draft_watermark", True):
+        st_u = str(vc_stamp.get("status", "DRAFT")).upper()
+        if st_u in ("DRAFT", "SUPERSEDED"):
+            wm_text = "DRAFT — NOT FOR SITE EXECUTION" if st_u == "DRAFT" else "SUPERSEDED — CHECK LATEST REVISION"
+            c.saveState()
+            c.translate(draw_left + (PAGE_WIDTH - MARGIN - draw_left) / 2.0, footer_top + (PAGE_HEIGHT - MARGIN - footer_top) / 2.0)
+            c.rotate(26)
+            c.setFillColor(colors.Color(0.90, 0.90, 0.90))
+            c.setFont("Helvetica-Bold", 38)
+            c.drawCentredString(0, 0, wm_text)
+            c.restoreState()
+            c.setFillColor(colors.black)
+
+    # 3. Sheet Heading centered in drawing canvas
+    draw_center_x = draw_left + (PAGE_WIDTH - MARGIN - draw_left) / 2
+    c.setFont("Helvetica-Bold", 14.5)
+    c.drawCentredString(draw_center_x, PAGE_HEIGHT - MARGIN - 28, str(meta.get("HEADING", "")))
+
+    # 4. SIP / PCSTE Reference line directly above bottom title block
+    sip_ref = str(meta.get("SIP_REF", "")).strip()
+    if sip_ref:
+        c.setFont("Helvetica", 7.8)
+        c.drawRightString(PAGE_WIDTH - MARGIN - 4, footer_top + 4, sip_ref)
+
+    # 5. Full-width Bottom Title Block (8 proportional sections)
+    c.setLineWidth(1.2)
+    c.line(inner_x, footer_top, PAGE_WIDTH - MARGIN, footer_top)
+
+    ratios = [0.165, 0.105, 0.050, 0.185, 0.150, 0.125, 0.140, 0.080]
+    xs = [inner_x]
+    for r in ratios:
+        xs.append(xs[-1] + inner_w * r)
+    xs[-1] = PAGE_WIDTH - MARGIN
+
+    c.setLineWidth(0.9)
+    for x in xs[1:-1]:
+        c.line(x, inner_y, x, footer_top)
+
+    hdr_y = footer_top - 16
+    desig_y = inner_y + 15
+
+    # Box 0: PREPARED BY
+    c.line(xs[0], hdr_y, xs[1], hdr_y)
+    c.setFont("Helvetica-Bold", 8.5)
+    c.drawCentredString((xs[0] + xs[1]) / 2, hdr_y + 4.5, "PREPARED BY")
+    c.setFont("Helvetica-Bold", 9.0)
+    c.drawCentredString((xs[0] + xs[1]) / 2, inner_y + (FOOTER_H - 16) / 2 - 3, str(meta.get("PREPARED_BY", "")))
+
+    # Box 1: DRAWN BY
+    c.line(xs[1], hdr_y, xs[2], hdr_y)
+    c.line(xs[1], desig_y, xs[2], desig_y)
+    c.setFont("Helvetica-Bold", 8.5)
+    c.drawCentredString((xs[1] + xs[2]) / 2, hdr_y + 4.5, "DRAWN BY")
+    drawn_by = str(meta.get("DRAWN_BY", "")).strip()
+    if drawn_by:
+        c.setFont("Helvetica", 7.5)
+        c.drawCentredString((xs[1] + xs[2]) / 2, inner_y + 4.5, drawn_by[:22])
+
+    # Box 2: Railway / Division
+    c.setFont("Times-Roman", 11)
+    c.drawCentredString((xs[2] + xs[3]) / 2, inner_y + FOOTER_H * 0.56, str(meta.get("RAILWAY", "E.Co.R.")))
+    c.setFont("Helvetica", 8)
+    c.drawCentredString((xs[2] + xs[3]) / 2, inner_y + 5, str(meta.get("DIVISION", "DIV-KUR")))
+
+    # Box 3: CHECKED (split into 2 sub-columns)
+    mid_chk = xs[3] + (xs[4] - xs[3]) * 0.44
+    c.line(xs[3], hdr_y, xs[4], hdr_y)
+    c.line(xs[3], desig_y, xs[4], desig_y)
+    c.line(mid_chk, inner_y, mid_chk, hdr_y)
+    c.setFont("Helvetica", 7.5)
+    c.drawCentredString((xs[3] + xs[4]) / 2, hdr_y + 4.5, "CHECKED")
+    c.setFont("Helvetica", 7.0)
+    c.drawCentredString((xs[3] + mid_chk) / 2, inner_y + 4.5, str(meta.get("CHECKED_1", ""))[:18])
+    c.drawCentredString((mid_chk + xs[4]) / 2, inner_y + 4.5, str(meta.get("CHECKED_2", ""))[:20])
+
+    # Box 4: APPROVED
+    c.line(xs[4], hdr_y, xs[5], hdr_y)
+    c.line(xs[4], desig_y, xs[5], desig_y)
+    c.setFont("Helvetica", 7.5)
+    c.drawCentredString((xs[4] + xs[5]) / 2, hdr_y + 4.5, "APPROVED")
+    c.setFont("Helvetica", 7.0)
+    c.drawCentredString((xs[4] + xs[5]) / 2, inner_y + 4.5, str(meta.get("APPROVED_BY", ""))[:24])
+
+    # Box 5: LOCATION & DRAWING TITLE
+    cx5 = (xs[5] + xs[6]) / 2
+    loc_line = str(meta.get("LOCATION", "")).strip()
+    title_raw = str(meta.get("TITLE", "CABLE LAYOUT & TERMINATION DETAILS")).strip()
+    if "&" in title_raw:
+        t1, t2 = title_raw.split("&", 1)
+        title_lines = [loc_line, f"{t1.strip()} &", t2.strip()]
+    else:
+        title_lines = [loc_line, title_raw]
+    c.setFont("Helvetica", 8.5)
+    start_ty = footer_top - 22
+    for idx_l, tline in enumerate(title_lines[:3]):
+        c.drawCentredString(cx5, start_ty - idx_l * 14, tline[:28])
+
+    # Box 6: STATION NAME
+    c.setFont("Times-Bold", 12.5)
+    c.drawCentredString((xs[6] + xs[7]) / 2, inner_y + FOOTER_H / 2 - 4, str(meta.get("STATION", "")))
+
+    # Box 7: SH NO. / DRG NO. / DRG SUB
+    c.line(xs[7], footer_top - 14, xs[8], footer_top - 14)
+    c.line(xs[7], inner_y + 24, xs[8], inner_y + 24)
+    c.setFont("Helvetica", 7.2)
+    c.drawString(xs[7] + 4, footer_top - 10, f"SH NO :   {meta.get('SHEET', '')}")
+
+    drg_no = str(meta.get("DRG_NO", "")).strip()
+    c.setFont("Helvetica", 8.5)
+    if len(drg_no) > 13 and "." in drg_no:
+        split_at = drg_no.rfind(".", 0, 14) + 1
+        c.drawString(xs[7] + 3, footer_top - 27, drg_no[:split_at])
+        c.drawString(xs[7] + 3, footer_top - 39, drg_no[split_at:])
+    else:
+        c.drawString(xs[7] + 3, footer_top - 33, drg_no)
+
+    c.setFont("Helvetica", 8.5)
+    c.drawString(xs[7] + 8, inner_y + 8, str(meta.get("DRG_SUB", "OD")))
+
+
+def draw_ara_pin(c: canvas.Canvas, cx: float, cy_bottom: float, pin_num: int, pin_h: float = 24.0):
+    """Draw one vertical oblong ARA terminal link with screw circles and rotated number."""
+    half_w = 2.6
+    r = 1.9
+    cy_top = cy_bottom + pin_h
+
+    c.setStrokeColor(colors.black)
+    c.setFillColor(colors.white)
+    c.setLineWidth(0.8)
+    c.roundRect(cx - half_w, cy_bottom - 2.6, 2 * half_w, pin_h + 5.2, half_w, stroke=1, fill=1)
+
+    c.setLineWidth(0.75)
+    c.circle(cx, cy_top, r, stroke=1, fill=1)
+    c.circle(cx, cy_bottom, r, stroke=1, fill=1)
+    c.setFillColor(colors.black)
+    c.circle(cx, cy_top, 0.75, stroke=0, fill=1)
+    c.circle(cx, cy_bottom, 0.75, stroke=0, fill=1)
+
+    c.saveState()
+    c.translate(cx - 5.2, cy_bottom + pin_h / 2)
+    c.rotate(90)
+    c.setFont("Helvetica-Bold", 6.5)
+    c.drawCentredString(0, 0, f"{pin_num:02d}")
+    c.restoreState()
+
+
+def _get_entry_symbol_adjustment(
+    symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]],
+    sheet_id: int,
+    row_id: str,
+    start: int,
+    end: int,
+    default_scale: float,
+) -> Tuple[float, float, float, float]:
+    """Return (eff_scale, dx, dy, func_dy) for a specific (sheet_id, RowID, Start, End) entry."""
+    if not symbol_adjustments:
+        return max(0.3, float(default_scale)), 0.0, 0.0, 0.0
+    adj = symbol_adjustments.get((int(sheet_id), str(row_id).strip(), int(start), int(end)))
+    if not adj:
+        return max(0.3, float(default_scale)), 0.0, 0.0, 0.0
+    eff_scale = max(0.3, float(adj.get("scale", default_scale)))
+    dx = float(adj.get("dx", 0.0))
+    dy = float(adj.get("dy", 0.0))
+    func_dy = float(adj.get("func_dy", 0.0))
+    return eff_scale, dx, dy, func_dy
+
+
+def _adjustments_fingerprint(
+    symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]],
+) -> Tuple:
+    if not symbol_adjustments:
+        return ()
+    return tuple(
+        (
+            k,
+            round(float(v.get("scale", 1.0)), 3),
+            round(float(v.get("dx", 0.0)), 2),
+            round(float(v.get("dy", 0.0)), 2),
+            round(float(v.get("func_dy", 0.0)), 2),
+        )
+        for k, v in sorted(symbol_adjustments.items())
+    )
+
+
+
+def _measure_pdf_text_width_pt(text: str, font_size: float = 6.8, font_name: str = "Helvetica") -> float:
+    """Measure rendered single-line text width in points for collision & skyline checks."""
+    clean = str(text or "")
+    if not clean:
+        return 0.0
+    try:
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+        return float(stringWidth(clean, font_name, font_size))
+    except Exception:
+        return len(clean) * font_size * 0.56
+
+
+def _intervals_overlap(l1: float, r1: float, l2: float, r2: float, pad: float = 2.0) -> bool:
+    return (r1 + pad) >= l2 and (r2 + pad) >= l1
+
+
+def _compute_ctr_row_layout(
+    row_id: str,
+    group_df: pd.DataFrame,
+    strip_x: float,
+    pin_pitch: float,
+    symbol_library: Optional[Dict[str, Image.Image]] = None,
+    available_symbol_keys: Optional[List[str]] = None,
+    symbol_placement: str = "replace",
+    group_style: str = "detached_bracket",
+    auto_match_keys: Optional[List[str]] = None,
+    symbol_scale: float = 1.35,
+    show_symbol_pin_nums: bool = False,
+    symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]] = None,
+    sheet_id: int = 0,
+    is_dxf: bool = False,
+) -> Dict:
+    """Compute exact per-element relative Y positions and X-interval top/bottom skylines for one CTR row.
+
+    All Y values are relative to row_y = 0 (positive upward, negative downward).
+    Single source of truth shared by PDF rendering, DXF/DWG rendering, and pairwise row-pitch spacing.
+    """
+    pin_h = 24.0
+    pin_top = pin_h
+    sorted_df = group_df.sort_values("Start")
+
+    def pin_x(n: int) -> float:
+        return strip_x + (n - 1) * pin_pitch
+
+    active_pins = set()
+    replaced_pins = set()
+    entries = []
+    # Skylines: list of (x_left, x_right, y_edge)
+    top_boxes: List[Tuple[float, float, float]] = []
+    bot_boxes: List[Tuple[float, float, float]] = []
+
+    sym_keys_pool = (
+        list(available_symbol_keys)
+        if available_symbol_keys is not None
+        else list((symbol_library or {}).keys())
+    )
+
+    for _, r in sorted_df.iterrows():
+        s = int(r["Start"])
+        e = int(r["End"])
+        if s <= 0 or e < s:
+            continue
+        sym_col = str(r.get("Symbol", "")).strip()
+        func_text = str(r.get("Function", "")).strip()
+        if _is_blank_entry(row_id, s, e, func_text, sym_col):
+            continue
+
+        if is_dxf:
+            sym_key = resolve_symbol_key(sym_col, func_text, sym_keys_pool, auto_match_keys=auto_match_keys)
+            if sym_key is None and sym_col:
+                sym_key = os.path.splitext(sym_col.upper())[0]
+            sym_img = None
+            has_symbol = sym_key is not None
+        else:
+            sym_key, sym_img = resolve_symbol(
+                sym_col, func_text, symbol_library or {}, auto_match_keys=auto_match_keys
+            )
+            has_symbol = sym_img is not None
+
+        for p in range(s, e + 1):
+            active_pins.add(p)
+            if has_symbol and symbol_placement == "replace":
+                replaced_pins.add(p)
+
+        x_s, x_e = pin_x(s), pin_x(e)
+        x_mid = (x_s + x_e) / 2.0
+        span_w = max(pin_pitch * 0.85, (x_e - x_s) + pin_pitch * 0.55)
+        lines = [ln.strip() for ln in func_text.split("\n") if ln.strip()]
+        is_looped = bool(r.get("Looped", False))
+
+        ent = {
+            "row": r,
+            "s": s,
+            "e": e,
+            "x_s": x_s,
+            "x_e": x_e,
+            "x_mid": x_mid,
+            "span_w": span_w,
+            "func_text": func_text,
+            "lines": lines,
+            "is_looped": is_looped,
+            "sym_key": sym_key,
+            "sym_img": sym_img,
+            "has_symbol": has_symbol,
+        }
+
+        if has_symbol and symbol_placement == "replace":
+            eff_scale, dx, dy, func_dy = _get_entry_symbol_adjustment(
+                symbol_adjustments, sheet_id, row_id, s, e, symbol_scale
+            )
+            if sym_img is not None:
+                aspect = sym_img.width / max(1, sym_img.height)
+                max_h = (pin_h + 4.0) * eff_scale
+                max_w = span_w * eff_scale
+                sym_w = min(max_w, max_h * aspect)
+                sym_h = sym_w / max(0.05, aspect)
+                if sym_h > max_h:
+                    sym_h = max_h
+                    sym_w = sym_h * aspect
+            else:
+                sym_w = span_w * eff_scale
+                sym_h = pin_h * eff_scale
+            sym_cx = x_mid + dx
+            sym_bottom = (pin_h - sym_h) / 2.0 + dy
+            lbl_base = max(pin_top + 4.5 + dy, sym_bottom + sym_h + 3.5) + func_dy
+            top_ink = sym_bottom + sym_h
+            if lines:
+                line_step = 8.2 if not is_dxf else 7.6
+                top_ink = max(top_ink, lbl_base + (len(lines) - 1) * line_step + 5.2)
+            max_lw = max((_measure_pdf_text_width_pt(ln, 6.8) for ln in lines), default=0.0)
+            half_w = max(sym_w / 2.0, max_lw / 2.0) + 1.5
+            top_boxes.append((sym_cx - half_w, sym_cx + half_w, top_ink))
+            bot_edge = sym_bottom
+            if show_symbol_pin_nums:
+                tag_y = min(-5.2, sym_bottom - 5.2)
+                bot_edge = min(bot_edge, tag_y - 1.5)
+            bot_boxes.append((sym_cx - sym_w / 2.0 - 1.5, sym_cx + sym_w / 2.0 + 1.5, bot_edge))
+            ent.update({
+                "mode": "sym_replace",
+                "sym_w": sym_w,
+                "sym_h": sym_h,
+                "sym_cx": sym_cx,
+                "sym_bottom": sym_bottom,
+                "lbl_base": lbl_base,
+                "dx": dx,
+                "dy": dy,
+                "func_dy": func_dy,
+            })
+
+        elif has_symbol and symbol_placement == "above":
+            eff_scale, dx, dy, func_dy = _get_entry_symbol_adjustment(
+                symbol_adjustments, sheet_id, row_id, s, e, symbol_scale
+            )
+            if sym_img is not None:
+                aspect = sym_img.width / max(1, sym_img.height)
+                max_h = 15.0 * eff_scale
+                max_w = span_w * eff_scale
+                sym_w = min(max_w, max_h * aspect)
+                sym_h = sym_w / max(0.05, aspect)
+                if sym_h > max_h:
+                    sym_h = max_h
+                    sym_w = sym_h * aspect
+            else:
+                sym_w = span_w * eff_scale
+                sym_h = 14.5 * eff_scale
+            sym_cx = x_mid + dx
+            sym_y = pin_top + (4.5 if not is_dxf else 5.5) + dy
+            if e > s:
+                lbl_base = sym_y + sym_h + (3.0 if not is_dxf else 5.0) + func_dy
+                line_step = 8.2 if not is_dxf else 7.6
+                top_ink = sym_y + sym_h
+                if lines:
+                    top_ink = max(top_ink, lbl_base + (len(lines) - 1) * line_step + 5.2)
+                max_lw = max((_measure_pdf_text_width_pt(ln, 6.8) for ln in lines), default=0.0)
+                half_w = max(sym_w / 2.0, max_lw / 2.0) + 1.5
+                top_boxes.append((sym_cx - half_w, sym_cx + half_w, top_ink))
+            else:
+                v_txt = func_text.replace("\n", " ")
+                lbl_base = sym_y + sym_h + (3.0 if not is_dxf else 4.5) + func_dy
+                v_w = _measure_pdf_text_width_pt(v_txt, 6.8) if v_txt else 0.0
+                top_ink = max(sym_y + sym_h, lbl_base + v_w)
+                top_boxes.append((min(x_s - 3.5, sym_cx - sym_w / 2.0 - 1.5), max(x_s + 4.5, sym_cx + sym_w / 2.0 + 1.5), top_ink))
+            bot_boxes.append((x_s - 3.0, x_e + 3.0, -2.6))
+            ent.update({
+                "mode": "sym_above",
+                "sym_w": sym_w,
+                "sym_h": sym_h,
+                "sym_cx": sym_cx,
+                "sym_y": sym_y,
+                "lbl_base": lbl_base,
+                "dx": dx,
+                "dy": dy,
+                "func_dy": func_dy,
+            })
+
+        else:
+            pad_x = min(3.8, pin_pitch * 0.16)
+            if e > s:
+                bx1, bx2 = x_s - pad_x, x_e + pad_x
+                br_y = pin_top + (7.5 if group_style == "horizontal_bar" else 8.6)
+                lbl_base = br_y + (3.2 if not is_dxf else 5.4)
+                line_step = 8.0 if not is_dxf else 7.6
+                top_ink = (lbl_base + (len(lines) - 1) * line_step + 5.2) if lines else br_y
+                max_lw = max((_measure_pdf_text_width_pt(ln, 6.8) for ln in lines), default=0.0)
+                top_boxes.append((min(bx1, x_mid - max_lw / 2.0) - 1.0, max(bx2, x_mid + max_lw / 2.0) + 1.0, top_ink))
+                bot_boxes.append((x_s - 3.0, x_e + 3.0, -2.6))
+                ent.update({
+                    "mode": "pin_group",
+                    "bx1": bx1,
+                    "bx2": bx2,
+                    "br_y": br_y,
+                    "lbl_base": lbl_base,
+                })
+            else:
+                v_txt = func_text.replace("\n", " ")
+                lbl_base = pin_top + (6.5 if not is_dxf else 8.5)
+                v_w = _measure_pdf_text_width_pt(v_txt, 6.8) if v_txt else 0.0
+                top_ink = max(pin_top + 2.6, lbl_base + v_w)
+                top_boxes.append((x_s - 3.2, x_s + 4.8, top_ink))
+                bot_boxes.append((x_s - 3.0, x_s + 3.0, -2.6))
+                ent.update({
+                    "mode": "pin_single",
+                    "lbl_base": lbl_base,
+                })
+
+        entries.append(ent)
+
+    if not entries:
+        return {
+            "entries": [],
+            "active_pins": set(),
+            "replaced_pins": set(),
+            "group_headers": [],
+            "top_cables": [],
+            "cable_details": [],
+            "top_boxes": [],
+            "bot_boxes": [],
+        }
+
+    # Place GroupHeaders cleanly above ONLY the elements they horizontally overlap
+    gh_items = []
+    for gh_text, gs, ge in compute_contiguous_spans(sorted_df, "GroupHeader"):
+        x_mid = (pin_x(gs) + pin_x(ge)) / 2.0
+        lines = [ln.strip() for ln in gh_text.split("\n") if ln.strip()]
+        if not lines:
+            continue
+        max_lw = max((_measure_pdf_text_width_pt(ln, 6.8) for ln in lines), default=0.0)
+        col_l = min(pin_x(gs) - 3.5, x_mid - max_lw / 2.0) - 1.5
+        col_r = max(pin_x(ge) + 3.5, x_mid + max_lw / 2.0) + 1.5
+        local_max = max(
+            (ty for bl, br, ty in top_boxes if _intervals_overlap(col_l, col_r, bl, br, pad=1.5)),
+            default=pin_top + 2.6,
+        )
+        gh_base_y = max(pin_top + (24.0 if not is_dxf else 27.0), local_max + 5.0)
+        line_step = 8.2 if not is_dxf else 8.0
+        gh_top_ink = gh_base_y + (len(lines) - 1) * line_step + 5.2
+        top_boxes.append((col_l, col_r, gh_top_ink))
+        gh_items.append({
+            "gs": gs,
+            "ge": ge,
+            "x_mid": x_mid,
+            "lines": lines,
+            "base_y": gh_base_y,
+            "line_step": line_step,
+        })
+
+    # Place TopCable brackets & labels cleanly above ONLY the elements they horizontally overlap
+    tc_items = []
+    pad_top = min(4.2, pin_pitch * 0.18)
+    for tc_text, ts, te in compute_contiguous_spans(sorted_df, "TopCable"):
+        x1, x2 = pin_x(ts) - pad_top, pin_x(te) + pad_top
+        x_mid = (x1 + x2) / 2.0
+        lines = [ln.strip() for ln in tc_text.split("\n") if ln.strip()]
+        if not lines:
+            continue
+        max_lw = max((_measure_pdf_text_width_pt(ln, 6.8) for ln in lines), default=0.0)
+        col_l = min(x1, x_mid - max_lw / 2.0) - 2.0
+        col_r = max(x2, x_mid + max_lw / 2.0) + 2.0
+        local_max = max(
+            (ty for bl, br, ty in top_boxes if _intervals_overlap(col_l, col_r, bl, br, pad=2.0)),
+            default=pin_top + 2.6,
+        )
+        if group_style == "horizontal_bar":
+            top_base_y = local_max + 5.5
+            tick_bot = top_base_y
+        else:
+            tick_bot = local_max + 4.2
+            top_base_y = tick_bot + 3.4
+        txt_base_y = top_base_y + (3.6 if not is_dxf else 5.4)
+        line_step = 8.2 if not is_dxf else 8.0
+        tc_top_ink = txt_base_y + (len(lines) - 1) * line_step + 5.2
+        top_boxes.append((col_l, col_r, tc_top_ink))
+        tc_items.append({
+            "x1": x1,
+            "x2": x2,
+            "x_mid": x_mid,
+            "lines": lines,
+            "tick_bot": tick_bot,
+            "base_y": top_base_y,
+            "txt_base_y": txt_base_y,
+            "line_step": line_step,
+        })
+
+    # Place bottom CableDetail brackets & labels cleanly below overlapping pins / symbols
+    cd_items = []
+    pad_cx = min(4.2, pin_pitch * 0.18)
+    for cd_text, cs, ce in compute_contiguous_spans(sorted_df, "CableDetail"):
+        x1, x2 = pin_x(cs) - pad_cx, pin_x(ce) + pad_cx
+        x_mid = (x1 + x2) / 2.0
+        lines = [ln.strip() for ln in cd_text.split("\n") if ln.strip()]
+        if not lines:
+            continue
+        max_lw = max((_measure_pdf_text_width_pt(ln, 7.2) for ln in lines), default=0.0)
+        col_l = min(x1, x_mid - max_lw / 2.0) - 2.0
+        col_r = max(x2, x_mid + max_lw / 2.0) + 2.0
+        local_min = min(
+            (by for bl, br, by in bot_boxes if _intervals_overlap(col_l, col_r, bl, br, pad=2.0)),
+            default=-2.6,
+        )
+        if group_style == "horizontal_bar":
+            bus_y = local_min - 7.5
+            tick_top = bus_y
+        else:
+            tick_top = local_min - 4.8
+            bus_y = tick_top - 3.0
+        txt_top_base = bus_y - (8.8 if not is_dxf else 7.6)
+        line_step = 8.4 if not is_dxf else 8.0
+        lowest_base = txt_top_base - (len(lines) - 1) * line_step
+        cd_bot_ink = lowest_base - 1.9
+        bot_boxes.append((col_l, col_r, cd_bot_ink))
+        cd_items.append({
+            "x1": x1,
+            "x2": x2,
+            "x_mid": x_mid,
+            "lines": lines,
+            "tick_top": tick_top,
+            "bus_y": bus_y,
+            "txt_top_base": txt_top_base,
+            "line_step": line_step,
+        })
+
+    return {
+        "entries": entries,
+        "active_pins": active_pins,
+        "replaced_pins": replaced_pins,
+        "group_headers": gh_items,
+        "top_cables": tc_items,
+        "cable_details": cd_items,
+        "top_boxes": top_boxes,
+        "bot_boxes": bot_boxes,
+    }
+
+
+def _compute_pairwise_row_pitch_pt(
+    prev_layout: Dict,
+    next_layout: Optional[Dict],
+    min_air_gap: float = 9.0,
+    min_pitch: float = 72.0,
+) -> float:
+    """Compute exact minimum center-to-center pitch between two adjacent rows via X-interval collision."""
+    if next_layout is None:
+        return min_pitch
+    req = min_pitch
+    prev_bots = prev_layout.get("bot_boxes") or []
+    next_tops = next_layout.get("top_boxes") or []
+    for bl, br, by in prev_bots:
+        for tl, tr, ty in next_tops:
+            if _intervals_overlap(bl, br, tl, tr, pad=3.0):
+                needed = (-by) + ty + min_air_gap
+                if needed > req:
+                    req = needed
+    return req
+
+
+def _layout_max_top_pt(layout: Dict) -> float:
+    return max((ty for _, _, ty in (layout.get("top_boxes") or [])), default=48.0)
+
+
+def _layout_max_bot_pt(layout: Dict) -> float:
+    return max((-by for _, _, by in (layout.get("bot_boxes") or [])), default=20.0)
+
+
+def draw_ctr_row(
+    c: canvas.Canvas,
+    row_id: str,
+    group_df: pd.DataFrame,
+    row_y: float,
+    strip_x: float,
+    pin_pitch: float,
+    symbol_library: Dict[str, Image.Image],
+    symbol_placement: str = "replace",
+    group_style: str = "detached_bracket",
+    auto_match_keys: Optional[List[str]] = None,
+    symbol_scale: float = 1.35,
+    show_symbol_pin_nums: bool = False,
+    symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]] = None,
+    sheet_id: int = 0,
+    precomputed_layout: Optional[Dict] = None,
+):
+    """Draw one horizontal CTR row using the unified skyline layout engine (zero overlaps)."""
+    pin_h = 24.0
+    if not _is_blank_row_id(row_id):
+        c.setFillColor(colors.black)
+        c.setFont("Times-Bold", 11.5)
+        c.drawCentredString(strip_x - 38, row_y + pin_h / 2 - 4, str(row_id))
+
+    layout = precomputed_layout if precomputed_layout is not None else _compute_ctr_row_layout(
+        row_id=row_id,
+        group_df=group_df,
+        strip_x=strip_x,
+        pin_pitch=pin_pitch,
+        symbol_library=symbol_library,
+        symbol_placement=symbol_placement,
+        group_style=group_style,
+        auto_match_keys=auto_match_keys,
+        symbol_scale=symbol_scale,
+        show_symbol_pin_nums=show_symbol_pin_nums,
+        symbol_adjustments=symbol_adjustments,
+        sheet_id=sheet_id,
+        is_dxf=False,
+    )
+    if not layout["entries"]:
+        return
+
+    def pin_x(n: int) -> float:
+        return strip_x + (n - 1) * pin_pitch
+
+    for n in sorted(layout["active_pins"]):
+        if n not in layout["replaced_pins"]:
+            draw_ara_pin(c, pin_x(n), row_y, n, pin_h=pin_h)
+
+    for ent in layout["entries"]:
+        mode = ent["mode"]
+        s, e = ent["s"], ent["e"]
+        x_s, x_e, x_mid = ent["x_s"], ent["x_e"], ent["x_mid"]
+        lines = ent["lines"]
+
+        if mode == "sym_replace":
+            img_reader = ImageReader(ent["sym_img"])
+            sym_w, sym_h = ent["sym_w"], ent["sym_h"]
+            sym_cx = ent["sym_cx"]
+            sym_bottom = row_y + ent["sym_bottom"]
+            c.drawImage(
+                img_reader,
+                sym_cx - sym_w / 2.0,
+                sym_bottom,
+                width=sym_w,
+                height=sym_h,
+                mask="auto",
+            )
+            c.setFillColor(colors.black)
+            if show_symbol_pin_nums:
+                c.setFont("Helvetica-Bold", 5.8)
+                term_tag = f"{s:02d}" if s == e else f"{s:02d}–{e:02d}"
+                tag_y = min(row_y - 5.2, sym_bottom - 5.2)
+                c.drawCentredString(sym_cx, tag_y, term_tag)
+            c.setFont("Helvetica", 6.8)
+            label_base_y = row_y + ent["lbl_base"]
+            for idx_l, ln in enumerate(reversed(lines)):
+                c.drawCentredString(sym_cx, label_base_y + idx_l * 8.2, ln)
+
+        elif mode == "sym_above":
+            img_reader = ImageReader(ent["sym_img"])
+            sym_w, sym_h = ent["sym_w"], ent["sym_h"]
+            sym_cx = ent["sym_cx"]
+            sym_y = row_y + ent["sym_y"]
+            c.drawImage(
+                img_reader,
+                sym_cx - sym_w / 2.0,
+                sym_y,
+                width=sym_w,
+                height=sym_h,
+                mask="auto",
+            )
+            if ent["is_looped"] and e > s:
+                c.setStrokeColor(colors.black)
+                c.setLineWidth(1.35)
+                c.line(x_s + 2.4, row_y + 0.5, x_e - 2.4, row_y + 0.5)
+            c.setFillColor(colors.black)
+            if e > s:
+                c.setFont("Helvetica", 6.8)
+                for idx_l, ln in enumerate(reversed(lines)):
+                    c.drawCentredString(sym_cx, row_y + ent["lbl_base"] + idx_l * 8.2, ln)
+            else:
+                c.saveState()
+                c.translate(x_s + 2.4 + ent["dx"], row_y + ent["lbl_base"])
+                c.rotate(90)
+                c.setFont("Helvetica", 6.8)
+                c.drawString(0, 0, ent["func_text"].replace("\n", " "))
+                c.restoreState()
+
+        elif mode == "pin_group":
+            bx1, bx2 = ent["bx1"], ent["bx2"]
+            br_y = row_y + ent["br_y"]
+            c.setStrokeColor(colors.black)
+            c.setLineWidth(0.70)
+            if group_style == "horizontal_bar":
+                c.line(bx1, br_y, bx2, br_y)
+            else:
+                tick_bottom = row_y + pin_h + 5.8
+                c.line(bx1, tick_bottom, bx1, br_y)
+                c.line(bx1, br_y, bx2, br_y)
+                c.line(bx2, br_y, bx2, tick_bottom)
+            if ent["is_looped"]:
+                c.setLineWidth(1.35)
+                c.line(x_s + 2.4, row_y + 0.5, x_e - 2.4, row_y + 0.5)
+            c.setFillColor(colors.black)
+            c.setFont("Helvetica", 6.8)
+            for idx_l, ln in enumerate(reversed(lines)):
+                c.drawCentredString(x_mid, row_y + ent["lbl_base"] + idx_l * 8.0, ln)
+
+        else:  # pin_single
+            c.saveState()
+            c.translate(x_s + 2.4, row_y + ent["lbl_base"])
+            c.rotate(90)
+            c.setFillColor(colors.black)
+            c.setFont("Helvetica", 6.8)
+            c.drawString(0, 0, ent["func_text"].replace("\n", " "))
+            c.restoreState()
+
+    c.setFillColor(colors.black)
+    c.setFont("Helvetica", 6.8)
+    for gh in layout["group_headers"]:
+        for idx_l, ln in enumerate(reversed(gh["lines"])):
+            c.drawCentredString(gh["x_mid"], row_y + gh["base_y"] + idx_l * gh["line_step"], ln)
+
+    for tc in layout["top_cables"]:
+        x1, x2 = tc["x1"], tc["x2"]
+        top_base_y = row_y + tc["base_y"]
+        c.setStrokeColor(colors.black)
+        c.setLineWidth(0.75)
+        if group_style == "horizontal_bar":
+            c.line(x1, top_base_y, x2, top_base_y)
+        else:
+            tick_bot = row_y + tc["tick_bot"]
+            c.line(x1, tick_bot, x1, top_base_y)
+            c.line(x1, top_base_y, x2, top_base_y)
+            c.line(x2, top_base_y, x2, tick_bot)
+        c.setFillColor(colors.black)
+        c.setFont("Helvetica", 6.8)
+        for idx_l, ln in enumerate(reversed(tc["lines"])):
+            c.drawCentredString(tc["x_mid"], row_y + tc["txt_base_y"] + idx_l * tc["line_step"], ln)
+
+    for cd in layout["cable_details"]:
+        x1, x2 = cd["x1"], cd["x2"]
+        bus_y = row_y + cd["bus_y"]
+        c.setStrokeColor(colors.black)
+        c.setLineWidth(0.75)
+        if group_style == "horizontal_bar":
+            c.line(x1, bus_y, x2, bus_y)
+        else:
+            tick_top = row_y + cd["tick_top"]
+            c.line(x1, tick_top, x1, bus_y)
+            c.line(x1, bus_y, x2, bus_y)
+            c.line(x2, bus_y, x2, tick_top)
+        c.setFillColor(colors.black)
+        c.setFont("Helvetica", 7.2)
+        for idx_l, ln in enumerate(cd["lines"]):
+            c.drawCentredString(cd["x_mid"], row_y + cd["txt_top_base"] - idx_l * cd["line_step"], ln)
+
+
+def generate_ctr_pdf(
+    sheets: List[Tuple[Dict[str, str], pd.DataFrame]],
+    symbol_library: Dict[str, Image.Image],
+    alterations: Optional[List[Dict[str, str]]] = None,
+    symbol_placement: str = "replace",
+    group_style: str = "detached_bracket",
+    auto_match_keys: Optional[List[str]] = None,
+    symbol_scale: float = 1.35,
+    show_symbol_pin_nums: bool = False,
+    symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]] = None,
+    sheet_ids: Optional[List[int]] = None,
+    vc_stamps: Optional[List[Optional[Dict]]] = None,
+) -> bytes:
+    """Render one or more CTR sheets into an A3 Landscape PDF with exact X-span dynamic row spacing."""
+    buffer = io.BytesIO()
+    c = canvas.Canvas(buffer, pagesize=landscape(A3))
+    if vc_stamps:
+        tags = [str(stmp.get("verify_tag", "")) for stmp in vc_stamps if stmp and stmp.get("verify_tag")]
+        if tags:
+            c.setTitle(f"CTR Studio A3 Drawings ({len(sheets)} sheet(s))")
+            c.setSubject(tags[0])
+            c.setKeywords(" ; ".join(tags))
+
+    draw_left = MARGIN + ALT_COL_W
+    strip_x = draw_left + 72.0
+    right_limit = PAGE_WIDTH - MARGIN - 22.0
+    page_top_limit = PAGE_HEIGHT - MARGIN - 16.0
+    footer_top_limit = MARGIN + FOOTER_H + 16.0
+    blank_row_pitch = 78.0
+
+    for sheet_idx, (meta, raw_df) in enumerate(sheets):
+        if sheet_idx > 0:
+            c.showPage()
+
+        df = sanitize_for_render(raw_df)
+        meta_pins = int(meta.get("PINS_PER_ROW", 36) or 36)
+        max_entered_pin = int(df["End"].max()) if (not df.empty and df["End"].notna().any()) else meta_pins
+        grid_cols = max(meta_pins, max_entered_pin)
+        pin_pitch = min(26.8, (right_limit - strip_x) / max(1, grid_cols - 1))
+        cur_sheet_id = sheet_ids[sheet_idx] if (sheet_ids and sheet_idx < len(sheet_ids)) else sheet_idx
+        cur_vc_stamp = vc_stamps[sheet_idx] if (vc_stamps and sheet_idx < len(vc_stamps)) else None
+
+        draw_mrdl_frame(c, meta, alterations=alterations, vc_stamp=cur_vc_stamp)
+
+        row_groups = list(df.groupby("RowID", sort=False))
+        row_layouts = [
+            None if (_is_blank_row_id(str(rid)) and (gdf["Start"] <= 0).all())
+            else _compute_ctr_row_layout(
+                row_id=str(rid),
+                group_df=gdf,
+                strip_x=strip_x,
+                pin_pitch=pin_pitch,
+                symbol_library=symbol_library,
+                symbol_placement=symbol_placement,
+                group_style=group_style,
+                auto_match_keys=auto_match_keys,
+                symbol_scale=symbol_scale,
+                show_symbol_pin_nums=show_symbol_pin_nums,
+                symbol_adjustments=symbol_adjustments,
+                sheet_id=cur_sheet_id,
+                is_dxf=False,
+            )
+            for rid, gdf in row_groups
+        ]
+
+        current_y = None
+        for r_i, (row_id, group_df) in enumerate(row_groups):
+            cur_layout = row_layouts[r_i]
+            if cur_layout is None:
+                for _ in range(len(group_df)):
+                    if current_y is None:
+                        current_y = PAGE_HEIGHT - MARGIN - 112.0 - blank_row_pitch
+                    else:
+                        current_y -= blank_row_pitch
+                    if current_y < footer_top_limit + 22.0:
+                        c.showPage()
+                        draw_mrdl_frame(c, meta, alterations=alterations, vc_stamp=cur_vc_stamp)
+                        current_y = None
+                continue
+
+            if not cur_layout["entries"]:
+                continue
+
+            if current_y is None:
+                first_top = _layout_max_top_pt(cur_layout)
+                current_y = min(PAGE_HEIGHT - MARGIN - 112.0, page_top_limit - first_top)
+            else:
+                prev_layout = row_layouts[r_i - 1]
+                if prev_layout is None:
+                    current_y -= blank_row_pitch
+                else:
+                    current_y -= _compute_pairwise_row_pitch_pt(prev_layout, cur_layout, min_air_gap=9.0, min_pitch=72.0)
+
+            cur_bot_need = _layout_max_bot_pt(cur_layout)
+            if current_y - cur_bot_need < footer_top_limit:
+                c.showPage()
+                draw_mrdl_frame(c, meta, alterations=alterations, vc_stamp=cur_vc_stamp)
+                first_top = _layout_max_top_pt(cur_layout)
+                current_y = min(PAGE_HEIGHT - MARGIN - 112.0, page_top_limit - first_top)
+
+            draw_ctr_row(
+                c=c,
+                row_id=str(row_id),
+                group_df=group_df,
+                row_y=current_y,
+                strip_x=strip_x,
+                pin_pitch=pin_pitch,
+                symbol_library=symbol_library,
+                symbol_placement=symbol_placement,
+                group_style=group_style,
+                auto_match_keys=auto_match_keys,
+                symbol_scale=symbol_scale,
+                show_symbol_pin_nums=show_symbol_pin_nums,
+                symbol_adjustments=symbol_adjustments,
+                sheet_id=cur_sheet_id,
+                precomputed_layout=cur_layout,
+            )
+
+    c.save()
+    return buffer.getvalue()
+
+
+def render_pdf_preview_images(pdf_bytes: bytes, scale: float = 1.35) -> List[Image.Image]:
+    """Render each page of an in-memory PDF byte stream to a PIL Image for live preview."""
+    if not HAS_PYPDFIUM2 or not pdf_bytes:
+        return []
+
+    images: List[Image.Image] = []
+    pdf_doc = pdfium.PdfDocument(pdf_bytes)
+    try:
+        for page_idx in range(len(pdf_doc)):
+            page = pdf_doc[page_idx]
+            bitmap = page.render(scale=scale)
+            try:
+                images.append(bitmap.to_pil().copy())
+            finally:
+                if hasattr(bitmap, "close"):
+                    bitmap.close()
+                if hasattr(page, "close"):
+                    page.close()
+    finally:
+        if hasattr(pdf_doc, "close"):
+            pdf_doc.close()
+    return images
+
+
+# ---------------------------------------------------------------------------
+# AutoCAD / LibreCAD Vector Engine (.DXF + Optional .DWG via ODAFC / LibreDWG)
+# ---------------------------------------------------------------------------
+# Monochrome CAD palette: ACI 7 (White on dark CAD screen, Black on paper) — matches TERMINALS
+CAD_MONOCHROME_ACI = 7
+
+CAD_LAYER_COLORS: Dict[str, int] = {
+    "BORDER": CAD_MONOCHROME_ACI,
+    "TITLE_BLOCK": CAD_MONOCHROME_ACI,
+    "ALTERATION": CAD_MONOCHROME_ACI,
+    "TERMINALS": CAD_MONOCHROME_ACI,
+    "PIN_NUMBERS": CAD_MONOCHROME_ACI,
+    "BRACKETS": CAD_MONOCHROME_ACI,
+    "LOOP_JUMPERS": CAD_MONOCHROME_ACI,
+    "TEXT_FUNCTION": CAD_MONOCHROME_ACI,
+    "TEXT_CABLE": CAD_MONOCHROME_ACI,
+    "SYMBOLS": CAD_MONOCHROME_ACI,
+}
+
+
+def _estimate_cad_text_width_mm(text: str, height_mm: float, width_factor: float = 1.0) -> float:
+    """Estimate rendered single-line text width in AutoCAD/DWG FastView SHX font (mm)."""
+    if not text:
+        return 0.0
+    units = 0.0
+    for ch in text:
+        if ch in ".,:;!'|":
+            units += 0.82
+        elif ch in " ":
+            units += 0.88
+        elif ch in "ilI1-/()[]\"`":
+            units += 0.88
+        elif ch in "MW@#%&":
+            units += 1.02
+        elif ch.isdigit():
+            units += 0.92
+        elif ch.isupper():
+            units += 0.94
+        else:
+            units += 0.88
+    if len(text) >= 1:
+        units = max(0.55, units - 0.22)
+    return units * height_mm * width_factor
+
+
+def _fit_cad_text_height_mm(
+    text: str,
+    nominal_h_pt: float,
+    max_width_pt: Optional[float] = None,
+    min_h_mm: float = 1.05,
+) -> float:
+    """Convert point font size to CAD mm and auto-shrink if text exceeds max_width_pt."""
+    h_mm = max(min_h_mm, nominal_h_pt * PT_TO_MM * 0.76)
+    if max_width_pt is not None and max_width_pt > 0 and text:
+        max_w_mm = max_width_pt * PT_TO_MM
+        est_w_mm = _estimate_cad_text_width_mm(text, h_mm)
+        if est_w_mm > max_w_mm and est_w_mm > 0:
+            h_mm = max(min_h_mm, h_mm * (max_w_mm / est_w_mm))
+    return h_mm
+
+
+def _dxf_add_text(
+    msp,
+    text: str,
+    x_pt: float,
+    y_pt: float,
+    h_pt: float,
+    layer: str,
+    align=None,
+    rotation: float = 0.0,
+    x_off_mm: float = 0.0,
+    max_width_pt: Optional[float] = None,
+):
+    """Place a single-line CAD TEXT entity in A3 millimeters with optional width auto-fit."""
+    clean = str(text or "").strip()
+    if not clean:
+        return
+    if align is None:
+        align = TextEntityAlignment.LEFT
+    x_mm = x_off_mm + x_pt * PT_TO_MM
+    y_mm = y_pt * PT_TO_MM
+    h_mm = _fit_cad_text_height_mm(clean, h_pt, max_width_pt=max_width_pt)
+    ent = msp.add_text(
+        clean,
+        height=h_mm,
+        dxfattribs={
+            "layer": layer,
+            "color": CAD_MONOCHROME_ACI,
+            "rotation": rotation,
+            "style": "CTR_FONT",
+        },
+    )
+    ent.set_placement((x_mm, y_mm), align=align)
+
+
+def _dxf_line(msp, x1_pt: float, y1_pt: float, x2_pt: float, y2_pt: float, layer: str, x_off_mm: float = 0.0):
+    msp.add_line(
+        (x_off_mm + x1_pt * PT_TO_MM, y1_pt * PT_TO_MM),
+        (x_off_mm + x2_pt * PT_TO_MM, y2_pt * PT_TO_MM),
+        dxfattribs={"layer": layer, "color": CAD_MONOCHROME_ACI},
+    )
+
+
+def _dxf_rect(msp, x_pt: float, y_pt: float, w_pt: float, h_pt: float, layer: str, x_off_mm: float = 0.0):
+    x1 = x_off_mm + x_pt * PT_TO_MM
+    y1 = y_pt * PT_TO_MM
+    x2 = x1 + w_pt * PT_TO_MM
+    y2 = y1 + h_pt * PT_TO_MM
+    msp.add_lwpolyline(
+        [(x1, y1), (x2, y1), (x2, y2), (x1, y2)],
+        close=True,
+        dxfattribs={"layer": layer, "color": CAD_MONOCHROME_ACI},
+    )
+
+
+def _draw_mrdl_frame_dxf(
+    msp,
+    meta: Dict[str, str],
+    alterations: Optional[List[Dict[str, str]]] = None,
+    x_off_mm: float = 0.0,
+    vc_stamp: Optional[Dict] = None,
+):
+    alterations = alterations or []
+    inner_x = MARGIN
+    inner_y = MARGIN
+    inner_w = PAGE_WIDTH - 2 * MARGIN
+    inner_h = PAGE_HEIGHT - 2 * MARGIN
+    footer_top = inner_y + FOOTER_H
+    draw_left = inner_x + ALT_COL_W
+
+    _dxf_rect(msp, inner_x, inner_y, inner_w, inner_h, "BORDER", x_off_mm)
+
+    _dxf_line(msp, draw_left, footer_top, draw_left, PAGE_HEIGHT - MARGIN, "ALTERATION", x_off_mm)
+    _dxf_add_text(
+        msp, "ALTERATION", inner_x + ALT_COL_W / 2, PAGE_HEIGHT - MARGIN - 22,
+        8.0, "ALTERATION", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm,
+        max_width_pt=ALT_COL_W - 10.0,
+    )
+
+    alt_max_w = ALT_COL_W - 8.0
+    alt_y = PAGE_HEIGHT - MARGIN - 44
+    for alt in alterations:
+        if alt_y < footer_top + 14:
+            break
+        header_line = f"{str(alt.get('AltNo', '')).strip()} {str(alt.get('Date', '')).strip()}".strip()
+        if header_line:
+            _dxf_add_text(
+                msp, header_line[:18], inner_x + 4, alt_y, 6.2, "ALTERATION",
+                TextEntityAlignment.LEFT, 0.0, x_off_mm, max_width_pt=alt_max_w,
+            )
+            alt_y -= 9
+        cur_ln = ""
+        for w in str(alt.get("Particulars", "")).strip().split():
+            if len(cur_ln) + len(w) + 1 <= 18:
+                cur_ln = f"{cur_ln} {w}".strip()
+            else:
+                if alt_y > footer_top + 10:
+                    _dxf_add_text(
+                        msp, cur_ln, inner_x + 4, alt_y, 6.0, "ALTERATION",
+                        TextEntityAlignment.LEFT, 0.0, x_off_mm, max_width_pt=alt_max_w,
+                    )
+                    alt_y -= 8.5
+                cur_ln = w
+        if cur_ln and alt_y > footer_top + 10:
+            _dxf_add_text(
+                msp, cur_ln, inner_x + 4, alt_y, 6.0, "ALTERATION",
+                TextEntityAlignment.LEFT, 0.0, x_off_mm, max_width_pt=alt_max_w,
+            )
+            alt_y -= 8.5
+        alt_sign = str(alt.get("Sign", "")).strip()
+        if alt_sign and alt_y > footer_top + 10:
+            _dxf_add_text(
+                msp, f"Sign: {alt_sign[:12]}", inner_x + 4, alt_y, 5.8, "ALTERATION",
+                TextEntityAlignment.LEFT, 0.0, x_off_mm, max_width_pt=alt_max_w,
+            )
+            alt_y -= 9
+        _dxf_line(msp, inner_x + 3, alt_y + 3, draw_left - 3, alt_y + 3, "ALTERATION", x_off_mm)
+        alt_y -= 7
+
+    if vc_stamp and vc_stamp.get("show_stamp", True):
+        box_top = footer_top + 48.0
+        cx_alt = inner_x + ALT_COL_W / 2.0
+        _dxf_line(msp, inner_x, box_top, draw_left, box_top, "ALTERATION", x_off_mm)
+        _dxf_add_text(
+            msp, "VERSION / VERIFY", cx_alt, box_top - 8.0, 5.2, "ALTERATION",
+            TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=ALT_COL_W - 8.0,
+        )
+        _dxf_add_text(
+            msp, f"{vc_stamp.get('rev', 'DRAFT')} | {vc_stamp.get('short_hash', '')}",
+            cx_alt, footer_top + 26.0, 5.6, "ALTERATION",
+            TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=ALT_COL_W - 8.0,
+        )
+        st_u = str(vc_stamp.get("status", "DRAFT")).upper()
+        st_lbl = f"APPROVED {str(vc_stamp.get('approved_at', ''))[:10]}".strip() if st_u == "APPROVED" else (
+            "SUPERSEDED" if st_u == "SUPERSEDED" else "UNAPPROVED DRAFT"
+        )
+        _dxf_add_text(
+            msp, st_lbl, cx_alt, footer_top + 13.0, 5.0, "ALTERATION",
+            TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=ALT_COL_W - 8.0,
+        )
+
+    draw_w_pt = PAGE_WIDTH - MARGIN - draw_left
+    draw_center_x = draw_left + draw_w_pt / 2
+    _dxf_add_text(
+        msp, str(meta.get("HEADING", "")), draw_center_x, PAGE_HEIGHT - MARGIN - 25,
+        13.0, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm,
+        max_width_pt=draw_w_pt - 40.0,
+    )
+
+    # SIP / PCSTE Reference line: right-aligned with clean margin strictly inside right border
+    sip_ref = str(meta.get("SIP_REF", "")).strip()
+    if sip_ref:
+        _dxf_add_text(
+            msp, sip_ref, PAGE_WIDTH - MARGIN - 14.0, footer_top + 5.5,
+            6.2, "TITLE_BLOCK", TextEntityAlignment.RIGHT, 0.0, x_off_mm,
+            max_width_pt=draw_w_pt - 36.0,
+        )
+
+    _dxf_line(msp, inner_x, footer_top, PAGE_WIDTH - MARGIN, footer_top, "TITLE_BLOCK", x_off_mm)
+
+    ratios = [0.165, 0.105, 0.050, 0.185, 0.150, 0.125, 0.140, 0.080]
+    xs = [inner_x]
+    for r in ratios:
+        xs.append(xs[-1] + inner_w * r)
+    xs[-1] = PAGE_WIDTH - MARGIN
+
+    for x in xs[1:-1]:
+        _dxf_line(msp, x, inner_y, x, footer_top, "TITLE_BLOCK", x_off_mm)
+
+    hdr_y = footer_top - 16
+    desig_y = inner_y + 15
+
+    # Box 0: PREPARED BY
+    w0 = xs[1] - xs[0]
+    _dxf_line(msp, xs[0], hdr_y, xs[1], hdr_y, "TITLE_BLOCK", x_off_mm)
+    _dxf_add_text(msp, "PREPARED BY", (xs[0] + xs[1]) / 2, hdr_y + 8, 7.6, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=w0 - 8)
+    _dxf_add_text(msp, str(meta.get("PREPARED_BY", "")), (xs[0] + xs[1]) / 2, inner_y + (FOOTER_H - 16) / 2, 8.2, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=w0 - 10)
+
+    # Box 1: DRAWN BY
+    w1 = xs[2] - xs[1]
+    _dxf_line(msp, xs[1], hdr_y, xs[2], hdr_y, "TITLE_BLOCK", x_off_mm)
+    _dxf_line(msp, xs[1], desig_y, xs[2], desig_y, "TITLE_BLOCK", x_off_mm)
+    _dxf_add_text(msp, "DRAWN BY", (xs[1] + xs[2]) / 2, hdr_y + 8, 7.6, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=w1 - 8)
+    drawn_by = str(meta.get("DRAWN_BY", "")).strip()
+    if drawn_by:
+        _dxf_add_text(msp, drawn_by[:22], (xs[1] + xs[2]) / 2, inner_y + 7.5, 6.8, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=w1 - 8)
+
+    # Box 2: Railway / Division
+    w2 = xs[3] - xs[2]
+    _dxf_add_text(msp, str(meta.get("RAILWAY", "E.Co.R.")), (xs[2] + xs[3]) / 2, inner_y + FOOTER_H * 0.60, 9.5, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=w2 - 6)
+    _dxf_add_text(msp, str(meta.get("DIVISION", "DIV-KUR")), (xs[2] + xs[3]) / 2, inner_y + 8.5, 7.2, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=w2 - 6)
+
+    # Box 3: CHECKED
+    w3 = xs[4] - xs[3]
+    mid_chk = xs[3] + w3 * 0.44
+    _dxf_line(msp, xs[3], hdr_y, xs[4], hdr_y, "TITLE_BLOCK", x_off_mm)
+    _dxf_line(msp, xs[3], desig_y, xs[4], desig_y, "TITLE_BLOCK", x_off_mm)
+    _dxf_line(msp, mid_chk, inner_y, mid_chk, hdr_y, "TITLE_BLOCK", x_off_mm)
+    _dxf_add_text(msp, "CHECKED", (xs[3] + xs[4]) / 2, hdr_y + 8, 7.2, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=w3 - 8)
+    _dxf_add_text(msp, str(meta.get("CHECKED_1", ""))[:18], (xs[3] + mid_chk) / 2, inner_y + 7.5, 6.4, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=(mid_chk - xs[3]) - 6)
+    _dxf_add_text(msp, str(meta.get("CHECKED_2", ""))[:20], (mid_chk + xs[4]) / 2, inner_y + 7.5, 6.4, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=(xs[4] - mid_chk) - 6)
+
+    # Box 4: APPROVED
+    w4 = xs[5] - xs[4]
+    _dxf_line(msp, xs[4], hdr_y, xs[5], hdr_y, "TITLE_BLOCK", x_off_mm)
+    _dxf_line(msp, xs[4], desig_y, xs[5], desig_y, "TITLE_BLOCK", x_off_mm)
+    _dxf_add_text(msp, "APPROVED", (xs[4] + xs[5]) / 2, hdr_y + 8, 7.2, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=w4 - 8)
+    _dxf_add_text(msp, str(meta.get("APPROVED_BY", ""))[:24], (xs[4] + xs[5]) / 2, inner_y + 7.5, 6.4, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=w4 - 8)
+
+    # Box 5: LOCATION & TITLE
+    w5 = xs[6] - xs[5]
+    cx5 = (xs[5] + xs[6]) / 2
+    loc_line = str(meta.get("LOCATION", "")).strip()
+    title_raw = str(meta.get("TITLE", "CABLE LAYOUT & TERMINATION DETAILS")).strip()
+    if "&" in title_raw:
+        t1, t2 = title_raw.split("&", 1)
+        title_lines = [loc_line, f"{t1.strip()} &", t2.strip()]
+    else:
+        title_lines = [loc_line, title_raw]
+    start_ty = footer_top - 19
+    for idx_l, tline in enumerate(title_lines[:3]):
+        _dxf_add_text(msp, tline[:28], cx5, start_ty - idx_l * 14, 7.6, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=w5 - 10)
+
+    # Box 6: STATION
+    w6 = xs[7] - xs[6]
+    _dxf_add_text(msp, str(meta.get("STATION", "")), (xs[6] + xs[7]) / 2, inner_y + FOOTER_H / 2, 11.0, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=w6 - 10)
+
+    # Box 7: SH NO / DRG NO / DRG SUB
+    w7 = xs[8] - xs[7]
+    _dxf_line(msp, xs[7], footer_top - 14, xs[8], footer_top - 14, "TITLE_BLOCK", x_off_mm)
+    _dxf_line(msp, xs[7], inner_y + 24, xs[8], inner_y + 24, "TITLE_BLOCK", x_off_mm)
+    _dxf_add_text(msp, f"SH NO : {meta.get('SHEET', '')}", xs[7] + 4, footer_top - 7, 6.6, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_LEFT, 0.0, x_off_mm, max_width_pt=w7 - 8)
+
+    drg_no = str(meta.get("DRG_NO", "")).strip()
+    if len(drg_no) > 13 and "." in drg_no:
+        split_at = drg_no.rfind(".", 0, 14) + 1
+        _dxf_add_text(msp, drg_no[:split_at], xs[7] + 4, footer_top - 24, 7.2, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_LEFT, 0.0, x_off_mm, max_width_pt=w7 - 8)
+        _dxf_add_text(msp, drg_no[split_at:], xs[7] + 4, footer_top - 36, 7.2, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_LEFT, 0.0, x_off_mm, max_width_pt=w7 - 8)
+    else:
+        _dxf_add_text(msp, drg_no, xs[7] + 4, footer_top - 30, 7.2, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_LEFT, 0.0, x_off_mm, max_width_pt=w7 - 8)
+    _dxf_add_text(msp, str(meta.get("DRG_SUB", "OD")), xs[7] + 6, inner_y + 12, 7.6, "TITLE_BLOCK", TextEntityAlignment.MIDDLE_LEFT, 0.0, x_off_mm, max_width_pt=w7 - 12)
+
+
+def _draw_ara_pin_dxf(
+    msp,
+    cx_pt: float,
+    cy_bottom_pt: float,
+    pin_num: int,
+    pin_h_pt: float = 24.0,
+    x_off_mm: float = 0.0,
+    pin_pitch: float = 26.8,
+):
+    half_w = 2.6
+    r_screw = 1.9
+    cy_top = cy_bottom_pt + pin_h_pt
+
+    cx_mm = x_off_mm + cx_pt * PT_TO_MM
+    y_bot_mm = cy_bottom_pt * PT_TO_MM
+    y_top_mm = cy_top * PT_TO_MM
+    hw_mm = half_w * PT_TO_MM
+    attr = {"layer": "TERMINALS", "color": CAD_MONOCHROME_ACI}
+
+    msp.add_line((cx_mm - hw_mm, y_bot_mm), (cx_mm - hw_mm, y_top_mm), dxfattribs=attr)
+    msp.add_line((cx_mm + hw_mm, y_bot_mm), (cx_mm + hw_mm, y_top_mm), dxfattribs=attr)
+    msp.add_arc((cx_mm, y_top_mm), radius=hw_mm, start_angle=0, end_angle=180, dxfattribs=attr)
+    msp.add_arc((cx_mm, y_bot_mm), radius=hw_mm, start_angle=180, end_angle=360, dxfattribs=attr)
+
+    msp.add_circle((cx_mm, y_top_mm), radius=r_screw * PT_TO_MM, dxfattribs=attr)
+    msp.add_circle((cx_mm, y_bot_mm), radius=r_screw * PT_TO_MM, dxfattribs=attr)
+    msp.add_circle((cx_mm, y_top_mm), radius=0.65 * PT_TO_MM, dxfattribs=attr)
+    msp.add_circle((cx_mm, y_bot_mm), radius=0.65 * PT_TO_MM, dxfattribs=attr)
+
+    # Shift rotated pin number clearly left of the terminal capsule so it never touches the rail
+    num_offset = min(7.6, max(5.8, pin_pitch * 0.28))
+    _dxf_add_text(
+        msp, f"{pin_num:02d}", cx_pt - num_offset, cy_bottom_pt + pin_h_pt / 2,
+        5.4, "PIN_NUMBERS", TextEntityAlignment.MIDDLE_CENTER, 90.0, x_off_mm,
+        max_width_pt=pin_h_pt - 4.0,
+    )
+
+
+def _draw_symbol_vector_dxf(
+    msp,
+    sym_label: str,
+    x_mid_pt: float,
+    y_bot_pt: float,
+    box_w_pt: float,
+    box_h_pt: float,
+    x_off_mm: float = 0.0,
+):
+    x0 = x_mid_pt - box_w_pt / 2
+    _dxf_rect(msp, x0, y_bot_pt, box_w_pt, box_h_pt, "SYMBOLS", x_off_mm)
+    _dxf_rect(msp, x0 + 1.5, y_bot_pt + 1.5, max(2.0, box_w_pt - 3.0), max(2.0, box_h_pt - 3.0), "SYMBOLS", x_off_mm)
+    _dxf_add_text(
+        msp, sym_label[:14], x_mid_pt, y_bot_pt + box_h_pt / 2,
+        5.8, "SYMBOLS", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm,
+        max_width_pt=max(6.0, box_w_pt - 6.0),
+    )
+
+
+def _draw_ctr_row_dxf(
+    msp,
+    row_id: str,
+    group_df: pd.DataFrame,
+    row_y: float,
+    strip_x: float,
+    pin_pitch: float,
+    available_symbol_keys: List[str],
+    symbol_placement: str = "replace",
+    x_off_mm: float = 0.0,
+    group_style: str = "detached_bracket",
+    auto_match_keys: Optional[List[str]] = None,
+    symbol_scale: float = 1.35,
+    show_symbol_pin_nums: bool = False,
+    symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]] = None,
+    sheet_id: int = 0,
+    precomputed_layout: Optional[Dict] = None,
+):
+    pin_h = 24.0
+    if not _is_blank_row_id(row_id):
+        _dxf_add_text(
+            msp, str(row_id), strip_x - 38, row_y + pin_h / 2,
+            10.5, "TEXT_FUNCTION", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm,
+            max_width_pt=28.0,
+        )
+
+    layout = precomputed_layout if precomputed_layout is not None else _compute_ctr_row_layout(
+        row_id=row_id,
+        group_df=group_df,
+        strip_x=strip_x,
+        pin_pitch=pin_pitch,
+        available_symbol_keys=available_symbol_keys,
+        symbol_placement=symbol_placement,
+        group_style=group_style,
+        auto_match_keys=auto_match_keys,
+        symbol_scale=symbol_scale,
+        show_symbol_pin_nums=show_symbol_pin_nums,
+        symbol_adjustments=symbol_adjustments,
+        sheet_id=sheet_id,
+        is_dxf=True,
+    )
+    if not layout["entries"]:
+        return
+
+    def pin_x(n: int) -> float:
+        return strip_x + (n - 1) * pin_pitch
+
+    for n in sorted(layout["active_pins"]):
+        if n not in layout["replaced_pins"]:
+            _draw_ara_pin_dxf(msp, pin_x(n), row_y, n, pin_h, x_off_mm, pin_pitch=pin_pitch)
+
+    for ent in layout["entries"]:
+        mode = ent["mode"]
+        s, e = ent["s"], ent["e"]
+        x_s, x_e, x_mid = ent["x_s"], ent["x_e"], ent["x_mid"]
+        slot_w = max(pin_pitch - 3.0, (e - s + 1) * pin_pitch - 4.0)
+        lines = ent["lines"]
+
+        if mode == "sym_replace":
+            box_w, box_h = ent["sym_w"], ent["sym_h"]
+            sym_cx = ent["sym_cx"]
+            sym_bot = row_y + ent["sym_bottom"]
+            _draw_symbol_vector_dxf(msp, ent["sym_key"], sym_cx, sym_bot, box_w, box_h, x_off_mm)
+            if show_symbol_pin_nums:
+                term_tag = f"{s:02d}" if s == e else f"{s:02d}-{e:02d}"
+                tag_y = min(row_y - 5.2, sym_bot - 5.2)
+                _dxf_add_text(
+                    msp, term_tag, sym_cx, tag_y, 4.8, "PIN_NUMBERS",
+                    TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=max(slot_w, box_w),
+                )
+            for idx_l, ln in enumerate(reversed(lines)):
+                _dxf_add_text(
+                    msp, ln, sym_cx, row_y + ent["lbl_base"] + idx_l * 7.6, 5.8, "TEXT_FUNCTION",
+                    TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=max(slot_w, box_w),
+                )
+
+        elif mode == "sym_above":
+            sym_cx = ent["sym_cx"]
+            sym_y = row_y + ent["sym_y"]
+            sym_w, sym_h = ent["sym_w"], ent["sym_h"]
+            _draw_symbol_vector_dxf(msp, ent["sym_key"], sym_cx, sym_y, sym_w, sym_h, x_off_mm)
+            if ent["is_looped"] and e > s:
+                _dxf_line(msp, x_s + 2.4, row_y + 0.5, x_e - 2.4, row_y + 0.5, "LOOP_JUMPERS", x_off_mm)
+            if e > s:
+                for idx_l, ln in enumerate(reversed(lines)):
+                    _dxf_add_text(
+                        msp, ln, sym_cx, row_y + ent["lbl_base"] + idx_l * 7.6, 5.8, "TEXT_FUNCTION",
+                        TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=max(slot_w, sym_w),
+                    )
+            else:
+                _dxf_add_text(
+                    msp, ent["func_text"].replace("\n", " "), x_s + ent["dx"], row_y + ent["lbl_base"],
+                    5.8, "TEXT_FUNCTION", TextEntityAlignment.MIDDLE_LEFT, 90.0, x_off_mm, max_width_pt=24.0,
+                )
+
+        elif mode == "pin_group":
+            bx1, bx2 = ent["bx1"], ent["bx2"]
+            br_y = row_y + ent["br_y"]
+            if group_style == "horizontal_bar":
+                _dxf_line(msp, bx1, br_y, bx2, br_y, "BRACKETS", x_off_mm)
+            else:
+                tick_bottom = row_y + pin_h + 5.8
+                _dxf_line(msp, bx1, tick_bottom, bx1, br_y, "BRACKETS", x_off_mm)
+                _dxf_line(msp, bx1, br_y, bx2, br_y, "BRACKETS", x_off_mm)
+                _dxf_line(msp, bx2, br_y, bx2, tick_bottom, "BRACKETS", x_off_mm)
+            if ent["is_looped"]:
+                _dxf_line(msp, x_s + 2.4, row_y + 0.5, x_e - 2.4, row_y + 0.5, "LOOP_JUMPERS", x_off_mm)
+            for idx_l, ln in enumerate(reversed(lines)):
+                _dxf_add_text(
+                    msp, ln, x_mid, row_y + ent["lbl_base"] + idx_l * 7.6, 5.8, "TEXT_FUNCTION",
+                    TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=slot_w,
+                )
+
+        else:  # pin_single
+            _dxf_add_text(
+                msp, ent["func_text"].replace("\n", " "), x_s, row_y + ent["lbl_base"],
+                5.8, "TEXT_FUNCTION", TextEntityAlignment.MIDDLE_LEFT, 90.0, x_off_mm,
+                max_width_pt=28.0,
+            )
+
+    for gh in layout["group_headers"]:
+        gh_max_w = max(pin_pitch * 2.0, (gh["ge"] - gh["gs"] + 1) * pin_pitch - 4.0)
+        for idx_l, ln in enumerate(reversed(gh["lines"])):
+            _dxf_add_text(
+                msp, ln, gh["x_mid"], row_y + gh["base_y"] + idx_l * gh["line_step"], 5.8, "TEXT_FUNCTION",
+                TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=gh_max_w,
+            )
+
+    for tc in layout["top_cables"]:
+        x1, x2 = tc["x1"], tc["x2"]
+        top_base_y = row_y + tc["base_y"]
+        if group_style == "horizontal_bar":
+            _dxf_line(msp, x1, top_base_y, x2, top_base_y, "BRACKETS", x_off_mm)
+        else:
+            tick_bot = row_y + tc["tick_bot"]
+            _dxf_line(msp, x1, tick_bot, x1, top_base_y, "BRACKETS", x_off_mm)
+            _dxf_line(msp, x1, top_base_y, x2, top_base_y, "BRACKETS", x_off_mm)
+            _dxf_line(msp, x2, top_base_y, x2, tick_bot, "BRACKETS", x_off_mm)
+        span_avail_w = max((x2 - x1) - 6.0, 90.0)
+        for idx_l, ln in enumerate(reversed(tc["lines"])):
+            _dxf_add_text(
+                msp, ln, tc["x_mid"], row_y + tc["txt_base_y"] + idx_l * tc["line_step"], 5.8, "TEXT_CABLE",
+                TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=span_avail_w,
+            )
+
+    for cd in layout["cable_details"]:
+        x1, x2 = cd["x1"], cd["x2"]
+        bus_y = row_y + cd["bus_y"]
+        if group_style == "horizontal_bar":
+            _dxf_line(msp, x1, bus_y, x2, bus_y, "BRACKETS", x_off_mm)
+        else:
+            tick_top = row_y + cd["tick_top"]
+            _dxf_line(msp, x1, tick_top, x1, bus_y, "BRACKETS", x_off_mm)
+            _dxf_line(msp, x1, bus_y, x2, bus_y, "BRACKETS", x_off_mm)
+            _dxf_line(msp, x2, bus_y, x2, tick_top, "BRACKETS", x_off_mm)
+        span_avail_w = max((x2 - x1) - 6.0, 90.0)
+        for idx_l, ln in enumerate(cd["lines"]):
+            _dxf_add_text(
+                msp, ln, cd["x_mid"], row_y + cd["txt_top_base"] - idx_l * cd["line_step"], 6.2, "TEXT_CABLE",
+                TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=span_avail_w,
+            )
+
+
+def build_ctr_dxf_document(
+    sheets: List[Tuple[Dict[str, str], pd.DataFrame]],
+    available_symbol_keys: List[str],
+    alterations: Optional[List[Dict[str, str]]] = None,
+    symbol_placement: str = "replace",
+    dxf_version: str = "R2010",
+    group_style: str = "detached_bracket",
+    auto_match_keys: Optional[List[str]] = None,
+    symbol_scale: float = 1.35,
+    show_symbol_pin_nums: bool = False,
+    symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]] = None,
+    sheet_ids: Optional[List[int]] = None,
+    vc_stamps: Optional[List[Optional[Dict]]] = None,
+):
+    if not HAS_EZDXF:
+        raise RuntimeError("ezdxf is not installed. Add `ezdxf>=1.3.0` to requirements.txt.")
+
+    doc = ezdxf.new(dxfversion=dxf_version, setup=True)
+    doc.header["$INSUNITS"] = 4  # Millimeters
+    doc.header["$MEASUREMENT"] = 1  # Metric
+
+    if "CTR_FONT" not in doc.styles:
+        doc.styles.add("CTR_FONT", font="arial.ttf")
+
+    for lname, aci_color in CAD_LAYER_COLORS.items():
+        if lname not in doc.layers:
+            doc.layers.add(lname, color=aci_color)
+
+    msp = doc.modelspace()
+    draw_left = MARGIN + ALT_COL_W
+    strip_x = draw_left + 72.0
+    right_limit = PAGE_WIDTH - MARGIN - 22.0
+    page_top_limit = PAGE_HEIGHT - MARGIN - 16.0
+    footer_top_limit = MARGIN + FOOTER_H + 16.0
+    blank_row_pitch = 78.0
+    sheet_spacing_mm = 450.0
+
+    page_index = 0
+    for sheet_idx, (meta, raw_df) in enumerate(sheets):
+        df = sanitize_for_render(raw_df)
+        meta_pins = int(meta.get("PINS_PER_ROW", 36) or 36)
+        max_entered_pin = int(df["End"].max()) if (not df.empty and df["End"].notna().any()) else meta_pins
+        grid_cols = max(meta_pins, max_entered_pin)
+        pin_pitch = min(26.8, (right_limit - strip_x) / max(1, grid_cols - 1))
+        cur_sheet_id = sheet_ids[sheet_idx] if (sheet_ids and sheet_idx < len(sheet_ids)) else sheet_idx
+
+        cur_vc_stamp = vc_stamps[sheet_idx] if (vc_stamps and sheet_idx < len(vc_stamps)) else None
+        x_off_mm = page_index * sheet_spacing_mm
+        _draw_mrdl_frame_dxf(msp, meta, alterations=alterations, x_off_mm=x_off_mm, vc_stamp=cur_vc_stamp)
+
+        row_groups_dxf = list(df.groupby("RowID", sort=False))
+        row_layouts_dxf = [
+            None if (_is_blank_row_id(str(rid)) and (gdf["Start"] <= 0).all())
+            else _compute_ctr_row_layout(
+                row_id=str(rid),
+                group_df=gdf,
+                strip_x=strip_x,
+                pin_pitch=pin_pitch,
+                available_symbol_keys=available_symbol_keys,
+                symbol_placement=symbol_placement,
+                group_style=group_style,
+                auto_match_keys=auto_match_keys,
+                symbol_scale=symbol_scale,
+                show_symbol_pin_nums=show_symbol_pin_nums,
+                symbol_adjustments=symbol_adjustments,
+                sheet_id=cur_sheet_id,
+                is_dxf=True,
+            )
+            for rid, gdf in row_groups_dxf
+        ]
+
+        current_y = None
+        for r_i, (row_id, group_df) in enumerate(row_groups_dxf):
+            cur_layout = row_layouts_dxf[r_i]
+            if cur_layout is None:
+                for _ in range(len(group_df)):
+                    if current_y is None:
+                        current_y = PAGE_HEIGHT - MARGIN - 112.0 - blank_row_pitch
+                    else:
+                        current_y -= blank_row_pitch
+                    if current_y < footer_top_limit + 22.0:
+                        page_index += 1
+                        x_off_mm = page_index * sheet_spacing_mm
+                        _draw_mrdl_frame_dxf(msp, meta, alterations=alterations, x_off_mm=x_off_mm, vc_stamp=cur_vc_stamp)
+                        current_y = None
+                continue
+
+            if not cur_layout["entries"]:
+                continue
+
+            if current_y is None:
+                first_top = _layout_max_top_pt(cur_layout)
+                current_y = min(PAGE_HEIGHT - MARGIN - 112.0, page_top_limit - first_top)
+            else:
+                prev_layout = row_layouts_dxf[r_i - 1]
+                if prev_layout is None:
+                    current_y -= blank_row_pitch
+                else:
+                    current_y -= _compute_pairwise_row_pitch_pt(prev_layout, cur_layout, min_air_gap=9.0, min_pitch=72.0)
+
+            cur_bot_need = _layout_max_bot_pt(cur_layout)
+            if current_y - cur_bot_need < footer_top_limit:
+                page_index += 1
+                x_off_mm = page_index * sheet_spacing_mm
+                _draw_mrdl_frame_dxf(msp, meta, alterations=alterations, x_off_mm=x_off_mm, vc_stamp=cur_vc_stamp)
+                first_top = _layout_max_top_pt(cur_layout)
+                current_y = min(PAGE_HEIGHT - MARGIN - 112.0, page_top_limit - first_top)
+
+            _draw_ctr_row_dxf(
+                msp=msp,
+                row_id=str(row_id),
+                group_df=group_df,
+                row_y=current_y,
+                strip_x=strip_x,
+                pin_pitch=pin_pitch,
+                available_symbol_keys=available_symbol_keys,
+                symbol_placement=symbol_placement,
+                x_off_mm=x_off_mm,
+                group_style=group_style,
+                auto_match_keys=auto_match_keys,
+                symbol_scale=symbol_scale,
+                show_symbol_pin_nums=show_symbol_pin_nums,
+                symbol_adjustments=symbol_adjustments,
+                sheet_id=cur_sheet_id,
+                precomputed_layout=cur_layout,
+            )
+
+        page_index += 1
+
+    return doc
+
+
+def generate_ctr_dxf_bytes(
+    sheets: List[Tuple[Dict[str, str], pd.DataFrame]],
+    available_symbol_keys: List[str],
+    alterations: Optional[List[Dict[str, str]]] = None,
+    symbol_placement: str = "replace",
+    dxf_version: str = "R2010",
+    group_style: str = "detached_bracket",
+    auto_match_keys: Optional[List[str]] = None,
+    symbol_scale: float = 1.35,
+    show_symbol_pin_nums: bool = False,
+    symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]] = None,
+    sheet_ids: Optional[List[int]] = None,
+    vc_stamps: Optional[List[Optional[Dict]]] = None,
+) -> bytes:
+    doc = build_ctr_dxf_document(
+        sheets=sheets,
+        available_symbol_keys=available_symbol_keys,
+        alterations=alterations,
+        symbol_placement=symbol_placement,
+        dxf_version=dxf_version,
+        group_style=group_style,
+        auto_match_keys=auto_match_keys,
+        symbol_scale=symbol_scale,
+        show_symbol_pin_nums=show_symbol_pin_nums,
+        symbol_adjustments=symbol_adjustments,
+        sheet_ids=sheet_ids,
+        vc_stamps=vc_stamps,
+    )
+    stream = io.StringIO()
+    doc.write(stream)
+    return stream.getvalue().encode("utf-8")
+
+
+def _safe_callable_kwargs(fn, candidate_kwargs: Dict[str, object]) -> Dict[str, object]:
+    """Filter keyword arguments to those accepted by fn (supports version differences cleanly)."""
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return dict(candidate_kwargs)
+        return {k: v for k, v in candidate_kwargs.items() if k in params}
+    except (TypeError, ValueError):
+        return dict(candidate_kwargs)
+
+
+def _ezdwg_add_line_safe(msp, p1: Tuple[float, float], p2: Tuple[float, float], layer: str, color_idx: int):
+    kw = _safe_callable_kwargs(msp.add_line, {"layer": layer, "color_index": color_idx})
+    try:
+        msp.add_line(p1, p2, **kw)
+    except TypeError:
+        msp.add_line(p1, p2)
+
+
+def _ezdwg_add_arc_safe(
+    msp,
+    center: Tuple[float, float],
+    radius: float,
+    start_angle: float,
+    end_angle: float,
+    layer: str,
+    color_idx: int,
+):
+    """Add an arc to ezdwg modelspace, adapting to end_angle vs sweep_angle or polyline fallback."""
+    sweep = (end_angle - start_angle) % 360.0
+    if sweep == 0.0:
+        sweep = 360.0
+
+    if hasattr(msp, "add_arc"):
+        try:
+            sig = inspect.signature(msp.add_arc)
+            pnames = set(sig.parameters.keys())
+            base_kw = _safe_callable_kwargs(msp.add_arc, {"layer": layer, "color_index": color_idx})
+            if "end_angle" in pnames:
+                msp.add_arc(center, radius, start_angle=start_angle, end_angle=end_angle, **base_kw)
+                return
+            if "sweep_angle" in pnames:
+                msp.add_arc(center, radius, start_angle=start_angle, sweep_angle=sweep, **base_kw)
+                return
+            try:
+                msp.add_arc(center, radius, start_angle, end_angle, **base_kw)
+                return
+            except TypeError:
+                msp.add_arc(center, radius, start_angle, end_angle)
+                return
+        except Exception:
+            pass
+
+    steps = 12
+    cx, cy = center
+    prev = None
+    for i in range(steps + 1):
+        ang = math.radians(start_angle + sweep * (i / steps))
+        pt = (cx + radius * math.cos(ang), cy + radius * math.sin(ang))
+        if prev is not None:
+            _ezdwg_add_line_safe(msp, prev, pt, layer, color_idx)
+        prev = pt
+
+
+def _export_dxf_doc_via_ezdwg(doc, dwg_path: str, dwg_version: str = "R2000") -> str:
+    """Translate our ezdxf CTR document into a monochrome binary AutoCAD .DWG via native ezdwg."""
+    ver_map = {
+        "R2000": "AC1015",
+        "AC1015": "AC1015",
+        "R2018": "AC1032",
+        "AC1032": "AC1032",
+    }
+    target_code = ver_map.get(str(dwg_version).upper(), "AC1015")
+
+    try:
+        dwg = ezdwg.new(target_code)
+    except Exception:
+        dwg = ezdwg.new()
+        target_code = "AC1015"
+
+    # Register all CAD layers using single monochrome ACI 7 (White/Black — identical to TERMINALS)
+    if hasattr(dwg, "layers"):
+        for lname in CAD_LAYER_COLORS:
+            try:
+                dwg.layers[lname] = {"color_index": CAD_MONOCHROME_ACI}
+            except Exception:
+                try:
+                    if hasattr(dwg.layers, "add"):
+                        dwg.layers.add(lname, color=CAD_MONOCHROME_ACI)
+                except Exception:
+                    pass
+
+    msp_out = dwg.modelspace()
+    msp_in = doc.modelspace()
+
+    # Inspect add_text once to detect whether ezdwg natively accepts alignment parameters
+    try:
+        add_text_params = set(inspect.signature(msp_out.add_text).parameters.keys())
+    except (TypeError, ValueError):
+        add_text_params = set()
+    has_native_align = {"halign", "valign"}.issubset(add_text_params)
+
+    for ent in msp_in:
+        etype = ent.dxftype()
+        layer = str(getattr(ent.dxf, "layer", "0") or "0")
+        color_idx = CAD_MONOCHROME_ACI
+
+        if etype == "LINE":
+            p1 = (float(ent.dxf.start.x), float(ent.dxf.start.y))
+            p2 = (float(ent.dxf.end.x), float(ent.dxf.end.y))
+            _ezdwg_add_line_safe(msp_out, p1, p2, layer, color_idx)
+
+        elif etype == "CIRCLE":
+            center = (float(ent.dxf.center.x), float(ent.dxf.center.y))
+            radius = float(ent.dxf.radius)
+            kw = _safe_callable_kwargs(msp_out.add_circle, {"layer": layer, "color_index": color_idx})
+            try:
+                msp_out.add_circle(center, radius=radius, **kw)
+            except TypeError:
+                try:
+                    msp_out.add_circle(center, radius, **kw)
+                except TypeError:
+                    msp_out.add_circle(center, radius)
+
+        elif etype == "ARC":
+            center = (float(ent.dxf.center.x), float(ent.dxf.center.y))
+            radius = float(ent.dxf.radius)
+            sa = float(ent.dxf.start_angle)
+            ea = float(ent.dxf.end_angle)
+            _ezdwg_add_arc_safe(msp_out, center, radius, sa, ea, layer, color_idx)
+
+        elif etype == "LWPOLYLINE":
+            pts = [(float(p[0]), float(p[1])) for p in ent.get_points("xy")]
+            if len(pts) < 2:
+                continue
+            is_closed = bool(ent.closed)
+            wrote_poly = False
+            if hasattr(msp_out, "add_lwpolyline"):
+                try:
+                    kw = _safe_callable_kwargs(
+                        msp_out.add_lwpolyline,
+                        {"closed": is_closed, "close": is_closed, "layer": layer, "color_index": color_idx},
+                    )
+                    msp_out.add_lwpolyline(pts, **kw)
+                    wrote_poly = True
+                except Exception:
+                    wrote_poly = False
+            if not wrote_poly:
+                for i in range(len(pts) - 1):
+                    _ezdwg_add_line_safe(msp_out, pts[i], pts[i + 1], layer, color_idx)
+                if is_closed and len(pts) > 2:
+                    _ezdwg_add_line_safe(msp_out, pts[-1], pts[0], layer, color_idx)
+
+        elif etype == "TEXT":
+            text_val = str(getattr(ent.dxf, "text", "") or "").strip()
+            if not text_val:
+                continue
+            h = float(getattr(ent.dxf, "height", 2.5) or 2.5)
+            rot = float(getattr(ent.dxf, "rotation", 0.0) or 0.0)
+            halign = int(getattr(ent.dxf, "halign", 0) or 0)
+            valign = int(getattr(ent.dxf, "valign", 0) or 0)
+
+            if (halign != 0 or valign != 0) and ent.dxf.hasattr("align_point"):
+                ax, ay = float(ent.dxf.align_point.x), float(ent.dxf.align_point.y)
+            else:
+                ax, ay = float(ent.dxf.insert.x), float(ent.dxf.insert.y)
+
+            if has_native_align and (halign != 0 or valign != 0):
+                # Use native AutoCAD text alignment when exposed by ezdwg
+                candidate = {
+                    "height": h,
+                    "rotation": rot,
+                    "layer": layer,
+                    "color_index": color_idx,
+                    "halign": halign,
+                    "valign": valign,
+                    "align_point": (ax, ay),
+                }
+                kw = _safe_callable_kwargs(msp_out.add_text, candidate)
+                try:
+                    msp_out.add_text(text_val, (ax, ay), **kw)
+                    continue
+                except Exception:
+                    pass
+
+            # Calibrated SHX/Standard font left-baseline conversion for exact centering & right-alignment
+            est_w = _estimate_cad_text_width_mm(text_val, h)
+            if halign in (1, 4):
+                dx = -est_w / 2.0
+            elif halign == 2:
+                # 6% safety buffer keeps right-aligned lines strictly inside the right border in all SHX fonts
+                dx = -est_w * 1.06
+            else:
+                dx = 0.0
+
+            if valign == 2:
+                dy = -h * 0.50
+            elif valign == 3:
+                dy = -h
+            else:
+                dy = 0.0
+
+            rad = math.radians(rot)
+            ix = ax + dx * math.cos(rad) - dy * math.sin(rad)
+            iy = ay + dx * math.sin(rad) + dy * math.cos(rad)
+
+            kw = _safe_callable_kwargs(
+                msp_out.add_text,
+                {"height": h, "rotation": rot, "layer": layer, "color_index": color_idx},
+            )
+            try:
+                msp_out.add_text(text_val, (ix, iy), **kw)
+            except TypeError:
+                try:
+                    msp_out.add_text(text_val, (ix, iy), height=h, rotation=rot)
+                except TypeError:
+                    msp_out.add_text(text_val, (ix, iy), height=h)
+
+    if hasattr(dwg, "save"):
+        dwg.save(dwg_path)
+    elif hasattr(dwg, "saveas"):
+        dwg.saveas(dwg_path)
+    else:
+        raise RuntimeError("ezdwg document object has neither save() nor saveas().")
+
+    return target_code
+
+
+def detect_dwg_backend(custom_odafc_path: str = "") -> Tuple[Optional[str], str]:
+    """Detect available binary .DWG writer (ODA File Converter -> LibreDWG -> native ezdwg)."""
+    if not HAS_EZDXF:
+        return None, "Python package `ezdxf` is not installed."
+
+    custom_clean = (custom_odafc_path or "").strip().strip('"')
+    if custom_clean and os.path.isfile(custom_clean):
+        if os.name == "nt":
+            odafc.win_exec_path = custom_clean
+        else:
+            odafc.unix_exec_path = custom_clean
+        return "odafc", f"ODA File Converter ({custom_clean})"
+
+    env_path = os.environ.get("ODAFC_PATH", "").strip().strip('"')
+    if env_path and os.path.isfile(env_path):
+        if os.name == "nt":
+            odafc.win_exec_path = env_path
+        else:
+            odafc.unix_exec_path = env_path
+        return "odafc", f"ODA File Converter ({env_path})"
+
+    try:
+        if odafc.is_installed():
+            return "odafc", "ODA File Converter (auto-detected)"
+    except Exception:
+        pass
+
+    dxf2dwg_bin = shutil.which("dxf2dwg")
+    if dxf2dwg_bin:
+        return "libredwg", f"LibreDWG dxf2dwg ({dxf2dwg_bin})"
+
+    if HAS_EZDWG:
+        return "ezdwg", "Native Python/Rust DWG Writer (`ezdwg` — cloud-ready)"
+
+    return None, "No DWG writer found. Add `ezdwg` to requirements.txt (or install ODA File Converter locally)."
+
+
+def generate_ctr_dwg_bytes(
+    sheets: List[Tuple[Dict[str, str], pd.DataFrame]],
+    available_symbol_keys: List[str],
+    alterations: Optional[List[Dict[str, str]]] = None,
+    symbol_placement: str = "replace",
+    dwg_version: str = "R2000",
+    custom_odafc_path: str = "",
+    group_style: str = "detached_bracket",
+    auto_match_keys: Optional[List[str]] = None,
+    symbol_scale: float = 1.35,
+    show_symbol_pin_nums: bool = False,
+    symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]] = None,
+    sheet_ids: Optional[List[int]] = None,
+    vc_stamps: Optional[List[Optional[Dict]]] = None,
+) -> Tuple[Optional[bytes], str]:
+    backend, info = detect_dwg_backend(custom_odafc_path)
+    if backend is None:
+        return None, info
+
+    doc = build_ctr_dxf_document(
+        sheets=sheets,
+        available_symbol_keys=available_symbol_keys,
+        alterations=alterations,
+        symbol_placement=symbol_placement,
+        dxf_version="R2010",
+        group_style=group_style,
+        auto_match_keys=auto_match_keys,
+        symbol_scale=symbol_scale,
+        show_symbol_pin_nums=show_symbol_pin_nums,
+        symbol_adjustments=symbol_adjustments,
+        sheet_ids=sheet_ids,
+        vc_stamps=vc_stamps,
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        dwg_path = os.path.join(tmpdir, "CTR_Drawings_A3.dwg")
+        if backend == "odafc":
+            try:
+                odafc.export_dwg(doc, dwg_path, version=dwg_version, replace=True)
+                with open(dwg_path, "rb") as f:
+                    return f.read(), f"Exported binary DWG ({dwg_version}) via {info}."
+            except Exception as exc:
+                return None, f"ODA File Converter error: {exc}"
+
+        if backend == "libredwg":
+            dxf_path = os.path.join(tmpdir, "CTR_Drawings_A3.dxf")
+            doc.saveas(dxf_path)
+            try:
+                res = subprocess.run(
+                    ["dxf2dwg", "-o", dwg_path, dxf_path],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=60,
+                )
+                if os.path.isfile(dwg_path) and os.path.getsize(dwg_path) > 0:
+                    with open(dwg_path, "rb") as f:
+                        return f.read(), f"Exported binary DWG via {info}."
+                return None, f"dxf2dwg failed: {res.stderr or res.stdout}"
+            except Exception as exc:
+                return None, f"LibreDWG dxf2dwg error: {exc}"
+
+        if backend == "ezdwg":
+            try:
+                used_ver = _export_dxf_doc_via_ezdwg(doc, dwg_path, dwg_version=dwg_version)
+                if os.path.isfile(dwg_path) and os.path.getsize(dwg_path) > 0:
+                    with open(dwg_path, "rb") as f:
+                        return f.read(), f"Exported native binary DWG ({used_ver}) via ezdwg."
+                return None, "ezdwg finished without writing output bytes."
+            except Exception as exc:
+                return None, f"ezdwg export error: {exc}"
+
+    return None, "Unable to export DWG."
+
+
+# ---------------------------------------------------------------------------
+# Excel-Style Drag-to-Resize Lines (Pure Client-Side CSS/JS — Zero Reruns)
+# ---------------------------------------------------------------------------
+def inject_excel_drag_resizers() -> None:
+    """Enable Excel-style drag-to-resize on split column gaps & bordered panel bottom edges.
+
+    - Hover between any two side-by-side workspace panes (Left Rail | Stage, Canvas | Editor, etc.)
+      and drag left/right (↔) to expand or shrink widths.
+    - Hover along the bottom border of any bordered panel container and drag up/down (↕) to resize height.
+    - Double-click any highlighted divider line (or click 'Reset Sizes') to restore defaults.
+    """
+    components.html(
+        """
+        <script>
+        (function() {
+            const doc = window.parent.document;
+            const win = window.parent;
+            if (doc._ctrExcelResizersReady) return;
+            doc._ctrExcelResizersReady = true;
+
+            const COL_SEL = '[data-testid="stColumn"], [data-testid="column"]';
+            const BOX_SEL = '[data-testid="stVerticalBlockBorderWrapper"]';
+            const HBLOCK_SEL = '[data-testid="stHorizontalBlock"]';
+            const MIN_PANE_H = 110;
+            const MIN_COL_PX = 140;
+            const MIN_BOX_H = 95;
+            const EDGE_TOL = 7;
+
+            // Create a single floating Excel-style visual resize guide line (zero DOM mutation on Streamlit nodes)
+            const guide = doc.createElement('div');
+            guide.id = 'ctr-resize-guide';
+            guide.style.cssText = [
+                'position:fixed',
+                'z-index:99999',
+                'pointer-events:none',
+                'display:none',
+                'background:#0F3D4C',
+                'border-radius:2px',
+                'box-shadow:0 0 0 1px rgba(255,255,255,0.65)'
+            ].join(';');
+            doc.body.appendChild(guide);
+
+            function getCols(block) {
+                return Array.from(block.children).filter(el => el.matches(COL_SEL));
+            }
+
+            function getBlockKey(block) {
+                // Key by column count + rough DOM index so split panels keep independent saved sizes
+                const allBlocks = Array.from(doc.querySelectorAll(HBLOCK_SEL));
+                return 'ctr_rz_col_' + allBlocks.indexOf(block) + '_' + getCols(block).length;
+            }
+
+            function getBoxKey(box) {
+                const allBoxes = Array.from(doc.querySelectorAll(BOX_SEL));
+                return 'ctr_rz_box_' + allBoxes.indexOf(box);
+            }
+
+            function showVGuide(x, top, height) {
+                guide.style.display = 'block';
+                guide.style.left = (x - 1.5) + 'px';
+                guide.style.top = top + 'px';
+                guide.style.width = '3px';
+                guide.style.height = height + 'px';
+            }
+
+            function showHGuide(left, y, width) {
+                guide.style.display = 'block';
+                guide.style.left = left + 'px';
+                guide.style.top = (y - 1.5) + 'px';
+                guide.style.width = width + 'px';
+                guide.style.height = '3px';
+            }
+
+            function hideGuide() {
+                guide.style.display = 'none';
+            }
+
+            function clearSavedSizes() {
+                Object.keys(win.sessionStorage).forEach(k => {
+                    if (k.startsWith('ctr_rz_')) win.sessionStorage.removeItem(k);
+                });
+                doc.querySelectorAll(COL_SEL).forEach(c => {
+                    c.style.flex = '';
+                    c.style.width = '';
+                    c.style.minWidth = '';
+                });
+                doc.querySelectorAll(BOX_SEL).forEach(b => {
+                    b.style.height = '';
+                    b.style.maxHeight = '';
+                    b.style.overflow = '';
+                });
+            }
+
+            win._ctrResetDraggedSizes = clearSavedSizes;
+            win._ctrClearColOverrides = function() {
+                Object.keys(win.sessionStorage).forEach(k => {
+                    if (k.startsWith('ctr_rz_col_')) win.sessionStorage.removeItem(k);
+                });
+                doc.querySelectorAll(COL_SEL).forEach(c => {
+                    c.style.flex = '';
+                    c.style.width = '';
+                    c.style.minWidth = '';
+                });
+            };
+            win._ctrClearBoxOverrides = function() {
+                Object.keys(win.sessionStorage).forEach(k => {
+                    if (k.startsWith('ctr_rz_box_')) win.sessionStorage.removeItem(k);
+                });
+                doc.querySelectorAll(BOX_SEL).forEach(b => {
+                    b.style.height = '';
+                    b.style.maxHeight = '';
+                    b.style.overflow = '';
+                });
+            };
+
+            function restoreSizes() {
+                const blocks = doc.querySelectorAll(HBLOCK_SEL);
+                blocks.forEach((block) => {
+                    const cols = getCols(block);
+                    if (cols.length < 2) return;
+                    const raw = win.sessionStorage.getItem(getBlockKey(block));
+                    if (!raw) return;
+                    try {
+                        const pcts = JSON.parse(raw);
+                        if (Array.isArray(pcts) && pcts.length === cols.length) {
+                            cols.forEach((c, i) => {
+                                c.style.flex = '0 0 ' + pcts[i] + '%';
+                                c.style.width = pcts[i] + '%';
+                                c.style.minWidth = MIN_COL_PX + 'px';
+                            });
+                        }
+                    } catch (_) {}
+                });
+
+                const boxes = doc.querySelectorAll(BOX_SEL);
+                boxes.forEach((box) => {
+                    const savedH = win.sessionStorage.getItem(getBoxKey(box));
+                    if (savedH) {
+                        box.style.height = savedH + 'px';
+                        box.style.maxHeight = savedH + 'px';
+                        box.style.overflow = 'auto';
+                    }
+                });
+            }
+
+            let hovered = null;
+            let drag = null;
+
+            function findHitTarget(e) {
+                // Skip dragging while interacting with inputs/textareas/sliders/editors directly inside cells
+                const blocks = Array.from(doc.querySelectorAll(HBLOCK_SEL));
+                // Check deepest (innermost) horizontal block first so Canvas|Editor takes priority over Rail|Stage
+                for (let b = blocks.length - 1; b >= 0; b--) {
+                    const block = blocks[b];
+                    const cols = getCols(block);
+                    if (cols.length < 2) continue;
+                    const bRect = block.getBoundingClientRect();
+                    if (bRect.height < MIN_PANE_H) continue;
+                    if (e.clientY < bRect.top || e.clientY > bRect.bottom) continue;
+
+                    for (let i = 0; i < cols.length - 1; i++) {
+                        const r1 = cols[i].getBoundingClientRect();
+                        const r2 = cols[i + 1].getBoundingClientRect();
+                        if (r1.height < MIN_PANE_H && r2.height < MIN_PANE_H) continue;
+                        // Gap zone between adjacent columns (covers Streamlit gap="medium" cleanly)
+                        const gapLeft = Math.min(r1.right, r2.left) - EDGE_TOL;
+                        const gapRight = Math.max(r1.right, r2.left) + EDGE_TOL;
+                        const topY = Math.min(r1.top, r2.top);
+                        const botY = Math.max(r1.bottom, r2.bottom);
+                        if (e.clientX >= gapLeft && e.clientX <= gapRight && e.clientY >= topY && e.clientY <= botY) {
+                            return {
+                                type: 'col',
+                                block,
+                                key: getBlockKey(block),
+                                left: cols[i],
+                                right: cols[i + 1],
+                                midX: (r1.right + r2.left) / 2,
+                                topY,
+                                height: botY - topY,
+                            };
+                        }
+                    }
+                }
+
+                // Check horizontal bottom edge of substantial bordered menu containers
+                const boxes = Array.from(doc.querySelectorAll(BOX_SEL));
+                for (let j = boxes.length - 1; j >= 0; j--) {
+                    const box = boxes[j];
+                    const r = box.getBoundingClientRect();
+                    if (r.height < 60 || r.width < 120) continue;
+                    if (
+                        e.clientX >= r.left + 6 &&
+                        e.clientX <= r.right - 6 &&
+                        Math.abs(e.clientY - r.bottom) <= EDGE_TOL
+                    ) {
+                        return {
+                            type: 'box',
+                            el: box,
+                            key: getBoxKey(box),
+                            left: r.left,
+                            y: r.bottom,
+                            width: r.width,
+                        };
+                    }
+                }
+                return null;
+            }
+
+            doc.addEventListener('mousemove', (e) => {
+                if (drag) {
+                    if (drag.type === 'col') {
+                        const dx = e.clientX - drag.startX;
+                        const newLeftPx = Math.max(MIN_COL_PX, Math.min(drag.pairPx - MIN_COL_PX, drag.leftStartPx + dx));
+                        const newRightPx = drag.pairPx - newLeftPx;
+                        const cols = getCols(drag.block);
+                        // Convert all columns to stable percentages summing to <= 100% (preserving gap spacing)
+                        const sumW = cols.reduce((acc, c) => acc + c.getBoundingClientRect().width, 0) || drag.blockW;
+                        const scaleBase = Math.max(drag.blockW, sumW);
+
+                        drag.left.style.flex = '0 0 ' + ((newLeftPx / scaleBase) * 100) + '%';
+                        drag.left.style.width = ((newLeftPx / scaleBase) * 100) + '%';
+                        drag.right.style.flex = '0 0 ' + ((newRightPx / scaleBase) * 100) + '%';
+                        drag.right.style.width = ((newRightPx / scaleBase) * 100) + '%';
+                        drag.left.style.minWidth = MIN_COL_PX + 'px';
+                        drag.right.style.minWidth = MIN_COL_PX + 'px';
+
+                        const lr = drag.left.getBoundingClientRect();
+                        const rr = drag.right.getBoundingClientRect();
+                        showVGuide((lr.right + rr.left) / 2, Math.min(lr.top, rr.top), Math.max(lr.bottom, rr.bottom) - Math.min(lr.top, rr.top));
+
+                        const pcts = cols.map(c => (c.getBoundingClientRect().width / scaleBase) * 100);
+                        win.sessionStorage.setItem(drag.key, JSON.stringify(pcts));
+                    } else if (drag.type === 'box') {
+                        const newH = Math.max(MIN_BOX_H, drag.startH + (e.clientY - drag.startY));
+                        drag.el.style.height = newH + 'px';
+                        drag.el.style.maxHeight = newH + 'px';
+                        drag.el.style.overflow = 'auto';
+                        const br = drag.el.getBoundingClientRect();
+                        showHGuide(br.left, br.bottom, br.width);
+                        win.sessionStorage.setItem(drag.key, String(Math.round(newH)));
+                    }
+                    e.preventDefault();
+                    return;
+                }
+
+                hovered = findHitTarget(e);
+                if (hovered) {
+                    if (hovered.type === 'col') {
+                        doc.body.style.cursor = 'col-resize';
+                        showVGuide(hovered.midX, hovered.topY, hovered.height);
+                    } else {
+                        doc.body.style.cursor = 'row-resize';
+                        showHGuide(hovered.left, hovered.y, hovered.width);
+                    }
+                } else {
+                    doc.body.style.cursor = '';
+                    hideGuide();
+                }
+            }, true);
+
+            doc.addEventListener('mousedown', (e) => {
+                if (e.button !== 0) return;
+                const hit = findHitTarget(e);
+                if (!hit) return;
+
+                if (hit.type === 'col') {
+                    const lW = hit.left.getBoundingClientRect().width;
+                    const rW = hit.right.getBoundingClientRect().width;
+                    drag = {
+                        type: 'col',
+                        block: hit.block,
+                        key: hit.key,
+                        left: hit.left,
+                        right: hit.right,
+                        startX: e.clientX,
+                        blockW: hit.block.getBoundingClientRect().width,
+                        leftStartPx: lW,
+                        pairPx: lW + rW,
+                    };
+                } else {
+                    drag = {
+                        type: 'box',
+                        el: hit.el,
+                        key: hit.key,
+                        startY: e.clientY,
+                        startH: hit.el.getBoundingClientRect().height,
+                    };
+                }
+                doc.body.style.userSelect = 'none';
+                e.preventDefault();
+                e.stopPropagation();
+            }, true);
+
+            doc.addEventListener('dblclick', (e) => {
+                const hit = findHitTarget(e);
+                if (!hit) return;
+                if (hit.type === 'col') {
+                    win.sessionStorage.removeItem(hit.key);
+                    getCols(hit.block).forEach(c => {
+                        c.style.flex = '';
+                        c.style.width = '';
+                        c.style.minWidth = '';
+                    });
+                } else {
+                    win.sessionStorage.removeItem(hit.key);
+                    hit.el.style.height = '';
+                    hit.el.style.maxHeight = '';
+                    hit.el.style.overflow = '';
+                }
+                hideGuide();
+            }, true);
+
+            doc.addEventListener('mouseup', () => {
+                if (drag) {
+                    drag = null;
+                    doc.body.style.userSelect = '';
+                    doc.body.style.cursor = '';
+                    hideGuide();
+                }
+            }, true);
+
+            let restoreTimer = null;
+            const obs = new MutationObserver(() => {
+                if (drag) return;
+                clearTimeout(restoreTimer);
+                restoreTimer = setTimeout(restoreSizes, 60);
+            });
+            obs.observe(doc.body, { childList: true, subtree: true });
+            restoreSizes();
+        })();
+        </script>
+        """,
+        height=0,
+    )
+
+
+def _trigger_js_resize_clear(fn_name: str) -> None:
+    components.html(f"<script>window.parent.{fn_name} && window.parent.{fn_name}();</script>", height=0)
+
+
+# ---------------------------------------------------------------------------
+# Session State Lifecycle Helpers (Prevents Upload Overwriting Live Edits)
+# ---------------------------------------------------------------------------
+def _init_session_state():
+    defaults = {
+        "base_sheets": [],
+        "sheets": [],
+        "base_alterations": normalize_alterations_df([]),
+        "alterations": normalize_alterations_df([]),
+        "symbols": {},
+        "symbol_placement": "replace",
+        "symbol_scale": 1.35,
+        "symbol_ink_mode": "dark_crisp",
+        "show_symbol_pin_nums": False,
+        "symbol_adjustments": {},
+        "group_style": "detached_bracket",
+        "layout_mode": "Side-by-Side (Editor | Preview)",
+        "show_preview": True,
+        "preview_quality": "Standard (Fast)",
+        "odafc_path": "",
+        "dwg_version": "R2000",
+        "last_upload_sig": None,
+        "data_version": 0,
+        "undo_version": 0,
+        "selected_sheet_idx": 0,
+        "prev_sheet_idx": 0,
+        "prev_workspace_view": "01 · Schematic Workbench",
+        "prev_left_panel": True,
+        "tuner_expanded": False,
+        "vc_show_qr_stamp": True,
+        "vc_show_draft_watermark": True,
+        "_undo_stack": {},
+        "_global_undo_stack": [],
+        "_last_committed_state": None,
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+
+def _load_sheets_into_state(
+    parsed_sheets: List[Tuple[Dict[str, str], pd.DataFrame]],
+    parsed_alts: List[Dict[str, str]],
+    record_undo: bool = False,
+):
+    """Replace active workspace with newly loaded/uploaded sheets and bump editor keys."""
+    if record_undo and st.session_state.get("sheets"):
+        _push_global_undo()
+    st.session_state["base_sheets"] = [(dict(m), normalize_editor_df(df)) for m, df in parsed_sheets]
+    st.session_state["sheets"] = [(dict(m), normalize_editor_df(df)) for m, df in parsed_sheets]
+    alt_df = normalize_alterations_df(parsed_alts)
+    st.session_state["base_alterations"] = alt_df.copy()
+    st.session_state["alterations"] = alt_df.copy()
+    st.session_state["symbol_adjustments"] = {}
+    st.session_state["tuner_expanded"] = False
+    st.session_state["data_version"] += 1
+    st.session_state["undo_version"] = int(st.session_state.get("undo_version", 0)) + 1
+    st.session_state["selected_sheet_idx"] = 0
+    st.session_state["prev_sheet_idx"] = 0
+    st.session_state["_undo_stack"] = {}
+    if not record_undo:
+        st.session_state["_global_undo_stack"] = []
+    _refresh_undo_checkpoint()
+
+
+def _keep_tuner_open() -> None:
+    """Keep Symbol Size & Position Tuner expanded across widget reruns."""
+    st.session_state["tuner_expanded"] = True
+
+
+def _supports_lazy_download() -> bool:
+    """Return True on Streamlit >= 1.52 where st.download_button accepts a callable data factory."""
+    try:
+        ver_str = str(getattr(st, "__version__", "0.0.0") or "0.0.0")
+        nums = [int(p) for p in re.findall(r"\d+", ver_str)[:2]]
+        return len(nums) >= 2 and (nums[0], nums[1]) >= (1, 52)
+    except Exception:
+        return False
+
+
+def _commit_sheet_edits_on_switch(new_idx: int):
+    """Persist edits into base_sheets when switching sheets so returning keeps all changes."""
+    prev_idx = st.session_state.get("prev_sheet_idx", 0)
+    if prev_idx != new_idx and 0 <= prev_idx < len(st.session_state["sheets"]):
+        m_prev, df_prev = st.session_state["sheets"][prev_idx]
+        st.session_state["base_sheets"][prev_idx] = (dict(m_prev), normalize_editor_df(df_prev))
+        st.session_state["prev_sheet_idx"] = new_idx
+
+
+# ---------------------------------------------------------------------------
+# Row & Sheet Helper Actions (for Left Structural Navigator & Top Ribbon)
+# ---------------------------------------------------------------------------
+def _next_sheet_number() -> str:
+    nums = []
+    for m, _ in st.session_state.get("sheets", []):
+        digits = re.findall(r"\d+", str(m.get("SHEET", "")))
+        if digits:
+            nums.append(int(digits[-1]))
+    nxt = (max(nums) + 1) if nums else 1
+    return f"{nxt:03d}"
+
+
+def _add_new_sheet():
+    _push_global_undo()
+    # Sync any in-progress cell edits into base_sheets before appending
+    st.session_state["base_sheets"] = [(dict(m), normalize_editor_df(df)) for m, df in st.session_state["sheets"]]
+    sh_no = _next_sheet_number()
+    new_meta = dict(DEFAULT_META)
+    new_meta["SHEET"] = sh_no
+    new_meta["HEADING"] = f"CTR SHEET {sh_no}"
+    new_meta["FILENAME"] = f"Sheet_{sh_no}"
+    new_df = normalize_editor_df(pd.DataFrame(columns=TERMINAL_COLUMNS))
+    st.session_state["base_sheets"].append((dict(new_meta), new_df.copy()))
+    st.session_state["sheets"].append((dict(new_meta), new_df.copy()))
+    new_idx = len(st.session_state["sheets"]) - 1
+    st.session_state["selected_sheet_idx"] = new_idx
+    st.session_state["prev_sheet_idx"] = new_idx
+    st.session_state.setdefault("_undo_stack", {})[new_idx] = []
+    st.session_state["data_version"] += 1
+    _refresh_undo_checkpoint()
+
+
+def _duplicate_current_sheet(idx: int):
+    if not (0 <= idx < len(st.session_state["sheets"])):
+        return
+    _push_global_undo()
+    st.session_state["base_sheets"] = [(dict(m), normalize_editor_df(df)) for m, df in st.session_state["sheets"]]
+    m, df = st.session_state["sheets"][idx]
+    sh_no = _next_sheet_number()
+    dup_meta = dict(m)
+    dup_meta["SHEET"] = sh_no
+    dup_meta["FILENAME"] = f"{m.get('FILENAME', 'Sheet')}_copy"
+    dup_df = normalize_editor_df(df)
+    st.session_state["base_sheets"].append((dict(dup_meta), dup_df.copy()))
+    st.session_state["sheets"].append((dict(dup_meta), dup_df.copy()))
+    new_idx = len(st.session_state["sheets"]) - 1
+    # Copy any per-symbol size/position overrides from the cloned sheet
+    adjs = st.session_state.get("symbol_adjustments", {})
+    for (s_id, rid, st_p, en_p), cfg in list(adjs.items()):
+        if s_id == idx:
+            adjs[(new_idx, rid, st_p, en_p)] = dict(cfg)
+    st.session_state["selected_sheet_idx"] = new_idx
+    st.session_state["prev_sheet_idx"] = new_idx
+    st.session_state.setdefault("_undo_stack", {})[new_idx] = []
+    st.session_state["data_version"] += 1
+    _refresh_undo_checkpoint()
+
+
+def _delete_sheet(idx: int) -> bool:
+    """Delete the sheet at idx (keeps at least 1 sheet) and re-index symbol_adjustments & _undo_stack."""
+    sheets = st.session_state.get("sheets", [])
+    if len(sheets) <= 1 or not (0 <= idx < len(sheets)):
+        return False
+
+    _push_global_undo()
+    st.session_state["base_sheets"] = [(dict(m), normalize_editor_df(df)) for m, df in sheets]
+    base_sheets = st.session_state["base_sheets"]
+
+    sheets.pop(idx)
+    if 0 <= idx < len(base_sheets):
+        base_sheets.pop(idx)
+
+    old_adjs = st.session_state.get("symbol_adjustments", {})
+    new_adjs = {}
+    for (s_id, rid, st_p, en_p), cfg in old_adjs.items():
+        if s_id == idx:
+            continue
+        new_s_id = s_id - 1 if s_id > idx else s_id
+        new_adjs[(new_s_id, rid, st_p, en_p)] = dict(cfg)
+    st.session_state["symbol_adjustments"] = new_adjs
+
+    old_undo = st.session_state.get("_undo_stack", {})
+    new_undo = {}
+    for s_id, stack in old_undo.items():
+        if s_id == idx:
+            continue
+        new_s_id = s_id - 1 if s_id > idx else s_id
+        new_undo[new_s_id] = stack
+    st.session_state["_undo_stack"] = new_undo
+
+    new_sel = max(0, min(idx, len(sheets) - 1))
+    st.session_state["selected_sheet_idx"] = new_sel
+    st.session_state["prev_sheet_idx"] = new_sel
+    st.session_state["active_row_id"] = "ALL"
+    st.session_state["prev_row_filter"] = "ALL"
+    st.session_state["data_version"] += 1
+    _refresh_undo_checkpoint()
+    return True
+
+
+def _apply_common_cable_detail(
+    df: pd.DataFrame,
+    row_id: str,
+    start: int,
+    end: int,
+    cable_detail: str,
+    target_field: str = "CableDetail",
+) -> pd.DataFrame:
+    """Assign one common CableDetail (below) or TopCable (above) to entries in row_id overlapping [start..end]."""
+    norm = normalize_editor_df(df)
+    r_clean = str(row_id or "").strip() or "A"
+    s = int(min(start, end))
+    e = int(max(start, end))
+    cb_text = str(cable_detail or "").strip()
+    field_name = "TopCable" if target_field == "TopCable" else "CableDetail"
+
+    row_order = []
+    for rid in norm["RowID"]:
+        if rid and rid not in row_order:
+            row_order.append(rid)
+    if r_clean not in row_order:
+        return norm
+
+    target_rows = norm[norm["RowID"] == r_clean]
+    out_rows: List[Dict] = []
+    for _, r in target_rows.iterrows():
+        if pd.isna(r["Start"]):
+            out_rows.append(r.to_dict())
+            continue
+        rs = int(r["Start"])
+        re_p = int(r["End"]) if pd.notna(r["End"]) else rs
+        if re_p < s or rs > e:
+            out_rows.append(r.to_dict())
+            continue
+        if rs < s:
+            left = r.to_dict()
+            left["Start"] = rs
+            left["End"] = s - 1
+            out_rows.append(left)
+        mid = r.to_dict()
+        mid["Start"] = max(rs, s)
+        mid["End"] = min(re_p, e)
+        mid[field_name] = cb_text
+        out_rows.append(mid)
+        if re_p > e:
+            right = r.to_dict()
+            right["Start"] = e + 1
+            right["End"] = re_p
+            out_rows.append(right)
+
+    out_rows.sort(key=lambda rec: (10**9 if pd.isna(rec.get("Start")) else int(rec["Start"])))
+    new_target_df = normalize_editor_df(pd.DataFrame(out_rows, columns=TERMINAL_COLUMNS))
+
+    chunks = []
+    for rid in row_order:
+        if rid == r_clean:
+            if not new_target_df.empty:
+                chunks.append(new_target_df)
+        else:
+            part = norm[norm["RowID"] == rid]
+            if not part.empty:
+                chunks.append(part)
+    if not chunks:
+        return normalize_editor_df(pd.DataFrame(columns=TERMINAL_COLUMNS))
+    return normalize_editor_df(pd.concat(chunks, ignore_index=True))
+
+
+def _apply_repeated_symbols(
+    df: pd.DataFrame,
+    row_id: str,
+    start: int,
+    count: int,
+    pins_per_symbol: int,
+    symbol_name: str,
+    func_prefix: str = "",
+    cable_detail: str = "",
+    top_cable: str = "",
+    group_header: str = "",
+    looped: bool = False,
+) -> pd.DataFrame:
+    """Place the same symbol continuously across `count` consecutive slots starting at `start`."""
+    cur = normalize_editor_df(df)
+    r_clean = str(row_id or "").strip() or "A"
+    s = int(max(1, start))
+    cnt = int(max(1, count))
+    step = int(max(1, pins_per_symbol))
+    sym = str(symbol_name or "").strip().upper()
+    fn_base = str(func_prefix or "").strip().replace("\\n", "\n")
+
+    for i in range(cnt):
+        slot_s = s + i * step
+        slot_e = slot_s + step - 1
+        entry = {
+            "Function": fn_base,
+            "GroupHeader": str(group_header or "").strip().replace("\\n", "\n"),
+            "TopCable": str(top_cable or "").strip().replace("\\n", "\n"),
+            "Looped": bool(looped),
+            "CableDetail": str(cable_detail or "").strip(),
+            "Symbol": sym,
+        }
+        cur = _apply_terminal_range_mutation(cur, r_clean, slot_s, slot_e, mode="allot", new_entry=entry)
+    return cur
+
+
+MAX_UNDO_STEPS = 25
+
+
+def _capture_workspace_state(
+    override_sheet: Optional[Tuple[int, Dict[str, str], pd.DataFrame]] = None,
+) -> Dict:
+    """Capture a complete deep snapshot of the editable workspace state."""
+    sheets_copy = [
+        (dict(m), normalize_editor_df(df))
+        for m, df in st.session_state.get("sheets", [])
+    ]
+    if override_sheet is not None:
+        o_idx, o_meta, o_df = override_sheet
+        if 0 <= o_idx < len(sheets_copy):
+            sheets_copy[o_idx] = (dict(o_meta), normalize_editor_df(o_df))
+    return {
+        "sheets": sheets_copy,
+        "alterations": normalize_alterations_df(st.session_state.get("alterations")),
+        "symbol_adjustments": {
+            k: dict(v) for k, v in st.session_state.get("symbol_adjustments", {}).items()
+        },
+        "symbol_scale": round(float(st.session_state.get("symbol_scale", 1.35)), 3),
+        "symbol_placement": str(st.session_state.get("symbol_placement", "replace")),
+        "symbol_ink_mode": str(st.session_state.get("symbol_ink_mode", "dark_crisp")),
+        "show_symbol_pin_nums": bool(st.session_state.get("show_symbol_pin_nums", False)),
+        "group_style": str(st.session_state.get("group_style", "detached_bracket")),
+        "selected_sheet_idx": int(st.session_state.get("selected_sheet_idx", 0)),
+    }
+
+
+def _workspace_state_fingerprint(snap: Dict) -> str:
+    """Deterministic fingerprint of editable workspace state (excludes sheet navigation index)."""
+    alts_clean = extract_clean_alterations(snap.get("alterations"))
+    return _sheets_fingerprint(
+        snap.get("sheets", []),
+        alterations=alts_clean,
+        extra_parts=(
+            _adjustments_fingerprint(snap.get("symbol_adjustments")),
+            round(float(snap.get("symbol_scale", 1.35)), 3),
+            str(snap.get("symbol_placement", "replace")),
+            str(snap.get("symbol_ink_mode", "dark_crisp")),
+            bool(snap.get("show_symbol_pin_nums", False)),
+            str(snap.get("group_style", "detached_bracket")),
+        ),
+    )
+
+
+def _refresh_undo_checkpoint() -> None:
+    """Sync the baseline checkpoint to current workspace state so rerun won't duplicate-push."""
+    snap = _capture_workspace_state()
+    st.session_state["_last_committed_state"] = (_workspace_state_fingerprint(snap), snap)
+
+
+def _push_global_undo(
+    override_sheet: Optional[Tuple[int, Dict[str, str], pd.DataFrame]] = None,
+) -> None:
+    """Push a pre-mutation workspace snapshot onto _global_undo_stack (deduplicated)."""
+    snap = _capture_workspace_state(override_sheet=override_sheet)
+    fp = _workspace_state_fingerprint(snap)
+    stack = st.session_state.setdefault("_global_undo_stack", [])
+    if stack and stack[-1][0] == fp:
+        return
+    stack.append((fp, snap))
+    if len(stack) > MAX_UNDO_STEPS:
+        del stack[:-MAX_UNDO_STEPS]
+
+
+def _sync_global_undo_checkpoint() -> None:
+    """Detect direct widget edits (Excel table cells, Tuner sliders, Title Block, Alterations, Drafting)
+    and automatically push the prior committed state onto _global_undo_stack."""
+    cur_snap = _capture_workspace_state()
+    cur_fp = _workspace_state_fingerprint(cur_snap)
+    last_entry = st.session_state.get("_last_committed_state")
+    if last_entry is None:
+        st.session_state["_last_committed_state"] = (cur_fp, cur_snap)
+        return
+    last_fp, last_snap = last_entry
+    if cur_fp != last_fp:
+        stack = st.session_state.setdefault("_global_undo_stack", [])
+        if not stack or stack[-1][0] != last_fp:
+            stack.append((last_fp, last_snap))
+            if len(stack) > MAX_UNDO_STEPS:
+                del stack[:-MAX_UNDO_STEPS]
+        st.session_state["_last_committed_state"] = (cur_fp, cur_snap)
+
+
+def _get_global_undo_count() -> int:
+    return len(st.session_state.get("_global_undo_stack", []))
+
+
+def _undo_global() -> bool:
+    """Restore the most recent workspace snapshot across all sheets, tables, tunings & metadata."""
+    stack = st.session_state.setdefault("_global_undo_stack", [])
+    if not stack:
+        return False
+    prev_fp, prev_snap = stack.pop()
+    restored_sheets = [
+        (dict(m), normalize_editor_df(df)) for m, df in prev_snap.get("sheets", [])
+    ]
+    st.session_state["base_sheets"] = [(dict(m), df.copy()) for m, df in restored_sheets]
+    st.session_state["sheets"] = [(dict(m), df.copy()) for m, df in restored_sheets]
+    restored_alts = normalize_alterations_df(prev_snap.get("alterations"))
+    st.session_state["base_alterations"] = restored_alts.copy()
+    st.session_state["alterations"] = restored_alts.copy()
+    st.session_state["symbol_adjustments"] = {
+        k: dict(v) for k, v in prev_snap.get("symbol_adjustments", {}).items()
+    }
+    st.session_state["symbol_scale"] = float(prev_snap.get("symbol_scale", 1.35))
+    st.session_state["symbol_placement"] = str(prev_snap.get("symbol_placement", "replace"))
+    st.session_state["symbol_ink_mode"] = str(prev_snap.get("symbol_ink_mode", "dark_crisp"))
+    st.session_state["show_symbol_pin_nums"] = bool(prev_snap.get("show_symbol_pin_nums", False))
+    st.session_state["group_style"] = str(prev_snap.get("group_style", "detached_bracket"))
+    max_idx = max(0, len(restored_sheets) - 1)
+    restored_idx = max(0, min(int(prev_snap.get("selected_sheet_idx", 0)), max_idx))
+    st.session_state["selected_sheet_idx"] = restored_idx
+    st.session_state["prev_sheet_idx"] = restored_idx
+    st.session_state["data_version"] = int(st.session_state.get("data_version", 0)) + 1
+    st.session_state["undo_version"] = int(st.session_state.get("undo_version", 0)) + 1
+    st.session_state["_last_committed_state"] = (prev_fp, prev_snap)
+    return True
+
+
+def _get_undo_count(sheet_idx: int) -> int:
+    return _get_global_undo_count()
+
+
+def _undo_last_mutation(sheet_idx: int) -> bool:
+    return _undo_global()
+
+
+def _commit_df_mutation(
+    sheet_idx: int,
+    new_meta: Dict[str, str],
+    new_df: pd.DataFrame,
+    record_undo: bool = True,
+    undo_snapshot: Optional[Tuple[Dict[str, str], pd.DataFrame]] = None,
+    row_rename_map: Optional[Dict[str, str]] = None,
+):
+    """Persist programmatic row/circuit edits into both base_sheets and sheets and record global undo."""
+    if record_undo and 0 <= sheet_idx < len(st.session_state["sheets"]):
+        if undo_snapshot is not None:
+            snap_meta, snap_df = undo_snapshot
+            _push_global_undo(override_sheet=(sheet_idx, snap_meta, snap_df))
+        else:
+            _push_global_undo()
+    if row_rename_map:
+        old_adjs = st.session_state.get("symbol_adjustments", {})
+        if old_adjs:
+            new_adjs = {}
+            for (s_id, rid, st_p, en_p), cfg in old_adjs.items():
+                if s_id == sheet_idx and rid in row_rename_map:
+                    new_adjs[(s_id, row_rename_map[rid], st_p, en_p)] = dict(cfg)
+                else:
+                    new_adjs[(s_id, rid, st_p, en_p)] = dict(cfg)
+            st.session_state["symbol_adjustments"] = new_adjs
+            st.session_state["undo_version"] = int(st.session_state.get("undo_version", 0)) + 1
+    norm = normalize_editor_df(new_df)
+    st.session_state["base_sheets"][sheet_idx] = (dict(new_meta), norm.copy())
+    st.session_state["sheets"][sheet_idx] = (dict(new_meta), norm.copy())
+    st.session_state["data_version"] += 1
+    _refresh_undo_checkpoint()
+
+
+def _next_row_label(existing_ids: List[str]) -> str:
+    used = {str(x).strip().upper() for x in existing_ids if str(x).strip()}
+    for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        if ch not in used:
+            return ch
+    n = 1
+    while f"R{n}" in used:
+        n += 1
+    return f"R{n}"
+
+
+def _natural_row_sort_key(row_id: str) -> Optional[Tuple[int, str, int]]:
+    """Return a comparable natural key for standard row labels (A-Z, R1-R99, 1-99), else None."""
+    u = str(row_id or "").strip().upper()
+    if not u or _is_blank_row_id(u):
+        return None
+    if len(u) == 1 and "A" <= u <= "Z":
+        return (0, "", ord(u) - ord("A"))
+    m = re.fullmatch(r"([A-Z]+)(\d+)", u)
+    if m:
+        return (1, m.group(1), int(m.group(2)))
+    if u.isdigit():
+        return (2, "", int(u))
+    return None
+
+
+def _format_natural_row_label(family: int, prefix: str, num: int) -> str:
+    """Format a natural row label from its (family, prefix, num) tuple."""
+    if family == 0:
+        if 0 <= num < 26:
+            return chr(ord("A") + num)
+        return f"R{max(1, num - 25)}"
+    if family == 1:
+        return f"{prefix}{max(1, num)}"
+    return str(max(1, num))
+
+
+def _step_natural_row_label(label: str, avoid_upper: Optional[set] = None) -> str:
+    """Return the next natural label after `label` (e.g., B->C, R2->R3, 2->3), skipping avoid_upper."""
+    avoid = avoid_upper or set()
+    key = _natural_row_sort_key(label)
+    if key is None:
+        return _next_row_label(list(avoid))
+    fam, pref, num = key
+    step = 1
+    while True:
+        cand = _format_natural_row_label(fam, pref, num + step)
+        if cand.upper() not in avoid:
+            return cand
+        step += 1
+
+
+def _plan_row_insertion_after(
+    row_order: List[str],
+    after_row_id: str,
+) -> Tuple[str, Dict[str, str]]:
+    """Compute (new_row_id, rename_map) when inserting a new row directly after `after_row_id`.
+
+    - Picks the label immediately following `after_row_id` (e.g., inserting after B creates C).
+    - Automatically cascades +1 renumbering to subsequent colliding rows (C->D, D->E, ..., G->H),
+      leaving BLANK_* placeholders untouched and preserving any non-colliding rows.
+    """
+    if not row_order or after_row_id not in row_order:
+        return _next_row_label(row_order), {}
+
+    anchor_idx = row_order.index(after_row_id)
+    before_ids = row_order[: anchor_idx + 1]
+    after_ids = row_order[anchor_idx + 1 :]
+    used_before = {str(r).strip().upper() for r in before_ids if str(r).strip()}
+
+    # Find nearest natural label at or before anchor_idx
+    ref_label = None
+    for rid in reversed(before_ids):
+        if _natural_row_sort_key(rid) is not None:
+            ref_label = rid
+            break
+
+    if ref_label is not None:
+        new_rid = _step_natural_row_label(ref_label, avoid_upper=used_before)
+    else:
+        # All preceding rows are blank/custom: derive from first natural row after anchor_idx
+        next_nat = next((r for r in after_ids if _natural_row_sort_key(r) is not None), None)
+        if next_nat is not None:
+            fam, pref, num = _natural_row_sort_key(next_nat)
+            cand_num = num - 1 if num > 0 else 0
+            cand = _format_natural_row_label(fam, pref, cand_num)
+            new_rid = cand if cand.upper() not in used_before else _next_row_label(row_order)
+        else:
+            new_rid = _next_row_label(row_order)
+
+    # Cascade rename any subsequent rows that collide with new_rid or a shifted label
+    rename_map: Dict[str, str] = {}
+    occupied = set(used_before)
+    occupied.add(new_rid.upper())
+    for rid in after_ids:
+        if _is_blank_row_id(rid):
+            continue
+        if rid.upper() in occupied:
+            shifted = _step_natural_row_label(rid, avoid_upper=occupied)
+            rename_map[rid] = shifted
+            occupied.add(shifted.upper())
+        else:
+            occupied.add(rid.upper())
+
+    return new_rid, rename_map
+
+
+def _insert_row_id_in_order(
+    row_order: List[str],
+    new_rid: str,
+    replace_slot_blank: bool = True,
+) -> List[str]:
+    """Insert new_rid into its natural position in row_order (e.g., B between A and C).
+
+    If replace_slot_blank is True and a BLANK_* placeholder sits directly in that slot
+    (e.g., from Leave Blank on B), reclaim that blank slot in-place instead of leaving
+    an extra empty gap.
+    """
+    out = list(row_order)
+    if new_rid in out:
+        return out
+    new_key = _natural_row_sort_key(new_rid)
+    if new_key is None:
+        out.append(new_rid)
+        return out
+    for idx, existing in enumerate(out):
+        ex_key = _natural_row_sort_key(existing)
+        if ex_key is not None and ex_key[0] == new_key[0] and ex_key[1] == new_key[1] and ex_key[2] > new_key[2]:
+            if replace_slot_blank and idx > 0 and _is_blank_row_id(out[idx - 1]):
+                out[idx - 1] = new_rid
+            else:
+                out.insert(idx, new_rid)
+            return out
+    out.append(new_rid)
+    return out
+
+
+def _reorder_row_id(df: pd.DataFrame, target_row_id: str, direction: int) -> pd.DataFrame:
+    """Move all entries belonging to target_row_id up (-1) or down (+1) in RowID display order."""
+    norm = normalize_editor_df(df)
+    row_order = []
+    for rid in norm["RowID"]:
+        if rid and rid not in row_order:
+            row_order.append(rid)
+    if target_row_id not in row_order:
+        return norm
+    pos = row_order.index(target_row_id)
+    new_pos = pos + direction
+    if not (0 <= new_pos < len(row_order)):
+        return norm
+    row_order[pos], row_order[new_pos] = row_order[new_pos], row_order[pos]
+    chunks = [norm[norm["RowID"] == rid] for rid in row_order]
+    leftovers = norm[~norm["RowID"].isin(row_order)]
+    if not leftovers.empty:
+        chunks.append(leftovers)
+    return pd.concat(chunks, ignore_index=True)
+
+
+def _sort_bucket_by_start(df_bucket: pd.DataFrame) -> pd.DataFrame:
+    """Stably sort entries sharing a single RowID by Start terminal number (NA kept last)."""
+    if df_bucket.empty or len(df_bucket) <= 1:
+        return df_bucket
+    tmp = df_bucket.copy()
+    tmp["_sk"] = tmp["Start"].apply(lambda v: 10**9 if pd.isna(v) else int(v))
+    tmp = tmp.sort_values("_sk", kind="mergesort").drop(columns=["_sk"])
+    return tmp.reset_index(drop=True)
+
+
+def _group_and_sort_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Group matching non-blank RowIDs in order of first appearance & sort each row by Start pin.
+
+    - Preserves standalone whole-row BLANK placeholders in their exact vertical position.
+    - Keeps completely empty trailing rows (RowID='', Start=NA) at the bottom so typing isn't lost.
+    """
+    norm = normalize_editor_df(df)
+    if norm.empty:
+        return norm
+
+    buckets: List[Tuple[str, List[int]]] = []
+    nonblank_bucket_idx: Dict[str, int] = {}
+    trailing_empty_idxs: List[int] = []
+
+    for idx, r in norm.iterrows():
+        rid = str(r["RowID"] or "").strip()
+        is_na = pd.isna(r["Start"])
+        if not rid and is_na and not r["Function"] and not r["Symbol"] and not r["CableDetail"] and not r["TopCable"]:
+            trailing_empty_idxs.append(idx)
+            continue
+        if _is_blank_row_id(rid) and is_na:
+            buckets.append((rid, [idx]))
+            continue
+        key = rid.upper() if rid else "__EMPTY_RID__"
+        if key in nonblank_bucket_idx:
+            buckets[nonblank_bucket_idx[key]][1].append(idx)
+        else:
+            nonblank_bucket_idx[key] = len(buckets)
+            buckets.append((rid, [idx]))
+
+    chunks = []
+    for rid, idxs in buckets:
+        part = norm.loc[idxs].reset_index(drop=True)
+        if rid and not (_is_blank_row_id(rid) and part["Start"].isna().all()):
+            part = _sort_bucket_by_start(part)
+        chunks.append(part)
+    if trailing_empty_idxs:
+        chunks.append(norm.loc[trailing_empty_idxs].reset_index(drop=True))
+    if not chunks:
+        return normalize_editor_df(pd.DataFrame(columns=TERMINAL_COLUMNS))
+    return normalize_editor_df(pd.concat(chunks, ignore_index=True))
+
+
+def _insert_new_row_after(
+    df: pd.DataFrame,
+    new_rid: Optional[str] = None,
+    after_row_id: Optional[str] = None,
+    return_details: bool = False,
+):
+    """Insert a seeded new rack row directly after after_row_id with automatic subsequent row renumbering.
+
+    - When after_row_id is given (e.g., 'B'), the new row takes the next label ('C') and subsequent
+      colliding rows automatically shift forward (C->D, D->E, ..., G->H).
+    - When after_row_id is None (All Rows active), inserts new_rid into its natural slot.
+    """
+    norm = normalize_editor_df(df)
+    row_order = []
+    for rid in norm["RowID"]:
+        if rid and rid not in row_order:
+            row_order.append(rid)
+
+    rename_map: Dict[str, str] = {}
+    if after_row_id and after_row_id in row_order:
+        actual_new_rid, rename_map = _plan_row_insertion_after(row_order, after_row_id)
+    else:
+        actual_new_rid = new_rid or _next_row_label(row_order)
+
+    seed = pd.DataFrame([{
+        "RowID": actual_new_rid,
+        "Start": 1,
+        "End": 2,
+        "Function": "SP",
+        "GroupHeader": "",
+        "TopCable": "",
+        "Looped": False,
+        "CableDetail": "",
+        "Symbol": "",
+    }])
+
+    if norm.empty:
+        res_df = normalize_editor_df(seed)
+        return (res_df, actual_new_rid, rename_map) if return_details else res_df
+
+    if not after_row_id or after_row_id not in row_order:
+        new_order = _insert_row_id_in_order(row_order, actual_new_rid, replace_slot_blank=True)
+        grouped = _group_and_sort_df(norm)
+        chunks = []
+        for rid in new_order:
+            if rid == actual_new_rid:
+                chunks.append(seed)
+            else:
+                part = grouped[grouped["RowID"] == rid]
+                if not part.empty:
+                    chunks.append(part)
+        res_df = normalize_editor_df(pd.concat(chunks, ignore_index=True))
+        return (res_df, actual_new_rid, rename_map) if return_details else res_df
+
+    grouped = _group_and_sort_df(norm)
+    chunks = []
+    inserted = False
+    seg_start = 0
+    n_rows = len(grouped)
+    while seg_start < n_rows:
+        seg_rid = grouped.iloc[seg_start]["RowID"]
+        seg_end = seg_start + 1
+        if not (_is_blank_row_id(seg_rid) and pd.isna(grouped.iloc[seg_start]["Start"])):
+            while seg_end < n_rows and grouped.iloc[seg_end]["RowID"] == seg_rid:
+                seg_end += 1
+        seg_df = grouped.iloc[seg_start:seg_end].copy()
+        if inserted and seg_rid in rename_map:
+            seg_df["RowID"] = rename_map[seg_rid]
+        chunks.append(seg_df)
+        if seg_rid == after_row_id and not inserted:
+            chunks.append(seed)
+            inserted = True
+        seg_start = seg_end
+    if not inserted:
+        chunks.append(seed)
+    res_df = normalize_editor_df(pd.concat(chunks, ignore_index=True))
+    return (res_df, actual_new_rid, rename_map) if return_details else res_df
+
+
+def _is_truthy_checkbox(val) -> bool:
+    """Safely parse checkbox cell values from st.data_editor (handles None, pd.NA, np.bool_)."""
+    if val is None:
+        return False
+    try:
+        if pd.isna(val):
+            return False
+    except Exception:
+        pass
+    if isinstance(val, bool):
+        return val
+    if hasattr(val, "item"):
+        try:
+            return bool(val.item())
+        except Exception:
+            pass
+    return str(val).strip().upper() in {"TRUE", "1", "YES", "Y"}
+
+
+def _format_row_ref(rec: Dict) -> str:
+    ref_rid = str(rec.get("RowID", "") or "").strip()
+    ref_s = rec.get("Start")
+    ref_e = rec.get("End")
+    if ref_rid and not pd.isna(ref_s):
+        e_disp = int(ref_e) if not pd.isna(ref_e) else int(ref_s)
+        return f"Row {ref_rid} [{int(ref_s)}–{e_disp}]"
+    if ref_rid:
+        return f"Row {ref_rid}"
+    return "row"
+
+
+def _blank_template_for_ref(row_dict: Dict) -> Dict:
+    r_rid = str(row_dict.get("RowID", "") or "").strip()
+    if not r_rid or _is_blank_row_id(r_rid):
+        new_rid = ""
+        new_cable = ""
+    else:
+        new_rid = r_rid
+        new_cable = str(row_dict.get("CableDetail", "") or "")
+    return {
+        "RowID": new_rid,
+        "Start": pd.NA,
+        "End": pd.NA,
+        "Function": "",
+        "GroupHeader": "",
+        "Looped": False,
+        "CableDetail": new_cable,
+        "Symbol": "",
+    }
+
+
+ROW_ACTION_OPTIONS = ["—", "Insert Above", "Insert Below", "Delete Row"]
+
+
+def _apply_row_action(
+    df: pd.DataFrame,
+    actions: List[Tuple[int, str]],
+) -> Tuple[pd.DataFrame, str]:
+    """Apply clean dropdown row actions (Insert Above, Insert Below, Delete Row) safely.
+
+    - Preserves concurrent cell edits made in the same rerun before selecting an action.
+    - Inserted lines inherit RowID and CableDetail from the reference row (unless blank/empty RowID).
+    """
+    norm = normalize_editor_df(df)
+    n = len(norm)
+    action_map: Dict[int, str] = {}
+    for pos, act in (actions or []):
+        p = int(pos)
+        a_clean = str(act or "").strip()
+        if 0 <= p < n and a_clean in {"Insert Above", "Insert Below", "Delete Row"}:
+            action_map[p] = a_clean
+    if not action_map:
+        return norm, ""
+
+    rows_list = [norm.iloc[i].to_dict() for i in range(n)]
+    out_rows: List[Dict] = []
+    notes: List[str] = []
+
+    for i, row_dict in enumerate(rows_list):
+        act = action_map.get(i, "—")
+        ref_lbl = _format_row_ref(row_dict)
+        if act == "Insert Above":
+            out_rows.append(_blank_template_for_ref(row_dict))
+            out_rows.append(row_dict)
+            notes.append(f"Inserted row above {ref_lbl}")
+        elif act == "Insert Below":
+            out_rows.append(row_dict)
+            out_rows.append(_blank_template_for_ref(row_dict))
+            notes.append(f"Inserted row below {ref_lbl}")
+        elif act == "Delete Row":
+            notes.append(f"Deleted {ref_lbl}")
+        else:
+            out_rows.append(row_dict)
+
+    summary = notes[0] if len(notes) == 1 else f"Applied {len(notes)} row actions"
+    return normalize_editor_df(pd.DataFrame(out_rows, columns=TERMINAL_COLUMNS)), summary
+
+
+def _append_editable_line(
+    full_df: pd.DataFrame,
+    active_filter: str,
+) -> pd.DataFrame:
+    """Append a fresh editable line via the matrix '+ Add' toolbar button (handles empty sheets)."""
+    norm = normalize_editor_df(full_df)
+    if active_filter != "ALL":
+        sub = norm[norm["RowID"] == active_filter].reset_index(drop=True)
+        cable_hint = str(sub.iloc[-1]["CableDetail"]) if not sub.empty else ""
+        new_row = pd.DataFrame([{
+            "RowID": active_filter,
+            "Start": pd.NA,
+            "End": pd.NA,
+            "Function": "",
+            "GroupHeader": "",
+            "TopCable": "",
+            "Looped": False,
+            "CableDetail": cable_hint,
+            "Symbol": "",
+        }])
+        sub_updated = normalize_editor_df(pd.concat([sub, new_row], ignore_index=True))
+        return _merge_row_edits(norm, active_filter, sub_updated, sort_by_start=False)
+
+    # All Rows active
+    if norm.empty:
+        seed_row = pd.DataFrame([{
+            "RowID": "A",
+            "Start": pd.NA,
+            "End": pd.NA,
+            "Function": "",
+            "GroupHeader": "",
+            "TopCable": "",
+            "Looped": False,
+            "CableDetail": "",
+            "Symbol": "",
+        }])
+        return normalize_editor_df(seed_row)
+
+    last_nonblank_rid = ""
+    last_cable = ""
+    for i in range(len(norm) - 1, -1, -1):
+        rid = str(norm.iloc[i]["RowID"] or "").strip()
+        if rid and not _is_blank_row_id(rid):
+            last_nonblank_rid = rid
+            last_cable = str(norm.iloc[i]["CableDetail"] or "")
+            break
+    new_row = pd.DataFrame([{
+        "RowID": last_nonblank_rid or "A",
+        "Start": pd.NA,
+        "End": pd.NA,
+        "Function": "",
+        "GroupHeader": "",
+        "TopCable": "",
+        "Looped": False,
+        "CableDetail": last_cable,
+        "Symbol": "",
+    }])
+    return normalize_editor_df(pd.concat([norm, new_row], ignore_index=True))
+
+
+def _insert_entries_below(df: pd.DataFrame, insert_positions: List[int]) -> Tuple[pd.DataFrame, str]:
+    """Insert a fresh editable row directly below each specified 0-based index inside df.
+
+    - Normal rows (e.g., Row A [3–4]) inherit RowID and CableDetail so the new line stays
+      inside that exact row and cable group while Start/End/Function/Symbol are blank for typing.
+    - Standalone BLANK_* placeholder rows insert an empty untyped row directly beneath them.
+    """
+    norm = normalize_editor_df(df)
+    rows_list = [norm.iloc[i].to_dict() for i in range(len(norm))]
+    valid_positions = sorted({int(p) for p in insert_positions if 0 <= int(p) < len(rows_list)}, reverse=True)
+    if not valid_positions:
+        return norm, ""
+
+    first_ref = rows_list[valid_positions[-1]]
+    ref_rid = str(first_ref.get("RowID", "") or "").strip()
+    ref_s = first_ref.get("Start")
+    ref_e = first_ref.get("End")
+    if ref_rid and not pd.isna(ref_s):
+        e_disp = int(ref_e) if not pd.isna(ref_e) else int(ref_s)
+        ref_lbl = f"Row {ref_rid} [{int(ref_s)}–{e_disp}]"
+    elif ref_rid:
+        ref_lbl = f"Row {ref_rid}"
+    else:
+        ref_lbl = "selected row"
+
+    for pos in valid_positions:
+        ref = rows_list[pos]
+        r_rid = str(ref.get("RowID", "") or "").strip()
+        if not r_rid or _is_blank_row_id(r_rid):
+            new_rid = ""
+            new_cable = ""
+        else:
+            new_rid = r_rid
+            new_cable = str(ref.get("CableDetail", "") or "")
+        rows_list.insert(
+            pos + 1,
+            {
+                "RowID": new_rid,
+                "Start": pd.NA,
+                "End": pd.NA,
+                "Function": "",
+                "GroupHeader": "",
+                "TopCable": "",
+                "Looped": False,
+                "CableDetail": new_cable,
+                "Symbol": "",
+            },
+        )
+
+    return normalize_editor_df(pd.DataFrame(rows_list, columns=TERMINAL_COLUMNS)), ref_lbl
+
+
+def _merge_row_edits(
+    full_df: pd.DataFrame,
+    focus_row: str,
+    edited_sub_df: pd.DataFrame,
+    sort_by_start: bool = False,
+) -> pd.DataFrame:
+    """Merge edits made to a single filtered RowID back into its exact vertical slot.
+
+    Keeps in-progress rows exactly where inserted when sort_by_start=False (so a newly inserted
+    blank row below A [3–4] does not jump to the bottom of Row A while typing).
+    """
+    full_norm = normalize_editor_df(full_df)
+    sub_norm = normalize_editor_df(edited_sub_df)
+    # Any newly added row with blank RowID inherits focus_row
+    sub_norm["RowID"] = sub_norm["RowID"].apply(lambda v: v if str(v).strip() else focus_row)
+    if sort_by_start and not _is_blank_row_id(focus_row):
+        sub_norm = _sort_bucket_by_start(sub_norm)
+
+    # Preserve physical RowID ordering while replacing focus_row rows in place
+    row_order = []
+    for rid in full_norm["RowID"]:
+        if rid and rid not in row_order:
+            row_order.append(rid)
+    if focus_row not in row_order:
+        row_order.append(focus_row)
+
+    chunks = []
+    for rid in row_order:
+        if rid == focus_row:
+            if not sub_norm.empty:
+                chunks.append(sub_norm)
+        else:
+            part = full_norm[full_norm["RowID"] == rid]
+            if not part.empty:
+                chunks.append(part)
+    if not chunks:
+        return normalize_editor_df(pd.DataFrame(columns=TERMINAL_COLUMNS))
+    return normalize_editor_df(pd.concat(chunks, ignore_index=True))
+
+
+def _commit_active_edits_to_base(sheet_idx: int):
+    """Sync live edits (grouped by RowID & sorted by Start) into base_sheets before switching views."""
+    if 0 <= sheet_idx < len(st.session_state["sheets"]):
+        m_cur, df_cur = st.session_state["sheets"][sheet_idx]
+        st.session_state["base_sheets"][sheet_idx] = (dict(m_cur), _group_and_sort_df(df_cur))
+
+
+def _replace_row_with_blank_space(df: pd.DataFrame, target_row_id: str, keep_label: bool = False) -> Tuple[pd.DataFrame, str]:
+    """Replace target_row_id in-place with an empty blank row so rows below do NOT shift upward."""
+    norm = normalize_editor_df(df)
+    row_order = []
+    for rid in norm["RowID"]:
+        if rid and rid not in row_order:
+            row_order.append(rid)
+    if target_row_id not in row_order:
+        return norm, target_row_id
+
+    blank_rid = target_row_id if keep_label else _next_blank_row_id(row_order)
+    blank_rec = pd.DataFrame([{
+        "RowID": blank_rid,
+        "Start": pd.NA,
+        "End": pd.NA,
+        "Function": "BLANK",
+        "GroupHeader": "",
+        "TopCable": "",
+        "Looped": False,
+        "CableDetail": "",
+        "Symbol": "",
+    }])
+
+    chunks = []
+    for rid in row_order:
+        if rid == target_row_id:
+            chunks.append(blank_rec)
+        else:
+            part = norm[norm["RowID"] == rid]
+            if not part.empty:
+                chunks.append(part)
+    if not chunks:
+        return normalize_editor_df(blank_rec), blank_rid
+    return normalize_editor_df(pd.concat(chunks, ignore_index=True)), blank_rid
+
+
+def _insert_blank_row_space(df: pd.DataFrame, after_row_id: Optional[str] = None) -> Tuple[pd.DataFrame, str]:
+    """Insert a completely blank horizontal row space (after after_row_id, or at the bottom)."""
+    norm = normalize_editor_df(df)
+    row_order = []
+    for rid in norm["RowID"]:
+        if rid and rid not in row_order:
+            row_order.append(rid)
+
+    blank_rid = _next_blank_row_id(row_order)
+    blank_rec = pd.DataFrame([{
+        "RowID": blank_rid,
+        "Start": pd.NA,
+        "End": pd.NA,
+        "Function": "BLANK",
+        "GroupHeader": "",
+        "TopCable": "",
+        "Looped": False,
+        "CableDetail": "",
+        "Symbol": "",
+    }])
+
+    if not row_order or not after_row_id or after_row_id not in row_order:
+        return normalize_editor_df(pd.concat([norm, blank_rec], ignore_index=True)), blank_rid
+
+    chunks = []
+    for rid in row_order:
+        part = norm[norm["RowID"] == rid]
+        if not part.empty:
+            chunks.append(part)
+        if rid == after_row_id:
+            chunks.append(blank_rec)
+    return normalize_editor_df(pd.concat(chunks, ignore_index=True)), blank_rid
+
+
+def _apply_terminal_range_mutation(
+    df: pd.DataFrame,
+    row_id: str,
+    start: int,
+    end: int,
+    mode: str = "allot",
+    new_entry: Optional[Dict] = None,
+) -> pd.DataFrame:
+    """Carve [start..end] out of any overlapping/spare ranges in row_id, then allot, blank, or remove.
+
+    - Preserves exact physical RowID ordering across the sheet.
+    - Automatically splits broader ranges (e.g., allotting 27-28 inside 25-30 SP yields 25-26 SP,
+      27-28 [new], 29-30 SP with zero overlap warnings).
+    - mode='allot'  : insert new_entry on [start..end]
+    - mode='blank'  : leave [start..end] as blank physical space (Function='BLANK', no pins drawn)
+    - mode='remove' : delete pins [start..end] completely (useful for trimming trailing spare pins)
+    """
+    norm = normalize_editor_df(df)
+    r_clean = str(row_id or "").strip() or "A"
+    s = int(min(start, end))
+    e = int(max(start, end))
+
+    row_order = []
+    for rid in norm["RowID"]:
+        if rid and rid not in row_order:
+            row_order.append(rid)
+    if r_clean not in row_order:
+        row_order = _insert_row_id_in_order(row_order, r_clean, replace_slot_blank=True)
+
+    # Carve [s..e] out of all existing entries in r_clean
+    target_rows = norm[norm["RowID"] == r_clean]
+    carved: List[Dict] = []
+    for _, r in target_rows.iterrows():
+        if pd.isna(r["Start"]):
+            if mode == "remove":
+                carved.append(r.to_dict())
+            continue
+        rs = int(r["Start"])
+        re_p = int(r["End"]) if pd.notna(r["End"]) else rs
+        if re_p < s or rs > e:
+            carved.append(r.to_dict())
+            continue
+        # Left remainder before s
+        if rs < s:
+            left_rec = r.to_dict()
+            left_rec["Start"] = rs
+            left_rec["End"] = s - 1
+            carved.append(left_rec)
+        # Right remainder after e
+        if re_p > e:
+            right_rec = r.to_dict()
+            right_rec["Start"] = e + 1
+            right_rec["End"] = re_p
+            carved.append(right_rec)
+
+    if mode == "allot" and new_entry is not None:
+        rec = dict(new_entry)
+        rec["RowID"] = r_clean
+        rec["Start"] = s
+        rec["End"] = e
+        carved.append(rec)
+    elif mode == "blank":
+        carved.append({
+            "RowID": r_clean,
+            "Start": s,
+            "End": e,
+            "Function": "BLANK",
+            "GroupHeader": "",
+            "Looped": False,
+            "CableDetail": "",
+            "Symbol": "",
+        })
+
+    # Sort entries inside r_clean by Start terminal number
+    carved.sort(key=lambda rec: (10**9 if pd.isna(rec.get("Start")) else int(rec["Start"])))
+    new_target_df = normalize_editor_df(pd.DataFrame(carved, columns=TERMINAL_COLUMNS))
+
+    chunks = []
+    for rid in row_order:
+        if rid == r_clean:
+            if not new_target_df.empty:
+                chunks.append(new_target_df)
+        else:
+            part = norm[norm["RowID"] == rid]
+            if not part.empty:
+                chunks.append(part)
+    if not chunks:
+        return normalize_editor_df(pd.DataFrame(columns=TERMINAL_COLUMNS))
+    return normalize_editor_df(pd.concat(chunks, ignore_index=True))
+
+
+def _compute_sheet_telemetry(df: pd.DataFrame) -> Tuple[int, int, int, Dict[str, Tuple[int, int, int]]]:
+    """Return (row_count, circuit_count, active_pin_count, per_row_summary)."""
+    clean = sanitize_for_render(df)
+    if clean.empty:
+        return 0, 0, 0, {}
+    per_row: Dict[str, Tuple[int, int, int]] = {}
+    total_pins = 0
+    for rid, grp in clean.groupby("RowID", sort=False):
+        pins = set()
+        for _, r in grp.iterrows():
+            s, e = int(r["Start"]), int(r["End"])
+            if _is_blank_entry(rid, s, e, r.get("Function", ""), r.get("Symbol", "")):
+                continue
+            if s > 0 and e >= s:
+                pins.update(range(s, e + 1))
+        total_pins += len(pins)
+        min_p = min(pins) if pins else 0
+        max_p = max(pins) if pins else 0
+        per_row[str(rid)] = (min_p, max_p, len(grp))
+    return len(per_row), len(clean), total_pins, per_row
+
+
+# ---------------------------------------------------------------------------
+# Streamlit UI (Corporate / Academic Research Workbench Architecture)
+# ---------------------------------------------------------------------------
+
+def _render_public_qr_verification_view() -> bool:
+    """Render a clean mobile-friendly verification card when opened via ?verify=... QR scan.
+    Returns True if verification landing view was rendered (short-circuiting main workbench)."""
+    try:
+        qp = st.query_params
+    except Exception:
+        return False
+    if not qp or "verify" not in qp or st.session_state.get("_exit_verify_mode", False):
+        return False
+
+    drg_q = str(qp.get("verify", "") or "").strip()
+    sh_q = str(qp.get("sh", "") or "").strip()
+    rev_q = str(qp.get("rev", "") or "").strip().upper()
+    hash_q = str(qp.get("hash", "") or "").strip().upper()
+
+    reg, reg_err = vc_load_registry(force_refresh=True)
+    res = vc_verify_lookup(drg_q, sh_q, hash_q, rev_hint=rev_q, registry=reg)
+    verdict = res["verdict"]
+
+    st.markdown(
+        """
+        <div class="exec-ribbon">
+            <div class="exec-brand-wrap">
+                <div class="exec-monogram">CTR</div>
+                <div>
+                    <div class="exec-title">CTR Studio — Site Drawing Verification</div>
+                    <div class="exec-sub">Central Repository Cross-Check (QR &amp; Hash Authenticity)</div>
+                </div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if reg_err:
+        st.warning(f"Registry connection notice: {reg_err}")
+
+    if verdict == "VALID_LATEST":
+        st.success(f"### ✅ {res['title']}\n{res['detail']}")
+    elif verdict == "SUPERSEDED":
+        st.error(f"### ⛔ {res['title']}\n{res['detail']}")
+    else:
+        st.warning(f"### ⚠️ {res['title']}\n{res['detail']}")
+
+    with st.container(border=True):
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Scanned Sheet Details**")
+            st.write(f"- **Drawing No:** `{drg_q or '—'}`")
+            st.write(f"- **Sheet No:** `{sh_q or '—'}`")
+            st.write(f"- **Scanned Revision:** `{rev_q or '—'}`")
+            st.write(f"- **Scanned Hash:** `{hash_q or '—'}`")
+        with c2:
+            latest = res.get("latest_rev")
+            entry = res.get("entry") or {}
+            st.markdown("**Central Approved Record**")
+            if latest:
+                st.write(f"- **Station / Location:** `{entry.get('station', '—')}` / `{entry.get('location', '—')}`")
+                st.write(f"- **Latest Approved Rev:** `{latest.get('rev')}` (`{latest.get('short_hash')}`)")
+                st.write(f"- **Approved On / By:** `{latest.get('approved_date')}` · `{latest.get('approved_by')}`")
+                st.write(f"- **Signature Mode:** `{latest.get('signature_mode', '—')}`")
+                st.write(f"- **Particulars:** {latest.get('particulars', '—')}")
+            else:
+                st.write("No approved revision found in central repository.")
+
+        latest = res.get("latest_rev")
+        if latest:
+            has_signed = bool(latest.get("drive_signed_file_id") or latest.get("signed_pdf_path"))
+            has_approved = bool(latest.get("drive_approved_file_id") or latest.get("approved_pdf_path"))
+            if has_signed or has_approved:
+                pdf_raw, pdf_fname, dl_err = _vc_fetch_revision_pdf(latest, prefer="signed")
+                btn_lbl = (
+                    f"Download Latest Signed A3 PDF ({latest.get('rev')})"
+                    if has_signed
+                    else f"Download Latest Approved A3 PDF ({latest.get('rev')})"
+                )
+                if pdf_raw:
+                    st.download_button(
+                        btn_lbl,
+                        data=pdf_raw,
+                        file_name=pdf_fname,
+                        mime="application/pdf",
+                        type="primary",
+                        width="stretch",
+                    )
+                elif dl_err:
+                    st.caption(f"Archived PDF unavailable: {dl_err}")
+
+    if st.button("Open Full CTR Studio Workbench", width="stretch"):
+        st.session_state["_exit_verify_mode"] = True
+        try:
+            st.query_params.clear()
+        except Exception:
+            pass
+        st.rerun()
+    return True
+
+
+def main():
+    _init_session_state()
+    if "active_row_id" not in st.session_state:
+        st.session_state["active_row_id"] = "ALL"
+    if "prev_row_filter" not in st.session_state:
+        st.session_state["prev_row_filter"] = "ALL"
+    if "workspace_view" not in st.session_state:
+        st.session_state["workspace_view"] = "01 · Schematic Workbench"
+    if "dock_layout" not in st.session_state:
+        st.session_state["dock_layout"] = "Canvas Left / Inspector Right"
+    if "canvas_zoom_lbl" not in st.session_state:
+        st.session_state["canvas_zoom_lbl"] = "100%"
+    if "show_left_panel" not in st.session_state:
+        st.session_state["show_left_panel"] = True
+    if "show_editor_panel" not in st.session_state:
+        st.session_state["show_editor_panel"] = True
+
+    # Swiss Academic / Corporate Engineering Design System
+    st.markdown(
+        """
+        <style>
+        @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&family=Source+Serif+4:wght@600;700&display=swap');
+
+        html, body, [class*="css"] {
+            font-family: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+            color: #111827;
+        }
+        .stApp {
+            background-color: #F4F5F7;
+        }
+        .block-container {
+            padding-top: 0.45rem !important;
+            padding-bottom: 1.0rem !important;
+            padding-left: 1.1rem !important;
+            padding-right: 1.1rem !important;
+            max-width: 100% !important;
+        }
+        header[data-testid="stHeader"] {
+            height: 2.0rem;
+            background: transparent;
+        }
+
+        /* Architectural White Top Ribbon with 3px Oxford-Teal accent rule */
+        .exec-ribbon {
+            background: #FFFFFF;
+            border: 1px solid #DDE2E8;
+            border-top: 3px solid #0F3D4C;
+            border-radius: 6px;
+            padding: 10px 16px;
+            margin-bottom: 10px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+        }
+        .exec-brand-wrap {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+        .exec-monogram {
+            width: 34px;
+            height: 34px;
+            background: #0F3D4C;
+            color: #FFFFFF;
+            font-family: 'IBM Plex Mono', monospace;
+            font-size: 0.78rem;
+            font-weight: 600;
+            letter-spacing: 0.06em;
+            border-radius: 4px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .exec-title {
+            font-family: 'Source Serif 4', Georgia, serif;
+            font-size: 1.12rem;
+            font-weight: 700;
+            color: #111827;
+            line-height: 1.15;
+            margin: 0;
+        }
+        .exec-sub {
+            font-size: 0.73rem;
+            color: #52606D;
+            letter-spacing: 0.01em;
+            margin: 1px 0 0 0;
+        }
+        .exec-breadcrumb {
+            font-family: 'IBM Plex Mono', monospace;
+            font-size: 0.72rem;
+            color: #334E68;
+            background: #F0F4F7;
+            border: 1px solid #D9E2EC;
+            padding: 4px 10px;
+            border-radius: 4px;
+        }
+
+        /* Disciplined Monochrome / Oxford-Teal Buttons */
+        .stButton > button, .stDownloadButton > button {
+            border-radius: 5px !important;
+            font-family: 'IBM Plex Sans', sans-serif !important;
+            font-weight: 500 !important;
+            font-size: 0.78rem !important;
+            padding: 0.30rem 0.65rem !important;
+            border: 1px solid #CBD2D9 !important;
+            background-color: #FFFFFF !important;
+            color: #1F2933 !important;
+            transition: all 0.12s ease !important;
+        }
+        .stButton > button:hover, .stDownloadButton > button:hover {
+            border-color: #0F3D4C !important;
+            background-color: #F0F5F7 !important;
+            color: #0F3D4C !important;
+        }
+        .stButton > button[kind="primary"], .stDownloadButton > button[kind="primary"] {
+            background-color: #0F3D4C !important;
+            border-color: #0F3D4C !important;
+            color: #FFFFFF !important;
+        }
+        .stButton > button[kind="primary"]:hover, .stDownloadButton > button[kind="primary"]:hover {
+            background-color: #165366 !important;
+            border-color: #165366 !important;
+            color: #FFFFFF !important;
+        }
+
+        /* Section Eyebrow Labels */
+        .nav-eyebrow {
+            font-family: 'IBM Plex Mono', monospace;
+            font-size: 0.67rem;
+            font-weight: 600;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            color: #616E7C;
+            margin-bottom: 6px;
+            border-bottom: 1px solid #E4E7EB;
+            padding-bottom: 4px;
+        }
+
+        /* Drafting Board Dot-Grid & A3 Sheet Shadow */
+        .drafting-bar {
+            font-family: 'IBM Plex Mono', monospace;
+            font-size: 0.72rem;
+            color: #475569;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 4px 2px 0 2px;
+        }
+        div[data-testid="stImage"] img {
+            border: 1px solid #CBD5E1;
+            box-shadow: 0 4px 16px rgba(15, 23, 42, 0.09);
+            border-radius: 2px;
+            background: #FFFFFF;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if _render_public_qr_verification_view():
+        return
+
+    # Enable Excel-style drag-to-resize borders on split columns & bordered menu panels
+    inject_excel_drag_resizers()
+
+    resolved_sym_dirs = find_permanent_symbols_dirs()
+    permanent_symbols = load_permanent_symbols()
+    permanent_dxf_symbols = load_permanent_dxf_symbols()
+    all_symbols = get_combined_symbols()
+    custom_symbol_keys = get_custom_symbol_keys()
+    # Strictly use symbols from GitHub Symbol_Library/ (plus any session-uploaded symbols)
+    all_symbol_keys = list(custom_symbol_keys)
+
+    # Load MRDL CTR-3 dataset automatically on first launch
+    if not st.session_state["sheets"] and st.session_state["data_version"] == 0:
+        meta_s, df_s, alts_s = get_sample_mrdl_data()
+        _load_sheets_into_state([(meta_s, df_s)], alts_s)
+
+    ver = st.session_state["data_version"]
+    u_ver = st.session_state["undo_version"]
+    has_sheets = bool(st.session_state["sheets"])
+    if has_sheets:
+        selected_idx = min(st.session_state["selected_sheet_idx"], len(st.session_state["sheets"]) - 1)
+        st.session_state["selected_sheet_idx"] = selected_idx
+    else:
+        selected_idx = 0
+
+    placement_mode = st.session_state["symbol_placement"]
+    group_style = st.session_state["group_style"]
+
+    active_meta = dict(st.session_state["sheets"][selected_idx][0]) if has_sheets else dict(DEFAULT_META)
+
+    # =======================================================================
+    # 1. TOP HORIZONTAL ARCHITECTURAL RIBBON (Identity + Views + Export Group)
+    # =======================================================================
+    rly = active_meta.get("RAILWAY", "E.Co.R.")
+    div = active_meta.get("DIVISION", "DIV-KUR")
+    stn = active_meta.get("STATION", "STATION")
+    sh = active_meta.get("SHEET", "001")
+    drg = active_meta.get("DRG_NO", "")
+
+    vc_registry, vc_registry_err = vc_load_registry(force_refresh=False)
+    header_stamp = None
+    if has_sheets:
+        header_stamp = vc_get_sheet_stamp(
+            meta=active_meta,
+            df=st.session_state["sheets"][selected_idx][1],
+            alterations=extract_clean_alterations(st.session_state["alterations"]),
+            symbol_placement=st.session_state["symbol_placement"],
+            group_style=st.session_state["group_style"],
+            symbol_scale=float(st.session_state["symbol_scale"]),
+            show_symbol_pin_nums=bool(st.session_state["show_symbol_pin_nums"]),
+            symbol_adjustments=st.session_state["symbol_adjustments"],
+            sheet_id=selected_idx,
+            registry=vc_registry,
+            show_stamp=bool(st.session_state.get("vc_show_qr_stamp", True)),
+            show_draft_watermark=bool(st.session_state.get("vc_show_draft_watermark", True)),
+        )
+    if header_stamp and header_stamp["status"] == "APPROVED":
+        vc_pill_html = (
+            f'<span style="background:#DCFCE7;color:#166534;border:1px solid #86EFAC;'
+            f'padding:2px 7px;border-radius:4px;font-weight:600;margin-left:8px;">'
+            f'✓ APPROVED · {header_stamp["rev"]} · {header_stamp["short_hash"]}</span>'
+        )
+    elif header_stamp and header_stamp["status"] == "SUPERSEDED":
+        vc_pill_html = (
+            f'<span style="background:#FEE2E2;color:#991B1B;border:1px solid #FCA5A5;'
+            f'padding:2px 7px;border-radius:4px;font-weight:600;margin-left:8px;">'
+            f'⚠ SUPERSEDED · {header_stamp["rev"]} → {header_stamp["latest_rev"]}</span>'
+        )
+    elif header_stamp:
+        vc_pill_html = (
+            f'<span style="background:#FEF3C7;color:#92400E;border:1px solid #FCD34D;'
+            f'padding:2px 7px;border-radius:4px;font-weight:600;margin-left:8px;">'
+            f'● DRAFT · {header_stamp["short_hash"]}</span>'
+        )
+    else:
+        vc_pill_html = ""
+
+    st.markdown(
+        f"""
+        <div class="exec-ribbon">
+            <div class="exec-brand-wrap">
+                <div class="exec-monogram">CTR</div>
+                <div>
+                    <div class="exec-title">CTR Studio</div>
+                    <div class="exec-sub">Signaling Termination &amp; Rack Documentation Workbench</div>
+                </div>
+            </div>
+            <div class="exec-breadcrumb">
+                {rly} / {div} / {stn} &nbsp;›&nbsp; {drg} &nbsp;·&nbsp; SH-{sh} &nbsp;·&nbsp; ISO A3{vc_pill_html}
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # Horizontal Command Strip (export controls mount into exp_col_slot AFTER editors commit,
+    # guaranteeing zero 1-edit-stale downloads while keeping the exact top toolbar position!)
+    cmd_box = st.container(border=True)
+    with cmd_box:
+        tog_col, nav_col, exp_col = st.columns([0.75, 2.85, 3.15], vertical_alignment="center")
+        with tog_col:
+            panel_btn_lbl = "◀ Hide Panel" if st.session_state["show_left_panel"] else "▶ Options"
+            if st.button(
+                panel_btn_lbl,
+                width="stretch",
+                help="Collapse or expand the left options panel to give more space to the drawing preview and editor",
+                key="btn_toggle_left_panel",
+            ):
+                _commit_active_edits_to_base(selected_idx)
+                st.session_state["show_left_panel"] = not st.session_state["show_left_panel"]
+                _trigger_js_resize_clear("_ctrClearColOverrides")
+                st.rerun()
+        with nav_col:
+            view_options = [
+                "01 · Schematic Workbench",
+                "02 · Title Block & Revisions",
+                "03 · Symbol Repository",
+                "04 · Version Control & Verify",
+            ]
+            cur_v_idx = view_options.index(st.session_state["workspace_view"]) if st.session_state["workspace_view"] in view_options else 0
+            view_choice = st.radio(
+                "Workspace View",
+                options=view_options,
+                index=cur_v_idx,
+                horizontal=True,
+                label_visibility="collapsed",
+                key="top_view_radio",
+            )
+            if view_choice != st.session_state["prev_workspace_view"]:
+                # Commit active table/alteration edits cleanly before leaving view
+                if st.session_state["prev_workspace_view"] == "01 · Schematic Workbench":
+                    _commit_active_edits_to_base(selected_idx)
+                elif st.session_state["prev_workspace_view"] == "02 · Title Block & Revisions":
+                    st.session_state["base_alterations"] = normalize_alterations_df(st.session_state["alterations"])
+                st.session_state["prev_workspace_view"] = view_choice
+            st.session_state["workspace_view"] = view_choice
+
+        exp_col_slot = exp_col.container()
+
+    if not has_sheets:
+        st.info("Click **Reset** above to load the sample CTR-3 sheet or import an Excel file.")
+        return
+
+    _, base_df = st.session_state["base_sheets"][selected_idx]
+    meta = dict(st.session_state["sheets"][selected_idx][0])
+    current_live_df = st.session_state["sheets"][selected_idx][1]
+    alt_records = extract_clean_alterations(st.session_state["alterations"])
+
+    # Compute initial telemetry and validation for Left Navigator selectors
+    row_count, circuit_count, active_pin_count, per_row_info = _compute_sheet_telemetry(current_live_df)
+    row_ids_present = list(per_row_info.keys())
+    pins_n = int(meta.get("PINS_PER_ROW", 36) or 36)
+
+    # =======================================================================
+    # 2. COLLAPSIBLE 2-REGION BODY: Optional Left Navigator | Full-Width Stage
+    # =======================================================================
+    def _fmt_row(rid: str) -> str:
+        if rid == "ALL":
+            return f"All Rows ({len(row_ids_present)})"
+        lo, hi, _ = per_row_info.get(rid, (0, 0, 0))
+        if _is_blank_row_id(rid):
+            return f"Blank Space ({rid})"
+        if lo == 0 and hi == 0:
+            return f"Row {rid}  [BLANK]"
+        return f"Row {rid}  [{lo:02d}–{hi:02d}]"
+
+    row_options = ["ALL"] + row_ids_present
+    if st.session_state["active_row_id"] not in row_options:
+        st.session_state["active_row_id"] = "ALL"
+
+    if st.session_state["show_left_panel"]:
+        rail_col, stage_col = st.columns([0.70, 3.30], gap="medium")
+    else:
+        rail_col = None
+        stage_col = st.container()
+
+    # -----------------------------------------------------------------------
+    # COLLAPSIBLE FAR-LEFT VERTICAL NAVIGATOR RAIL
+    # -----------------------------------------------------------------------
+    if rail_col is not None:
+        with rail_col:
+            with st.container(border=True):
+                # --- I. Workbook Input ---
+                st.markdown('<div class="nav-eyebrow">I. Workbook Source</div>', unsafe_allow_html=True)
+                uploaded_files = st.file_uploader(
+                    "Import .xlsx / .txt / .zip",
+                    type=["xlsx", "txt", "zip"],
+                    accept_multiple_files=True,
+                    label_visibility="collapsed",
+                    help="Upload an Excel workbook (.xlsx), plain-text (.txt), or batch .zip.",
+                )
+                if uploaded_files:
+                    sig = compute_upload_signature(uploaded_files)
+                    if sig != st.session_state["last_upload_sig"]:
+                        parsed_sheets, parsed_alts = parse_uploaded_batch(uploaded_files)
+                        if parsed_sheets:
+                            _load_sheets_into_state(parsed_sheets, parsed_alts, record_undo=True)
+                            st.session_state["last_upload_sig"] = sig
+                            st.session_state["active_row_id"] = "ALL"
+                            st.toast(f"Imported {len(parsed_sheets)} sheet(s).", icon="✅")
+                            st.rerun()
+                    if st.button("Reload Original File", width="stretch"):
+                        st.session_state["last_upload_sig"] = None
+                        st.rerun()
+                else:
+                    st.session_state["last_upload_sig"] = None
+
+                st.markdown('<div class="nav-eyebrow" style="margin-top:12px;">II. Booklet Sheets</div>', unsafe_allow_html=True)
+                sheet_labels = [
+                    f"SH-{m.get('SHEET', f'{i+1:03d}')} · {m.get('STATION', '')[:12]}"
+                    for i, (m, _) in enumerate(st.session_state["sheets"])
+                ]
+                new_sel = st.radio(
+                    "Sheets",
+                    options=list(range(len(sheet_labels))),
+                    index=selected_idx,
+                    format_func=lambda i: sheet_labels[i],
+                    label_visibility="collapsed",
+                    key=f"rail_sheet_radio_{ver}",
+                )
+                if new_sel != selected_idx:
+                    _commit_sheet_edits_on_switch(new_sel)
+                    st.session_state["selected_sheet_idx"] = new_sel
+                    st.session_state["active_row_id"] = "ALL"
+                    st.rerun()
+
+                sc1, sc2, sc3 = st.columns([1.0, 0.9, 0.85])
+                with sc1:
+                    if st.button("+ Sheet", width="stretch", help="Add a new blank sheet tab"):
+                        _add_new_sheet()
+                        st.rerun()
+                with sc2:
+                    if st.button("Clone", width="stretch", help="Duplicate the currently selected sheet"):
+                        _duplicate_current_sheet(selected_idx)
+                        st.rerun()
+                with sc3:
+                    can_del_sheet = len(st.session_state["sheets"]) > 1
+                    if st.button(
+                        "Delete",
+                        width="stretch",
+                        disabled=not can_del_sheet,
+                        help="Delete the currently selected sheet (at least 1 sheet must remain)" if can_del_sheet else "Cannot delete the only remaining sheet",
+                        key="rail_btn_del_sheet",
+                    ):
+                        del_sh_no = meta.get("SHEET", f"{selected_idx + 1:03d}")
+                        if _delete_sheet(selected_idx):
+                            st.toast(f"Deleted sheet SH-{del_sh_no}.", icon="🗑️")
+                            st.rerun()
+
+                # --- III. Rack Row Index ---
+                st.markdown('<div class="nav-eyebrow" style="margin-top:12px;">III. Rack Row Index</div>', unsafe_allow_html=True)
+                picked_row = st.selectbox(
+                    "Focus Row",
+                    options=row_options,
+                    index=row_options.index(st.session_state["active_row_id"]),
+                    format_func=_fmt_row,
+                    label_visibility="collapsed",
+                    key="rail_row_sel",
+                )
+                if picked_row != st.session_state["prev_row_filter"]:
+                    _commit_active_edits_to_base(selected_idx)
+                    st.session_state["prev_row_filter"] = picked_row
+                st.session_state["active_row_id"] = picked_row
+
+                rr1, rr2, rr3, rr4 = st.columns(4)
+                is_specific_row = picked_row != "ALL" and picked_row in row_ids_present
+                with rr1:
+                    if st.button("+Row", width="stretch", help="Insert a new rack row right after the selected row (auto-renumbers subsequent rows)"):
+                        after_id = picked_row if is_specific_row else None
+                        updated, new_rid, rename_map = _insert_new_row_after(
+                            current_live_df,
+                            new_rid=None,
+                            after_row_id=after_id,
+                            return_details=True,
+                        )
+                        _commit_df_mutation(selected_idx, meta, updated, row_rename_map=rename_map)
+                        st.session_state["active_row_id"] = new_rid
+                        st.session_state["prev_row_filter"] = new_rid
+                        st.rerun()
+                with rr2:
+                    if st.button("↑", width="stretch", disabled=not is_specific_row, help="Move selected row up"):
+                        reordered = _reorder_row_id(current_live_df, picked_row, -1)
+                        _commit_df_mutation(selected_idx, meta, reordered)
+                        st.rerun()
+                with rr3:
+                    if st.button("↓", width="stretch", disabled=not is_specific_row, help="Move selected row down"):
+                        reordered = _reorder_row_id(current_live_df, picked_row, +1)
+                        _commit_df_mutation(selected_idx, meta, reordered)
+                        st.rerun()
+                with rr4:
+                    if st.button("×", width="stretch", disabled=not is_specific_row, help="Delete selected row"):
+                        kept = normalize_editor_df(current_live_df)
+                        kept = kept[kept["RowID"] != picked_row].reset_index(drop=True)
+                        _commit_df_mutation(selected_idx, meta, kept)
+                        st.session_state["active_row_id"] = "ALL"
+                        st.session_state["prev_row_filter"] = "ALL"
+                        st.rerun()
+
+                rb1, rb2 = st.columns(2)
+                with rb1:
+                    if st.button("+Blank Row", width="stretch", help="Insert a blank row space"):
+                        after_id = picked_row if is_specific_row else None
+                        updated, new_b_id = _insert_blank_row_space(current_live_df, after_row_id=after_id)
+                        _commit_df_mutation(selected_idx, meta, updated)
+                        st.session_state["active_row_id"] = new_b_id
+                        st.session_state["prev_row_filter"] = new_b_id
+                        st.rerun()
+                with rb2:
+                    if st.button("Leave Blank", width="stretch", disabled=not is_specific_row, help="Clear row to blank space"):
+                        updated, new_b_id = _replace_row_with_blank_space(current_live_df, picked_row, keep_label=False)
+                        _commit_df_mutation(selected_idx, meta, updated)
+                        st.session_state["active_row_id"] = new_b_id
+                        st.session_state["prev_row_filter"] = new_b_id
+                        st.rerun()
+                # --- IV. Canvas & Editor Layout (shifted from top bar to left rail) ---
+                st.markdown('<div class="nav-eyebrow" style="margin-top:12px;">IV. Canvas &amp; Editor</div>', unsafe_allow_html=True)
+                lay_choice = st.selectbox(
+                    "Workspace Layout",
+                    options=["Canvas Left / Inspector Right", "Canvas Top / Data Below"],
+                    index=0 if st.session_state["dock_layout"].startswith("Canvas Left") else 1,
+                    label_visibility="collapsed",
+                    key="rail_layout_sel",
+                )
+                if lay_choice != st.session_state["dock_layout"]:
+                    _trigger_js_resize_clear("_ctrResetDraggedSizes")
+                st.session_state["dock_layout"] = lay_choice
+
+                rt1, rt2 = st.columns(2)
+                with rt1:
+                    st.session_state["show_editor_panel"] = st.toggle(
+                        "Editor",
+                        value=st.session_state["show_editor_panel"],
+                        key="rail_editor_toggle",
+                        help="Hide or show the terminal schedule matrix",
+                    )
+                with rt2:
+                    st.session_state["show_preview"] = st.toggle(
+                        "Preview",
+                        value=st.session_state["show_preview"],
+                        key="rail_preview_toggle",
+                        help="Pause or show live A3 drawing preview",
+                    )
+                if st.button(
+                    "↺ Reset Panel Sizes",
+                    width="stretch",
+                    key="rail_btn_reset_sizes",
+                    help="Reset any Excel-style dragged panel borders (or double-click any divider line)",
+                ):
+                    _trigger_js_resize_clear("_ctrResetDraggedSizes")
+
+                # --- V. Drafting Preferences (Collapsible) ---
+                with st.expander("Drafting & Viewport", expanded=False):
+                    st.session_state["preview_quality"] = st.selectbox(
+                        "Render Density",
+                        options=["Standard (Fast)", "High Detail (Crisp)"],
+                        index=0 if st.session_state["preview_quality"].startswith("Standard") else 1,
+                        key="rail_quality_sel",
+                    )
+                    place_opts = ["Replace ARA Pins", "Above Terminal Bracket"]
+                    chosen_p = st.selectbox(
+                        "Special Symbol Mode",
+                        options=place_opts,
+                        index=0 if st.session_state["symbol_placement"] == "replace" else 1,
+                        key=f"rail_sym_place_sel_{u_ver}",
+                    )
+                    st.session_state["symbol_placement"] = "replace" if chosen_p.startswith("Replace") else "above"
+                    st.session_state["symbol_scale"] = st.slider(
+                        "Global Symbol Scale",
+                        min_value=0.50,
+                        max_value=2.50,
+                        value=float(st.session_state["symbol_scale"]),
+                        step=0.05,
+                        format="%.2fx",
+                        help="Uniformly increase or decrease all placed symbols (auto-shifts Function labels above).",
+                        key=f"rail_sym_scale_slider_{u_ver}",
+                    )
+                    ink_opts = ["dark_crisp", "extra_bold", "original"]
+                    ink_labels = {
+                        "dark_crisp": "Dark & Crisp (Match Links)",
+                        "extra_bold": "Extra Bold (Thin CAD PNGs)",
+                        "original": "Original (No Ink Boost)",
+                    }
+                    cur_ink = st.session_state.get("symbol_ink_mode", "dark_crisp")
+                    st.session_state["symbol_ink_mode"] = st.selectbox(
+                        "Symbol Ink & Boldness",
+                        options=ink_opts,
+                        index=ink_opts.index(cur_ink) if cur_ink in ink_opts else 0,
+                        format_func=lambda m: ink_labels[m],
+                        help="Darkens faint/thin PNG symbols to solid jet-black matching ARA terminal links & text.",
+                        key=f"rail_sym_ink_sel_{u_ver}",
+                    )
+                    st.session_state["show_symbol_pin_nums"] = st.checkbox(
+                        "Show Pin Numbers Under Symbols",
+                        value=bool(st.session_state["show_symbol_pin_nums"]),
+                        help="Off by default so terminal position numbers (e.g. 01–02) do not appear under placed symbols.",
+                        key=f"rail_show_sym_pins_chk_{u_ver}",
+                    )
+                    grp_opts = ["Detached Bracket (Air Gap)", "Horizontal Bar Only"]
+                    chosen_g = st.selectbox(
+                        "Grouping Indicator Style",
+                        options=grp_opts,
+                        index=0 if st.session_state["group_style"] == "detached_bracket" else 1,
+                        help="Keeps function & cable grouping bars separated from terminal studs so they never look electrically interconnected.",
+                        key=f"rail_group_style_sel_{u_ver}",
+                    )
+                    st.session_state["group_style"] = (
+                        "detached_bracket" if chosen_g.startswith("Detached") else "horizontal_bar"
+                    )
+                    st.session_state["vc_show_qr_stamp"] = st.checkbox(
+                        "Stamp QR & Version Code on A3",
+                        value=bool(st.session_state.get("vc_show_qr_stamp", True)),
+                        help="Prints a scannable QR code and short verification hash at the bottom of the ALTERATION column.",
+                        key="rail_vc_qr_chk",
+                    )
+                    st.session_state["vc_show_draft_watermark"] = st.checkbox(
+                        "Watermark Unapproved Drafts",
+                        value=bool(st.session_state.get("vc_show_draft_watermark", True)),
+                        help="Draws a light diagonal DRAFT watermark until the current sheet hash is approved in Tab 04.",
+                        key="rail_vc_wm_chk",
+                    )
+
+    # -----------------------------------------------------------------------
+    # MAIN WORKSPACE STAGE (Expands to 100% width when Left Panel is collapsed)
+    # -----------------------------------------------------------------------
+    with stage_col:
+        active_view = st.session_state["workspace_view"]
+
+        # ===================================================================
+        # VIEW 01: SCHEMATIC WORKBENCH (Adaptive Split & Collapsible Editor)
+        # ===================================================================
+        if active_view == "01 · Schematic Workbench":
+            # Layout, Editor & Preview controls live in the Left Panel (IV. Canvas & Editor).
+            # Only show a compact quick-bar here when the Left Panel is collapsed.
+            if not st.session_state["show_left_panel"]:
+                with st.container(border=True):
+                    w_sh, w_rw, w_lay, w_ed, w_pr, w_sz = st.columns(
+                        [1.15, 1.15, 1.55, 0.80, 0.80, 0.75], vertical_alignment="center"
+                    )
+                    with w_sh:
+                        sh_opts = [
+                            f"SH-{m.get('SHEET', f'{i+1:03d}')} · {m.get('STATION', '')[:9]}"
+                            for i, (m, _) in enumerate(st.session_state["sheets"])
+                        ]
+                        c_sh = st.selectbox(
+                            "Sheet",
+                            options=list(range(len(sh_opts))),
+                            index=selected_idx,
+                            format_func=lambda i: sh_opts[i],
+                            label_visibility="collapsed",
+                            key=f"mini_sheet_sel_{ver}",
+                        )
+                        if c_sh != selected_idx:
+                            _commit_sheet_edits_on_switch(c_sh)
+                            st.session_state["selected_sheet_idx"] = c_sh
+                            st.session_state["active_row_id"] = "ALL"
+                            st.rerun()
+                    with w_rw:
+                        c_rw = st.selectbox(
+                            "Row",
+                            options=row_options,
+                            index=row_options.index(st.session_state["active_row_id"]),
+                            format_func=_fmt_row,
+                            label_visibility="collapsed",
+                            key=f"mini_row_sel_{ver}_{selected_idx}",
+                        )
+                        if c_rw != st.session_state["prev_row_filter"]:
+                            _commit_active_edits_to_base(selected_idx)
+                            st.session_state["prev_row_filter"] = c_rw
+                        st.session_state["active_row_id"] = c_rw
+                    with w_lay:
+                        lay_choice = st.selectbox(
+                            "Layout",
+                            options=["Canvas Left / Inspector Right", "Canvas Top / Data Below"],
+                            index=0 if st.session_state["dock_layout"].startswith("Canvas Left") else 1,
+                            label_visibility="collapsed",
+                            key="mini_layout_sel",
+                        )
+                        if lay_choice != st.session_state["dock_layout"]:
+                            _trigger_js_resize_clear("_ctrResetDraggedSizes")
+                        st.session_state["dock_layout"] = lay_choice
+                    with w_ed:
+                        st.session_state["show_editor_panel"] = st.toggle(
+                            "Editor",
+                            value=st.session_state["show_editor_panel"],
+                            key="mini_editor_toggle",
+                            help="Hide the terminal table temporarily to inspect the A3 drawing at full width/height",
+                        )
+                    with w_pr:
+                        st.session_state["show_preview"] = st.toggle(
+                            "Preview",
+                            value=st.session_state["show_preview"],
+                            key="mini_preview_toggle",
+                            help="Pause live A3 preview during rapid bulk table edits",
+                        )
+                    with w_sz:
+                        if st.button(
+                            "↺ Sizes",
+                            width="stretch",
+                            key="mini_btn_reset_sizes",
+                            help="Reset any Excel-style dragged panel borders (or double-click any divider line)",
+                        ):
+                            _trigger_js_resize_clear("_ctrResetDraggedSizes")
+
+            is_right_inspector = (
+                st.session_state["dock_layout"].startswith("Canvas Left")
+                and st.session_state["show_preview"]
+                and st.session_state["show_editor_panel"]
+            )
+
+            if is_right_inspector:
+                canvas_zone, data_zone = st.columns([65, 35], gap="medium")
+            else:
+                canvas_zone = st.container() if st.session_state["show_preview"] else None
+                data_zone = st.container() if st.session_state["show_editor_panel"] else None
+
+            # --- A. Data & Circuit Editor Zone (runs first so live edits appear in preview on same rerun) ---
+            if data_zone is not None:
+                with data_zone:
+                    with st.container(border=True):
+                        focus_tag = (
+                            f"Row {st.session_state['active_row_id']}"
+                            if st.session_state["active_row_id"] != "ALL"
+                            else "All Physical Rows"
+                        )
+                        st.markdown(f"**Terminal Schedule Matrix** &nbsp; `{focus_tag}`")
+                        default_row_for_add = (
+                            st.session_state["active_row_id"]
+                            if st.session_state["active_row_id"] != "ALL"
+                            else (row_ids_present[0] if row_ids_present else "A")
+                        )
+                        with st.expander("Quick-Add / Allot / Clear Terminals", expanded=False):
+                            qa1, qa2, qa3, qa4 = st.columns([0.75, 0.85, 0.85, 2.25])
+                            q_row = qa1.text_input("Row", value=default_row_for_add, key="qa_r_sticky")
+                            q_s = qa2.number_input("Start", min_value=1, max_value=99, value=25, step=1, key="qa_s_sticky")
+                            q_e = qa3.number_input("End", min_value=1, max_value=99, value=26, step=1, key="qa_e_sticky")
+                            q_sym = qa4.selectbox(
+                                "Symbol",
+                                options=[""] + all_symbol_keys,
+                                index=0,
+                                format_func=lambda v: (
+                                    "(No symbols in Symbol_Library/)" if (v == "" and not all_symbol_keys)
+                                    else ("(None — Standard Pins)" if v == "" else v)
+                                ),
+                                help=f"{len(all_symbol_keys)} symbol(s) loaded strictly from Symbol_Library/ & session uploads.",
+                                key="qa_sym_sticky",
+                            )
+
+                            qm1, qm2, qm3 = st.columns([1.8, 1.5, 0.85], vertical_alignment="bottom")
+                            q_fn = qm1.text_input("Function (\\n for 2 lines)", placeholder="e.g., 12R or CHARGER 24V", key="qa_f_sticky")
+                            q_gh = qm2.text_input("Group Header", placeholder="Optional super-heading", key="qa_g_sticky")
+                            q_lp = qm3.checkbox("Looped", value=False, key="qa_lp_sticky")
+
+                            qc1, qc2 = st.columns(2)
+                            q_tc = qc1.text_input("Top Cable", placeholder="", key="qa_tc_sticky")
+                            q_cb = qc2.text_input("Bottom Cable", placeholder="", key="qa_cb_sticky")
+                            qb1, qb2, qb3, qb4 = st.columns([1.25, 1.0, 1.05, 0.95])
+                            with qb1:
+                                if st.button(
+                                    "Allot / Update",
+                                    type="primary",
+                                    width="stretch",
+                                    help="Allots Start–End to this Function/Symbol (automatically splits any overlapping SP/spare range)",
+                                ):
+                                    r_clean = q_row.strip() or "A"
+                                    new_entry = {
+                                        "Function": q_fn.strip().replace("\\n", "\n"),
+                                        "GroupHeader": q_gh.strip().replace("\\n", "\n"),
+                                        "TopCable": q_tc.strip().replace("\\n", "\n"),
+                                        "Looped": bool(q_lp),
+                                        "CableDetail": q_cb.strip(),
+                                        "Symbol": q_sym.strip().upper(),
+                                    }
+                                    updated = _apply_terminal_range_mutation(
+                                        current_live_df, r_clean, int(q_s), int(q_e), mode="allot", new_entry=new_entry
+                                    )
+                                    _commit_df_mutation(selected_idx, meta, updated)
+                                    st.rerun()
+                            with qb2:
+                                if st.button(
+                                    "Top Cable",
+                                    width="stretch",
+                                    help="Applies Top Cable Detail above terminals Start–End without changing Functions or Symbols",
+                                ):
+                                    r_clean = q_row.strip() or "A"
+                                    updated = _apply_common_cable_detail(
+                                        current_live_df, r_clean, int(q_s), int(q_e), q_tc.strip(), target_field="TopCable"
+                                    )
+                                    _commit_df_mutation(selected_idx, meta, updated)
+                                    st.rerun()
+                            with qb3:
+                                if st.button(
+                                    "Bottom Cable",
+                                    width="stretch",
+                                    help="Applies Bottom Cable Detail below terminals Start–End without changing Functions or Symbols",
+                                ):
+                                    r_clean = q_row.strip() or "A"
+                                    updated = _apply_common_cable_detail(
+                                        current_live_df, r_clean, int(q_s), int(q_e), q_cb.strip(), target_field="CableDetail"
+                                    )
+                                    _commit_df_mutation(selected_idx, meta, updated)
+                                    st.rerun()
+                            with qb4:
+                                if st.button(
+                                    "Delete Pins",
+                                    width="stretch",
+                                    help="Deletes Start–End completely (automatically trims surrounding SP/spare range)",
+                                ):
+                                    r_clean = q_row.strip() or "A"
+                                    updated = _apply_terminal_range_mutation(
+                                        current_live_df, r_clean, int(q_s), int(q_e), mode="remove"
+                                    )
+                                    _commit_df_mutation(selected_idx, meta, updated)
+                                    st.rerun()
+
+                            st.markdown('<div style="border-top:1px solid #E2E8F0;margin:8px 0 6px 0;"></div>', unsafe_allow_html=True)
+                            st.caption("**Repeat Same Symbol Continuously** (e.g., multiple fuses/resistors starting at **Start** using **Symbol**, **Function**, & **Cable Detail** above)")
+                            rs1, rs2 = st.columns([1.0, 1.5], vertical_alignment="bottom")
+                            q_rep_cnt = rs1.number_input("Count", min_value=1, max_value=36, value=4, step=1, key="qa_rep_cnt_sticky")
+                            with rs2:
+                                if st.button(
+                                    "Insert Repeated",
+                                    width="stretch",
+                                    disabled=not bool(q_sym),
+                                    help="Select a Symbol above, then insert Count consecutive symbols starting at Start",
+                                    key=f"qa_btn_rep_{ver}",
+                                ):
+                                    r_clean = q_row.strip() or "A"
+                                    updated = _apply_repeated_symbols(
+                                        current_live_df,
+                                        row_id=r_clean,
+                                        start=int(q_s),
+                                        count=int(q_rep_cnt),
+                                        pins_per_symbol=1,
+                                        symbol_name=q_sym,
+                                        func_prefix=q_fn,
+                                        cable_detail=q_cb,
+                                        top_cable=q_tc,
+                                        group_header=q_gh,
+                                        looped=bool(q_lp),
+                                    )
+                                    _commit_df_mutation(selected_idx, meta, updated)
+                                    end_pin = int(q_s) + int(q_rep_cnt) - 1
+                                    st.toast(f"Inserted {int(q_rep_cnt)} × {q_sym} on Row {r_clean} [{int(q_s)}–{end_pin}].", icon="✅")
+                                    st.rerun()
+
+                        # Mount Symbol Size & Position Tuner directly below Quick-Add (populated after matrix edits commit)
+                        tuner_slot = st.container()
+
+                        _, refreshed_base_df = st.session_state["base_sheets"][selected_idx]
+                        active_filter = st.session_state["active_row_id"]
+                        if active_filter != "ALL":
+                            editor_input_df = refreshed_base_df[
+                                refreshed_base_df["RowID"] == active_filter
+                            ].reset_index(drop=True)
+                        else:
+                            editor_input_df = refreshed_base_df
+
+                        # Build Symbol dropdown options (always string-typed & preserving any existing Excel value)
+                        existing_syms = {
+                            str(v).strip().upper()
+                            for v in refreshed_base_df["Symbol"].tolist()
+                            if str(v).strip() and str(v).strip().upper() not in ("NAN", "NONE")
+                        }
+                        symbol_dropdown_options = [""] + all_symbol_keys + sorted(existing_syms - set(all_symbol_keys))
+                        sym_help_text = (
+                            f"Select symbol ({len(all_symbol_keys)} loaded from Symbol_Library/ & session uploads)"
+                            if all_symbol_keys
+                            else "No symbols found. Add PNG/JPG/DXF files to GitHub Symbol_Library/ or upload in '03 · Symbol Repository'."
+                        )
+
+                        edited_df = normalize_editor_df(refreshed_base_df)
+                        st.session_state["sheets"][selected_idx] = (meta, edited_df)
+                        st.caption(
+                            f"Active entries: **{len(editor_input_df)}** · Manage rows via **III. Rack Row Index** in the left panel or **Quick-Add** above."
+                        )
+                        with st.expander("View / Edit Uploaded Excel Sheet", expanded=False):
+                            ACTION_COL = "_RowAction"
+                            if editor_input_df.empty:
+                                st.info("No terminal entries on this sheet yet. Use **+Row** in the left panel or **Quick-Add** above.")
+                            else:
+                                editor_display_df = editor_input_df.copy()
+                                editor_display_df.insert(
+                                    0,
+                                    ACTION_COL,
+                                    pd.Series(["—"] * len(editor_display_df), dtype="object", index=editor_display_df.index),
+                                )
+                                editor_col_config = {
+                                    ACTION_COL: st.column_config.SelectboxColumn(
+                                        "Action",
+                                        help="Insert Above, Insert Below, or Delete Row",
+                                        options=ROW_ACTION_OPTIONS,
+                                        default="—",
+                                        required=False,
+                                        width="small",
+                                    ),
+                                    "RowID": st.column_config.TextColumn("Row", width="small", pinned=True),
+                                    "Start": st.column_config.NumberColumn("Start", min_value=1, max_value=99, step=1, format="%d", width="small", pinned=True),
+                                    "End": st.column_config.NumberColumn("End", min_value=1, max_value=99, step=1, format="%d", width="small", pinned=True),
+                                    "Function": st.column_config.TextColumn("Function", width="medium"),
+                                    "GroupHeader": st.column_config.TextColumn("Group Header", width="medium"),
+                                    "TopCable": st.column_config.TextColumn("Top Cable", width="medium"),
+                                    "Looped": st.column_config.CheckboxColumn("Loop", default=False, width="small"),
+                                    "CableDetail": st.column_config.TextColumn("Cable Detail", width="large"),
+                                    "Symbol": st.column_config.SelectboxColumn(
+                                        "Symbol",
+                                        help=sym_help_text,
+                                        options=symbol_dropdown_options,
+                                        required=False,
+                                        width="medium",
+                                    ),
+                                }
+                                edited_view_df = st.data_editor(
+                                    editor_display_df,
+                                    num_rows="fixed",
+                                    hide_index=True,
+                                    width="stretch",
+                                    height=360,
+                                    column_order=[ACTION_COL] + TERMINAL_COLUMNS,
+                                    column_config=editor_col_config,
+                                    key=f"sheet_viewer_{ver}_{selected_idx}_{active_filter}",
+                                )
+                                selected_actions: List[Tuple[int, str]] = []
+                                if ACTION_COL in edited_view_df.columns:
+                                    for i, v in enumerate(edited_view_df[ACTION_COL].tolist()):
+                                        act_val = "" if (v is None or (isinstance(v, float) and pd.isna(v))) else str(v).strip()
+                                        if act_val in {"Insert Above", "Insert Below", "Delete Row"}:
+                                            selected_actions.append((i, act_val))
+                                    clean_view_df = edited_view_df.drop(columns=[ACTION_COL])
+                                else:
+                                    clean_view_df = edited_view_df
+
+                                if selected_actions:
+                                    if active_filter != "ALL":
+                                        pre_snap_df = _merge_row_edits(refreshed_base_df, active_filter, clean_view_df, sort_by_start=False)
+                                    else:
+                                        pre_snap_df = normalize_editor_df(clean_view_df)
+                                    sub_updated, action_summary = _apply_row_action(clean_view_df, selected_actions)
+                                    if active_filter != "ALL":
+                                        merged_new_df = _merge_row_edits(refreshed_base_df, active_filter, sub_updated, sort_by_start=False)
+                                    else:
+                                        merged_new_df = sub_updated
+                                    _commit_df_mutation(selected_idx, meta, merged_new_df, record_undo=True, undo_snapshot=(meta, pre_snap_df))
+                                    if active_filter != "ALL" and sub_updated.empty:
+                                        st.session_state["active_row_id"] = "ALL"
+                                        st.session_state["prev_row_filter"] = "ALL"
+                                    st.toast(action_summary, icon="✅")
+                                    st.rerun()
+
+                                if active_filter != "ALL":
+                                    edited_df = _merge_row_edits(refreshed_base_df, active_filter, clean_view_df, sort_by_start=False)
+                                else:
+                                    edited_df = normalize_editor_df(clean_view_df)
+                                st.session_state["sheets"][selected_idx] = (meta, edited_df)
+
+                        # Collapsible Per-Symbol Size & Position Tuner (moves symbol + Function label together)
+                        clean_for_tuner = sanitize_for_render(edited_df)
+                        placed_sym_entries = []
+                        if not clean_for_tuner.empty:
+                            for _, tr in clean_for_tuner.iterrows():
+                                ts, te = int(tr["Start"]), int(tr["End"])
+                                if ts <= 0 or te < ts:
+                                    continue
+                                t_sym_col = str(tr.get("Symbol", "")).strip()
+                                t_fn = str(tr.get("Function", "")).strip()
+                                if _is_blank_entry(str(tr["RowID"]), ts, te, t_fn, t_sym_col):
+                                    continue
+                                matched_k = resolve_symbol_key(
+                                    t_sym_col, t_fn, all_symbol_keys, auto_match_keys=custom_symbol_keys
+                                )
+                                if matched_k is None and t_sym_col:
+                                    matched_k = os.path.splitext(t_sym_col.upper())[0]
+                                if matched_k:
+                                    t_key = (selected_idx, str(tr["RowID"]).strip(), ts, te)
+                                    fn_short = t_fn.replace("\n", " ")[:18]
+                                    t_lbl = f"Row {tr['RowID']} [{ts:02d}–{te:02d}] · {matched_k}" + (f" · {fn_short}" if fn_short else "")
+                                    placed_sym_entries.append((t_key, t_lbl))
+
+                        with tuner_slot:
+                            with st.expander(
+                                f"Symbol Size & Position Tuner ({len(placed_sym_entries)} placed)",
+                                expanded=bool(st.session_state.get("tuner_expanded", False)),
+                            ):
+                                if not st.session_state["show_left_panel"]:
+                                    # Expose global scale & pin-number toggle inline when Left Rail is collapsed
+                                    gt1, gt2 = st.columns([1.6, 1.4], vertical_alignment="center")
+                                    with gt1:
+                                        st.session_state["symbol_scale"] = st.slider(
+                                            "Global Scale",
+                                            min_value=0.50,
+                                            max_value=2.50,
+                                            value=float(st.session_state["symbol_scale"]),
+                                            step=0.05,
+                                            format="%.2fx",
+                                            key=f"tuner_global_scale_{u_ver}",
+                                            on_change=_keep_tuner_open,
+                                        )
+                                    with gt2:
+                                        st.session_state["show_symbol_pin_nums"] = st.checkbox(
+                                            "Show Pin # Under Symbols",
+                                            value=bool(st.session_state["show_symbol_pin_nums"]),
+                                            key=f"tuner_show_sym_pins_{u_ver}",
+                                            on_change=_keep_tuner_open,
+                                        )
+                                    _ink_opts = ["dark_crisp", "extra_bold", "original"]
+                                    _ink_lbls = {
+                                        "dark_crisp": "Dark & Crisp (Match Links)",
+                                        "extra_bold": "Extra Bold (Thin CAD PNGs)",
+                                        "original": "Original (No Ink Boost)",
+                                    }
+                                    _cur_ink = st.session_state.get("symbol_ink_mode", "dark_crisp")
+                                    st.session_state["symbol_ink_mode"] = st.selectbox(
+                                        "Symbol Ink & Boldness",
+                                        options=_ink_opts,
+                                        index=_ink_opts.index(_cur_ink) if _cur_ink in _ink_opts else 0,
+                                        format_func=lambda m: _ink_lbls[m],
+                                        key=f"tuner_sym_ink_sel_{u_ver}",
+                                        on_change=_keep_tuner_open,
+                                    )
+
+                                if not placed_sym_entries:
+                                    st.caption("Assign a symbol via **Quick-Add** above or the **Symbol** column below to adjust its size or nudge its position & function label.")
+                                else:
+                                    entry_keys = [p[0] for p in placed_sym_entries]
+                                    entry_lbls = {p[0]: p[1] for p in placed_sym_entries}
+                                    picked_adj_key = st.selectbox(
+                                        "Select Placed Symbol",
+                                        options=entry_keys,
+                                        format_func=lambda k: entry_lbls[k],
+                                        key=f"tuner_sel_{ver}_{selected_idx}",
+                                        on_change=_keep_tuner_open,
+                                    )
+                                    adjs = st.session_state["symbol_adjustments"]
+                                    cur_cfg = adjs.get(picked_adj_key, {})
+                                    base_sc = float(st.session_state["symbol_scale"])
+                                    cur_sc = float(cur_cfg.get("scale", base_sc))
+                                    cur_dx = float(cur_cfg.get("dx", 0.0))
+                                    cur_dy = float(cur_cfg.get("dy", 0.0))
+                                    cur_fdy = float(cur_cfg.get("func_dy", 0.0))
+                                    k_slug = f"{selected_idx}_{picked_adj_key[1]}_{picked_adj_key[2]}_{picked_adj_key[3]}"
+
+                                    tc1, tc2 = st.columns(2)
+                                    new_sc = tc1.slider(
+                                        "Symbol Size (Scale)",
+                                        min_value=0.40,
+                                        max_value=3.00,
+                                        value=min(3.00, max(0.40, cur_sc)),
+                                        step=0.05,
+                                        format="%.2fx",
+                                        key=f"ts_sc_{u_ver}_{k_slug}",
+                                        on_change=_keep_tuner_open,
+                                    )
+                                    new_fdy = tc2.slider(
+                                        "Function Label Gap (↓/↑)",
+                                        min_value=-15.0,
+                                        max_value=25.0,
+                                        value=min(25.0, max(-15.0, cur_fdy)),
+                                        step=1.0,
+                                        format="%.0f pt",
+                                        help="Extra vertical offset for the Function label above this symbol",
+                                        key=f"ts_fdy_{u_ver}_{k_slug}",
+                                        on_change=_keep_tuner_open,
+                                    )
+                                    tc3, tc4 = st.columns(2)
+                                    new_dx = tc3.slider(
+                                        "Move Horizontal (←/→)",
+                                        min_value=-40.0,
+                                        max_value=40.0,
+                                        value=min(40.0, max(-40.0, cur_dx)),
+                                        step=1.0,
+                                        format="%.0f pt",
+                                        help="Shifts both the symbol and its Function label left/right",
+                                        key=f"ts_dx_{u_ver}_{k_slug}",
+                                        on_change=_keep_tuner_open,
+                                    )
+                                    new_dy = tc4.slider(
+                                        "Move Vertical (↓/↑)",
+                                        min_value=-30.0,
+                                        max_value=30.0,
+                                        value=min(30.0, max(-30.0, cur_dy)),
+                                        step=1.0,
+                                        format="%.0f pt",
+                                        help="Shifts both the symbol and its Function label down/up",
+                                        key=f"ts_dy_{u_ver}_{k_slug}",
+                                        on_change=_keep_tuner_open,
+                                    )
+
+                                    # Persist override only when different from default (or already overridden)
+                                    is_custom = (
+                                        abs(new_sc - base_sc) > 1e-4
+                                        or abs(new_dx) > 1e-4
+                                        or abs(new_dy) > 1e-4
+                                        or abs(new_fdy) > 1e-4
+                                    )
+                                    if is_custom:
+                                        adjs[picked_adj_key] = {
+                                            "scale": float(new_sc),
+                                            "dx": float(new_dx),
+                                            "dy": float(new_dy),
+                                            "func_dy": float(new_fdy),
+                                        }
+                                    elif picked_adj_key in adjs:
+                                        adjs.pop(picked_adj_key, None)
+
+                                    tb1, tb2 = st.columns(2)
+                                    with tb1:
+                                        if st.button("Reset This Symbol", width="stretch", key=f"btn_rst_one_{u_ver}_{k_slug}"):
+                                            if picked_adj_key in adjs:
+                                                _push_global_undo()
+                                                adjs.pop(picked_adj_key, None)
+                                                st.session_state["undo_version"] = int(st.session_state.get("undo_version", 0)) + 1
+                                                _refresh_undo_checkpoint()
+                                            st.session_state["tuner_expanded"] = True
+                                            st.rerun()
+                                    with tb2:
+                                        if st.button("Reset All Tunings", width="stretch", key=f"btn_rst_all_{u_ver}_{selected_idx}"):
+                                            if st.session_state.get("symbol_adjustments"):
+                                                _push_global_undo()
+                                                st.session_state["symbol_adjustments"] = {}
+                                                st.session_state["undo_version"] = int(st.session_state.get("undo_version", 0)) + 1
+                                                _refresh_undo_checkpoint()
+                                            st.session_state["tuner_expanded"] = True
+                                            st.rerun()
+
+                        live_warnings = validate_sequence(edited_df, pins_per_row=pins_n, symbol_library=all_symbols, extra_symbol_keys=all_symbol_keys)
+                        if live_warnings:
+                            with st.expander(f"Verification Warnings ({len(live_warnings)})", expanded=True):
+                                for w in live_warnings:
+                                    st.warning(w)
+
+            # --- B. Primary A3 Drafting Canvas Zone ---
+            if canvas_zone is not None:
+                with canvas_zone:
+                    with st.container(border=True):
+                        live_meta, live_df = st.session_state["sheets"][selected_idx]
+                        active_ink_mode = st.session_state.get("symbol_ink_mode", "dark_crisp")
+                        render_symbols = prepare_symbols_for_render(all_symbols, active_ink_mode)
+                        adj_fp = _adjustments_fingerprint(st.session_state["symbol_adjustments"])
+                        live_vc_stamp = vc_get_sheet_stamp(
+                            meta=live_meta,
+                            df=live_df,
+                            alterations=alt_records,
+                            symbol_placement=st.session_state["symbol_placement"],
+                            group_style=st.session_state["group_style"],
+                            symbol_scale=float(st.session_state["symbol_scale"]),
+                            show_symbol_pin_nums=bool(st.session_state["show_symbol_pin_nums"]),
+                            symbol_adjustments=st.session_state["symbol_adjustments"],
+                            sheet_id=selected_idx,
+                            registry=vc_registry,
+                            show_stamp=bool(st.session_state.get("vc_show_qr_stamp", True)),
+                            show_draft_watermark=bool(st.session_state.get("vc_show_draft_watermark", True)),
+                        )
+                        vc_stamp_fp = (
+                            live_vc_stamp["status"],
+                            live_vc_stamp["rev"],
+                            live_vc_stamp["short_hash"],
+                            live_vc_stamp["approved_at"],
+                            live_vc_stamp["show_stamp"],
+                            live_vc_stamp["show_draft_watermark"],
+                            live_vc_stamp["qr_payload"],
+                        )
+                        preview_key = _sheets_fingerprint(
+                            [(live_meta, live_df)],
+                            alterations=alt_records,
+                            extra_parts=(
+                                _symbols_fingerprint(all_symbols),
+                                active_ink_mode,
+                                tuple(custom_symbol_keys),
+                                st.session_state["symbol_placement"],
+                                st.session_state["group_style"],
+                                round(float(st.session_state["symbol_scale"]), 3),
+                                bool(st.session_state["show_symbol_pin_nums"]),
+                                adj_fp,
+                                selected_idx,
+                                vc_stamp_fp,
+                            ),
+                        )
+                        preview_pdf_bytes = _get_cached_artifact(
+                            "single_pdf",
+                            preview_key,
+                            lambda: generate_ctr_pdf(
+                                [(live_meta, live_df)],
+                                render_symbols,
+                                alterations=alt_records,
+                                symbol_placement=st.session_state["symbol_placement"],
+                                group_style=st.session_state["group_style"],
+                                auto_match_keys=custom_symbol_keys,
+                                symbol_scale=float(st.session_state["symbol_scale"]),
+                                show_symbol_pin_nums=bool(st.session_state["show_symbol_pin_nums"]),
+                                symbol_adjustments=st.session_state["symbol_adjustments"],
+                                sheet_ids=[selected_idx],
+                                vc_stamps=[live_vc_stamp],
+                            ),
+                        )
+                        preview_scale = 1.4 if st.session_state["preview_quality"].startswith("Standard") else 2.1
+
+                        if HAS_PYPDFIUM2:
+                            try:
+                                preview_images = _get_cached_artifact(
+                                    "single_pdf_imgs",
+                                    f"{preview_key}|{preview_scale}",
+                                    lambda: render_pdf_preview_images(preview_pdf_bytes, scale=preview_scale),
+                                )
+                                if not preview_images:
+                                    st.info("No preview pages rendered for this sheet.")
+                                else:
+                                    page_to_show = 0
+                                    if len(preview_images) > 1:
+                                        page_to_show = st.radio(
+                                            "Sheet Page",
+                                            options=list(range(len(preview_images))),
+                                            format_func=lambda p: f"Page {p + 1} / {len(preview_images)}",
+                                            horizontal=True,
+                                            key=f"stage_page_sel_{ver}_{selected_idx}",
+                                        )
+
+                                    zoom_lbl = st.session_state["canvas_zoom_lbl"]
+                                    if zoom_lbl == "100%":
+                                        st.image(preview_images[page_to_show], width="stretch")
+                                    else:
+                                        pad = 0.14 if zoom_lbl == "75%" else 0.06
+                                        _, mid_c, _ = st.columns([pad, 1.0 - 2 * pad, pad])
+                                        with mid_c:
+                                            st.image(preview_images[page_to_show], width="stretch")
+                            except Exception as exc:
+                                st.error(f"Preview render error: {exc}")
+                        else:
+                            st.warning("Add `pypdfium2>=4.25.0` to `requirements.txt` for inline A3 preview.")
+
+                        st.markdown('<div style="border-top:1px solid #E2E8F0;margin:8px 0 6px 0;"></div>', unsafe_allow_html=True)
+                        b1, b2, b3 = st.columns([2.4, 1.2, 1.2], vertical_alignment="center")
+                        with b1:
+                            st.markdown(
+                                f'<div class="drafting-bar"><span>ISO A3 LANDSCAPE · 420×297 mm · SH {live_meta.get("SHEET", "")} · {live_meta.get("LOCATION", "")}</span></div>',
+                                unsafe_allow_html=True,
+                            )
+                        with b2:
+                            st.session_state["canvas_zoom_lbl"] = st.select_slider(
+                                "Viewport Zoom",
+                                options=["75%", "90%", "100%"],
+                                value=st.session_state["canvas_zoom_lbl"],
+                                label_visibility="collapsed",
+                                key="bottom_zoom_slider",
+                            )
+                        with b3:
+                            safe_sh = re.sub(r"[^A-Za-z0-9_-]+", "_", str(live_meta.get("SHEET", "001"))).strip("_") or "001"
+                            st.download_button(
+                                f"Sheet {live_meta.get('SHEET', '')} PDF",
+                                data=preview_pdf_bytes,
+                                file_name=f"CTR_Sheet_{safe_sh}_A3.pdf",
+                                mime="application/pdf",
+                                key=f"stage_dl_pdf_{ver}_{selected_idx}",
+                                width="stretch",
+                            )
+
+            if canvas_zone is None and data_zone is None:
+                st.info("Both **Editor** and **Preview** are toggled off. Enable either toggle under **IV. Canvas & Editor** in the left panel (or the top bar when collapsed).")
+
+        # ===================================================================
+        # VIEW 02: TITLE BLOCK SPECIFICATION & REVISION LOG
+        # ===================================================================
+        elif active_view == "02 · Title Block & Revisions":
+            tcol1, tcol2 = st.columns([1.35, 1.0], gap="medium")
+
+            with tcol1:
+                with st.container(border=True):
+                    st.markdown('<div class="nav-eyebrow">Drawing Metadata &amp; Bottom Title Block</div>', unsafe_allow_html=True)
+                    f1, f2, f3 = st.columns(3)
+                    meta["HEADING"] = f1.text_input("Top Sheet Heading", meta.get("HEADING", ""), key=f"h_{ver}_{selected_idx}")
+                    meta["STATION"] = f2.text_input("Station Name", meta.get("STATION", ""), key=f"st_{ver}_{selected_idx}")
+                    meta["LOCATION"] = f3.text_input("Rack / Location ID", meta.get("LOCATION", ""), key=f"loc_{ver}_{selected_idx}")
+
+                    meta["RAILWAY"] = f1.text_input("Railway Zone", meta.get("RAILWAY", "E.Co.R."), key=f"rly_{ver}_{selected_idx}")
+                    meta["DIVISION"] = f2.text_input("Division", meta.get("DIVISION", "DIV-KUR"), key=f"div_{ver}_{selected_idx}")
+                    meta["TITLE"] = f3.text_input("Drawing Title", meta.get("TITLE", ""), key=f"ttl_{ver}_{selected_idx}")
+
+                    meta["DRG_NO"] = f1.text_input("Drawing Number", meta.get("DRG_NO", ""), key=f"drg_{ver}_{selected_idx}")
+                    meta["DRG_SUB"] = f2.text_input("Sub-Code", meta.get("DRG_SUB", "OD"), key=f"sub_{ver}_{selected_idx}")
+                    meta["SHEET"] = f3.text_input("Sheet Number", meta.get("SHEET", ""), key=f"sh_{ver}_{selected_idx}")
+
+                    meta["PREPARED_BY"] = f1.text_input("Prepared By", meta.get("PREPARED_BY", ""), key=f"prep_{ver}_{selected_idx}")
+                    meta["DRAWN_BY"] = f2.text_input("Drawn By", meta.get("DRAWN_BY", ""), key=f"drwn_{ver}_{selected_idx}")
+                    meta["PINS_PER_ROW"] = str(
+                        f3.number_input(
+                            "Horizontal Pin Scale",
+                            min_value=8,
+                            max_value=72,
+                            value=int(meta.get("PINS_PER_ROW", 36) or 36),
+                            key=f"pins_{ver}_{selected_idx}",
+                        )
+                    )
+
+                    meta["CHECKED_1"] = f1.text_input("Checked By (Left)", meta.get("CHECKED_1", ""), key=f"chk1_{ver}_{selected_idx}")
+                    meta["CHECKED_2"] = f2.text_input("Checked By (Right)", meta.get("CHECKED_2", ""), key=f"chk2_{ver}_{selected_idx}")
+                    meta["APPROVED_BY"] = f3.text_input("Approved By", meta.get("APPROVED_BY", ""), key=f"app_{ver}_{selected_idx}")
+
+                    meta["SIP_REF"] = st.text_input("SIP & PCSTE Reference Line", meta.get("SIP_REF", ""), key=f"sip_{ver}_{selected_idx}")
+
+                    st.session_state["sheets"][selected_idx] = (meta, normalize_editor_df(current_live_df))
+
+            with tcol2:
+                with st.container(border=True):
+                    st.markdown('<div class="nav-eyebrow">Left-Most Alteration &amp; Revision Ledger</div>', unsafe_allow_html=True)
+                    edited_alts_df = st.data_editor(
+                        st.session_state["base_alterations"],
+                        num_rows="dynamic",
+                        width="stretch",
+                        height=320,
+                        key=f"alt_editor_{ver}",
+                        column_config={
+                            "AltNo": st.column_config.TextColumn("Rev #", width="small"),
+                            "Date": st.column_config.TextColumn("Date", width="small"),
+                            "Particulars": st.column_config.TextColumn("Particulars of Alteration", width="large"),
+                            "Sign": st.column_config.TextColumn("Sign", width="small"),
+                        },
+                    )
+                    st.session_state["alterations"] = normalize_alterations_df(edited_alts_df)
+                    st.caption("Entries appear vertically inside the left-most ALTERATION column of every exported sheet.")
+
+        # ===================================================================
+        # VIEW 03: SYMBOL REPOSITORY & CAD CONVERTER CONFIGURATION
+        # ===================================================================
+        elif active_view == "03 · Symbol Repository":
+            scol1, scol2 = st.columns([1.45, 1.0], gap="medium")
+
+            with scol1:
+                with st.container(border=True):
+                    st.markdown(
+                        f'<div class="nav-eyebrow">Permanent Repository (Symbol_Library/) — {len(permanent_symbols)} Loaded</div>',
+                        unsafe_allow_html=True,
+                    )
+                    st.caption(
+                        "Loads PNG/JPG/WEBP/BMP (and optional DXF) assets from your GitHub `Symbol_Library/` (or `symbols/`) folder. "
+                        "Reference by filename stem (e.g., `CHARGER`, `QBAT`, `QN1 12F-4B`) from the **Symbol** dropdown. "
+                        "Multi-position symbols automatically suppress top grouping brackets."
+                    )
+                    if resolved_sym_dirs:
+                        st.caption("Scanned folder(s): " + ", ".join(f"`{d}`" for d in resolved_sym_dirs))
+                    if permanent_symbols:
+                        disp_perm = prepare_symbols_for_render(
+                            permanent_symbols, st.session_state.get("symbol_ink_mode", "dark_crisp")
+                        )
+                        gcols = st.columns(5)
+                        for idx_s, (kw, img) in enumerate(disp_perm.items()):
+                            with gcols[idx_s % 5]:
+                                st.image(img, caption=kw, width=82)
+                    else:
+                        st.info(
+                            "No PNG/JPG/WEBP/BMP files found in `Symbol_Library/` on this server. "
+                            "Add symbol images to your GitHub `Symbol_Library/` folder and redeploy."
+                        )
+
+                    if st.session_state["symbols"]:
+                        st.markdown(
+                            f'<div class="nav-eyebrow" style="margin-top:12px;">Session-Loaded Symbols ({len(st.session_state["symbols"])})</div>',
+                            unsafe_allow_html=True,
+                        )
+                        disp_sess = prepare_symbols_for_render(
+                            st.session_state["symbols"], st.session_state.get("symbol_ink_mode", "dark_crisp")
+                        )
+                        gcols2 = st.columns(5)
+                        for idx_s, (kw, img) in enumerate(list(disp_sess.items())):
+                            with gcols2[idx_s % 5]:
+                                st.image(img, caption=kw, width=82)
+                                if st.button("Remove", key=f"rm_sym_{kw}", width="stretch"):
+                                    st.session_state["symbols"].pop(kw, None)
+                                    st.rerun()
+
+            with scol2:
+                with st.container(border=True):
+                    st.markdown('<div class="nav-eyebrow">Upload Session Symbol</div>', unsafe_allow_html=True)
+                    s_kw = st.text_input("Symbol Identifier", placeholder="e.g., CHARGER, CHOKE, FUSE", key="repo_sym_kw")
+                    s_file = st.file_uploader("Graphic File (Transparent PNG recommended)", type=["png", "jpg", "jpeg", "webp"], key="repo_sym_file")
+                    if st.button("Register Symbol", type="primary", width="stretch") and s_kw and s_file:
+                        img = _trim_symbol_image(Image.open(s_file))
+                        st.session_state["symbols"][s_kw.strip().upper()] = img
+                        st.toast(f"Registered `{s_kw.strip().upper()}`.", icon="✅")
+                        st.rerun()
+
+                with st.container(border=True):
+                    st.markdown('<div class="nav-eyebrow">CAD / Binary DWG Engine</div>', unsafe_allow_html=True)
+                    backend_name, backend_msg = detect_dwg_backend(st.session_state["odafc_path"])
+                    st.caption(f"DXF Engine (`ezdxf`): **{'Active' if HAS_EZDXF else 'Not Installed'}**")
+                    st.caption(f"Native DWG Writer (`ezdwg`): **{'Active' if HAS_EZDWG else 'Not Installed'}**")
+                    st.caption(f"Active DWG Backend: **{backend_msg}**")
+
+                    dwg_ver_opts = ["R2000", "R2018"]
+                    cur_dv = st.session_state["dwg_version"]
+                    st.session_state["dwg_version"] = st.selectbox(
+                        "Target Binary DWG Version",
+                        options=dwg_ver_opts,
+                        index=dwg_ver_opts.index(cur_dv) if cur_dv in dwg_ver_opts else 0,
+                        format_func=lambda v: "AutoCAD R2000 / AC1015 (Recommended)" if v == "R2000" else "AutoCAD R2018 / AC1032",
+                        key="v3_dwg_ver_sel",
+                    )
+                    st.session_state["odafc_path"] = st.text_input(
+                        "Local ODA File Converter Path (Optional Override)",
+                        value=st.session_state["odafc_path"],
+                        placeholder=r"C:\Program Files\ODA\ODAFileConverter\ODAFileConverter.exe",
+                    )
+
+
+        # ===================================================================
+        # VIEW 04: VERSION CONTROL, SINGLE-PUBLISHER APPROVAL & SITE VERIFY
+        # ===================================================================
+        else:
+            live_meta_vc, live_df_vc = st.session_state["sheets"][selected_idx]
+            cur_alts_vc = extract_clean_alterations(st.session_state["alterations"])
+            cur_stamp = vc_get_sheet_stamp(
+                meta=live_meta_vc,
+                df=live_df_vc,
+                alterations=cur_alts_vc,
+                symbol_placement=st.session_state["symbol_placement"],
+                group_style=st.session_state["group_style"],
+                symbol_scale=float(st.session_state["symbol_scale"]),
+                show_symbol_pin_nums=bool(st.session_state["show_symbol_pin_nums"]),
+                symbol_adjustments=st.session_state["symbol_adjustments"],
+                sheet_id=selected_idx,
+                registry=vc_registry,
+                show_stamp=bool(st.session_state.get("vc_show_qr_stamp", True)),
+                show_draft_watermark=bool(st.session_state.get("vc_show_draft_watermark", True)),
+            )
+
+            gh_token_v, gh_repo_v, gh_branch_v, pub_url_v = _vc_github_config()
+            gas_active = _gas_is_configured()
+            _, _, gas_root_name = _gas_config()
+            gh_active = _vc_is_github_configured()
+            gd_active = _gdrive_is_configured()
+            _, _, _, gd_root_name = _gdrive_config()
+            _, using_default_pin = _vc_publisher_pin()
+
+            with st.container(border=True):
+                hs1, hs2 = st.columns([3.5, 1.0], vertical_alignment="center")
+                with hs1:
+                    if gas_active:
+                        reg_lbl = "Google Sheets + Apps Script"
+                        pdf_lbl = f"5 TB Google Drive (`{gas_root_name}/`)"
+                    else:
+                        reg_lbl = (
+                            f"GitHub (`{gh_repo_v}` · `{gh_branch_v}`)"
+                            if gh_active
+                            else "Local `registry/`"
+                        )
+                        pdf_lbl = (
+                            f"Personal 5 TB Google Drive (`{gd_root_name}/`)"
+                            if gd_active
+                            else ("GitHub Repo" if gh_active else "Local `registry/`")
+                        )
+                    backend_lbl = f"Registry: {reg_lbl} · PDF Archive: {pdf_lbl}"
+                    if cur_stamp["status"] == "APPROVED":
+                        st.success(
+                            f"**APPROVED & LATEST — {cur_stamp['drg_no']} / SH-{cur_stamp['sheet']} · {cur_stamp['rev']}** "
+                            f"| Hash: `{cur_stamp['short_hash']}` | Approved by `{cur_stamp['approved_by']}` on `{cur_stamp['approved_at'][:10]}`  \n"
+                            f"Backend: {backend_lbl}"
+                        )
+                    elif cur_stamp["status"] == "SUPERSEDED":
+                        st.error(
+                            f"**SUPERSEDED REVISION — {cur_stamp['drg_no']} / SH-{cur_stamp['sheet']} · {cur_stamp['rev']}** "
+                            f"(Latest approved is `{cur_stamp['latest_rev']}` · `{cur_stamp['latest_hash']}`)  \n"
+                            f"Backend: {backend_lbl}"
+                        )
+                    else:
+                        latest_hint = (
+                            f"Latest approved in registry: `{cur_stamp['latest_rev']}` (`{cur_stamp['latest_hash']}`)"
+                            if cur_stamp["latest_rev"]
+                            else "No approved revision published yet"
+                        )
+                        st.warning(
+                            f"**UNPUBLISHED DRAFT — {cur_stamp['drg_no']} / SH-{cur_stamp['sheet']}** "
+                            f"| Live Hash: `{cur_stamp['short_hash']}` | {latest_hint}  \n"
+                            f"Backend: {backend_lbl}"
+                        )
+                with hs2:
+                    if st.button("↻ Refresh Registry", width="stretch", key="vc_btn_refresh_reg"):
+                        vc_load_registry(force_refresh=True)
+                        st.toast("Registry refreshed.", icon="🔄")
+                        st.rerun()
+                    reg_xlsx_bytes = vc_build_master_register_xlsx(vc_registry)
+                    st.download_button(
+                        "Master Register .xlsx",
+                        data=reg_xlsx_bytes,
+                        file_name="CTR_Master_Drawing_Register.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        width="stretch",
+                        help="Export full central Master Drawing Register for CRS / S&T audits",
+                        key="vc_dl_master_reg",
+                    )
+
+                if using_default_pin:
+                    st.info(
+                        "Demo Publisher PIN **`1234`** is active because `PUBLISHER_PIN` is not yet set in Streamlit Secrets. "
+                        "Before deploying to production, set `PUBLISHER_PIN`, `GITHUB_TOKEN`, and `GITHUB_REPO` in Streamlit Cloud Secrets."
+                    )
+                if vc_registry_err:
+                    st.error(f"Registry sync notice: {vc_registry_err}")
+
+            vcol1, vcol2 = st.columns([1.15, 1.15], gap="medium")
+
+            with vcol1:
+                with st.container(border=True):
+                    st.markdown('<div class="nav-eyebrow">1. Approve &amp; Publish Revision (Single Publisher PIN)</div>', unsafe_allow_html=True)
+                    st.caption(
+                        "Publishes an immutable snapshot of the active sheet to the central repository, updates the QR verification hash, "
+                        "removes the DRAFT watermark, and marks any previous revision as SUPERSEDED."
+                    )
+                    p1, p2 = st.columns(2)
+                    pub_pin = p1.text_input("Publisher PIN", type="password", placeholder="Enter Publisher PIN", key="vc_pub_pin")
+                    pub_by = p2.text_input(
+                        "Approved / Published By",
+                        value=str(live_meta_vc.get("APPROVED_BY", "") or "DY.CSTE/C/BBS"),
+                        key=f"vc_pub_by_{ver}_{selected_idx}",
+                    )
+                    pub_part = st.text_input(
+                        "Revision Note / Particulars of Alteration",
+                        placeholder="e.g., Initial Approved Issue, or Updated Row B 13-16 TopCable 1X30C",
+                        key="vc_pub_part",
+                    )
+                    pub_sig_mode = st.selectbox(
+                        "Signature Workflow for This Revision",
+                        options=SIGNATURE_MODE_OPTIONS,
+                        index=0,
+                        help="Both manual wet-ink signatures after printing and official USB DSC digital signatures are supported without altering the verification hash.",
+                        key="vc_pub_sig_mode",
+                    )
+                    pub_append_alt = st.checkbox(
+                        "Auto-append revision entry to left-most ALTERATION column before locking hash",
+                        value=True,
+                        key="vc_pub_append_alt",
+                    )
+                    pub_signed_pdf = st.file_uploader(
+                        "Optional: Attach Signed A3 PDF now (DSC-signed or scanned wet-signed)",
+                        type=["pdf"],
+                        key="vc_pub_signed_pdf",
+                    )
+
+                    if st.button("Approve & Publish Revision", type="primary", width="stretch", key="vc_btn_publish"):
+                        pdf_payload = pub_signed_pdf.getvalue() if pub_signed_pdf is not None else None
+                        pub_render_syms = prepare_symbols_for_render(
+                            all_symbols, st.session_state.get("symbol_ink_mode", "dark_crisp")
+                        )
+                        ok_p, msg_p, new_rec, updated_alts = vc_publish_revision(
+                            entered_pin=pub_pin,
+                            meta=live_meta_vc,
+                            df=live_df_vc,
+                            alterations=cur_alts_vc,
+                            publisher_name=pub_by,
+                            particulars=pub_part,
+                            signature_mode=pub_sig_mode,
+                            auto_append_alt=bool(pub_append_alt),
+                            symbol_placement=st.session_state["symbol_placement"],
+                            group_style=st.session_state["group_style"],
+                            symbol_scale=float(st.session_state["symbol_scale"]),
+                            show_symbol_pin_nums=bool(st.session_state["show_symbol_pin_nums"]),
+                            symbol_adjustments=st.session_state["symbol_adjustments"],
+                            sheet_id=selected_idx,
+                            signed_pdf_bytes=pdf_payload,
+                            symbol_library=pub_render_syms,
+                            auto_match_keys=custom_symbol_keys,
+                            archive_approved_pdf=True,
+                        )
+                        if ok_p:
+                            if pub_append_alt:
+                                _push_global_undo()
+                                alt_df_new = normalize_alterations_df(updated_alts)
+                                st.session_state["base_alterations"] = alt_df_new.copy()
+                                st.session_state["alterations"] = alt_df_new.copy()
+                                st.session_state["data_version"] += 1
+                                _refresh_undo_checkpoint()
+                            st.success(msg_p)
+                            st.toast(f"Published {new_rec['rev']} ({new_rec['short_hash']})", icon="✅")
+                            st.rerun()
+                        else:
+                            st.error(msg_p)
+
+                d_entry_cur = (vc_registry.get("drawings") or {}).get(cur_stamp["drg_key"])
+                revs_cur = (d_entry_cur or {}).get("revisions", [])
+                with st.container(border=True):
+                    st.markdown('<div class="nav-eyebrow">2. Attach DSC / Wet-Signed PDF (Keeps Same Rev &amp; Hash)</div>', unsafe_allow_html=True)
+                    st.caption(
+                        "Workflow: Publish revision above → download A3 PDF → sign with ink & scan (or sign with Class-3 USB DSC token in Adobe Reader) → "
+                        "upload the signed PDF here so site QR scans serve the exact signed copy."
+                    )
+                    if not revs_cur:
+                        st.info("Publish a revision first to attach a signed PDF.")
+                    else:
+                        rev_choices = [r["rev"] for r in reversed(revs_cur)]
+                        a1, a2 = st.columns([1.0, 1.4])
+                        att_rev = a1.selectbox("Target Revision", options=rev_choices, key="vc_att_rev")
+                        att_pin = a2.text_input("Publisher PIN", type="password", key="vc_att_pin")
+                        att_mode = st.selectbox(
+                            "Signed Copy Type",
+                            options=SIGNATURE_MODE_OPTIONS[:2],
+                            index=1,
+                            key="vc_att_mode",
+                        )
+                        att_pdf = st.file_uploader("Upload Signed A3 PDF (.pdf)", type=["pdf"], key="vc_att_pdf")
+                        if st.button("Archive Signed PDF", width="stretch", key="vc_btn_attach_pdf"):
+                            if att_pdf is None:
+                                st.warning("Please upload a signed PDF first.")
+                            else:
+                                ok_a, msg_a = vc_attach_signed_pdf(
+                                    entered_pin=att_pin,
+                                    drg_no=cur_stamp["drg_no"],
+                                    sheet_no=cur_stamp["sheet"],
+                                    rev_code=att_rev,
+                                    signed_pdf_bytes=att_pdf.getvalue(),
+                                    signature_mode=att_mode,
+                                    meta=live_meta_vc,
+                                )
+                                if ok_a:
+                                    st.success(msg_a)
+                                    st.rerun()
+                                else:
+                                    st.error(msg_a)
+
+            with vcol2:
+                with st.container(border=True):
+                    st.markdown('<div class="nav-eyebrow">3. Site Cross-Check &amp; Authenticity Verifier</div>', unsafe_allow_html=True)
+                    st.caption(
+                        "Cross-check any printed A3 sheet (using its 8-character hash or scanned QR code) or upload a site PDF / Excel file to confirm it matches the central approved version."
+                    )
+                    v_input = st.text_input(
+                        "Paste QR Text / URL, or enter 8-char Hash (e.g., 8F3A2C91 or R01-8F3A2C91)",
+                        placeholder="e.g., 8F3A2C91 or CTR_VERIFY|DRG=...|SH=005|REV=R01|HASH=...",
+                        key="vc_verify_code_input",
+                    )
+                    vc1, vc2, vc3 = st.columns([1.3, 0.7, 1.0], vertical_alignment="bottom")
+                    v_drg = vc1.text_input("Drawing No (optional if hash unique)", value=cur_stamp["drg_no"], key="vc_v_drg")
+                    v_sh = vc2.text_input("Sheet", value=cur_stamp["sheet"], key="vc_v_sh")
+                    if vc3.button("Cross-Check", type="primary", width="stretch", key="vc_btn_crosscheck"):
+                        parsed_q = vc_parse_verify_string(v_input)
+                        use_drg = parsed_q["DRG"] or v_drg.strip()
+                        use_sh = parsed_q["SH"] or v_sh.strip()
+                        use_hash = parsed_q["HASH"]
+                        if not use_hash:
+                            st.warning("Enter an 8-character hash or paste a QR verification string.")
+                        else:
+                            v_res = vc_verify_lookup(use_drg, use_sh, use_hash, rev_hint=parsed_q["REV"], registry=vc_registry)
+                            st.session_state["_vc_last_verify_result"] = v_res
+
+                    st.markdown('<div style="border-top:1px solid #E2E8F0;margin:8px 0 6px 0;"></div>', unsafe_allow_html=True)
+                    v_file = st.file_uploader(
+                        "Or Verify Site File Directly (.pdf exported by CTR Studio, or .xlsx workbook)",
+                        type=["pdf", "xlsx"],
+                        key="vc_verify_file_up",
+                    )
+                    if v_file is not None and st.button("Verify Uploaded File", width="stretch", key="vc_btn_verify_file"):
+                        raw_f = v_file.getvalue()
+                        if v_file.name.lower().endswith(".pdf"):
+                            tag_dict = vc_extract_pdf_verify_tag(raw_f)
+                            if not tag_dict:
+                                st.error("No CTR Studio verification metadata found inside this PDF (it may have been created outside CTR Studio or stripped by a PDF printer).")
+                            else:
+                                v_res = vc_verify_lookup(
+                                    tag_dict.get("DRG", ""),
+                                    tag_dict.get("SH", ""),
+                                    tag_dict.get("HASH", ""),
+                                    rev_hint=tag_dict.get("REV", ""),
+                                    registry=vc_registry,
+                                )
+                                st.session_state["_vc_last_verify_result"] = v_res
+                        else:
+                            try:
+                                p_sheets, p_alts = parse_ctr_excel(io.BytesIO(raw_f), filename=v_file.name)
+                                if not p_sheets:
+                                    st.error("No CTR sheets found in uploaded Excel file.")
+                                else:
+                                    fm, fdf = p_sheets[0]
+                                    _, f_short = compute_sheet_content_hash(
+                                        meta=fm,
+                                        df=fdf,
+                                        alterations=p_alts,
+                                        symbol_placement=st.session_state["symbol_placement"],
+                                        group_style=st.session_state["group_style"],
+                                        symbol_scale=float(st.session_state["symbol_scale"]),
+                                        show_symbol_pin_nums=bool(st.session_state["show_symbol_pin_nums"]),
+                                        symbol_adjustments={},
+                                        sheet_id=0,
+                                    )
+                                    v_res = vc_verify_lookup(fm.get("DRG_NO", ""), fm.get("SHEET", ""), f_short, registry=vc_registry)
+                                    st.session_state["_vc_last_verify_result"] = v_res
+                            except Exception as exc:
+                                st.error(f"Excel verification failed: {exc}")
+
+                    last_vres = st.session_state.get("_vc_last_verify_result")
+                    if last_vres:
+                        vd = last_vres["verdict"]
+                        if vd == "VALID_LATEST":
+                            st.success(f"**✅ {last_vres['title']}**  \n{last_vres['detail']}")
+                        elif vd == "SUPERSEDED":
+                            st.error(f"**⛔ {last_vres['title']}**  \n{last_vres['detail']}")
+                        else:
+                            st.warning(f"**⚠️ {last_vres['title']}**  \n{last_vres['detail']}")
+
+                with st.container(border=True):
+                    st.markdown(
+                        f'<div class="nav-eyebrow">4. Revision History &amp; Diff ({cur_stamp["drg_no"]} / SH-{cur_stamp["sheet"]})</div>',
+                        unsafe_allow_html=True,
+                    )
+                    if not revs_cur:
+                        st.caption("No published revisions yet for this sheet.")
+                    else:
+                        hist_rows = [
+                            {
+                                "Rev": r.get("rev", ""),
+                                "Status": r.get("status", ""),
+                                "Hash": r.get("short_hash", ""),
+                                "Date": r.get("approved_date", ""),
+                                "By": r.get("approved_by", ""),
+                                "Approved PDF": "Drive" if r.get("drive_approved_file_id") else ("Repo" if r.get("approved_pdf_path") else "—"),
+                                "Signed PDF": "Drive" if r.get("drive_signed_file_id") else ("Repo" if r.get("signed_pdf_path") else "—"),
+                                "Particulars": r.get("particulars", ""),
+                            }
+                            for r in reversed(revs_cur)
+                        ]
+                        st.dataframe(pd.DataFrame(hist_rows), hide_index=True, width="stretch", height=185)
+
+                        rev_names = [r["rev"] for r in reversed(revs_cur)]
+                        rev_by_code = {r["rev"]: r for r in revs_cur}
+                        ac1, ac2, ac3, ac4 = st.columns([0.9, 1.0, 1.05, 1.05], vertical_alignment="bottom")
+                        picked_hist_rev = ac1.selectbox("Revision", options=rev_names, key="vc_hist_pick")
+                        sel_rec = rev_by_code[picked_hist_rev]
+
+                        with ac2:
+                            if st.button("Load Snapshot", width="stretch", key="vc_btn_load_snap", help="Restore this revision's exact terminal schedule into the workbench"):
+                                snap_data, s_err = vc_load_snapshot(sel_rec.get("snapshot_path", ""), sel_rec.get("snapshot_file_id", ""))
+                                if snap_data:
+                                    snap_meta = dict(DEFAULT_META)
+                                    snap_meta.update(snap_data.get("meta", {}))
+                                    snap_df = normalize_editor_df(pd.DataFrame(snap_data.get("rows", []), columns=TERMINAL_COLUMNS))
+                                    _commit_df_mutation(selected_idx, snap_meta, snap_df)
+                                    restored_alts = normalize_alterations_df(snap_data.get("alterations", []))
+                                    st.session_state["base_alterations"] = restored_alts.copy()
+                                    st.session_state["alterations"] = restored_alts.copy()
+                                    _refresh_undo_checkpoint()
+                                    st.toast(f"Loaded snapshot {picked_hist_rev} into workbench.", icon="📂")
+                                    st.rerun()
+                                else:
+                                    st.error(s_err)
+
+                        with ac3:
+                            has_apdf = bool(sel_rec.get("drive_approved_file_id") or sel_rec.get("approved_pdf_path"))
+                            if has_apdf:
+                                apdf_bytes, apdf_name, apdf_err = _vc_fetch_revision_pdf(sel_rec, prefer="approved")
+                                if apdf_bytes:
+                                    st.download_button(
+                                        f"Approved {picked_hist_rev}",
+                                        data=apdf_bytes,
+                                        file_name=apdf_name,
+                                        mime="application/pdf",
+                                        width="stretch",
+                                        key=f"vc_dl_apdf_{picked_hist_rev}",
+                                    )
+                                else:
+                                    st.button("Approved PDF", disabled=True, width="stretch", help=apdf_err or "Not found")
+                            else:
+                                st.button("No Approved PDF", disabled=True, width="stretch")
+
+                        with ac4:
+                            has_spdf = bool(sel_rec.get("drive_signed_file_id") or sel_rec.get("signed_pdf_path"))
+                            if has_spdf:
+                                spdf_bytes, spdf_name, spdf_err = _vc_fetch_revision_pdf(sel_rec, prefer="signed_only")
+                                if spdf_bytes:
+                                    st.download_button(
+                                        f"Signed {picked_hist_rev}",
+                                        data=spdf_bytes,
+                                        file_name=spdf_name,
+                                        mime="application/pdf",
+                                        width="stretch",
+                                        key=f"vc_dl_spdf_{picked_hist_rev}",
+                                    )
+                                else:
+                                    st.button("Signed PDF", disabled=True, width="stretch", help=spdf_err or "Not found")
+                            else:
+                                st.button("No Signed PDF", disabled=True, width="stretch")
+
+                        # Direct Google Drive View Links when archived in 5 TB Drive
+                        drv_links = []
+                        if sel_rec.get("drive_approved_url"):
+                            drv_links.append(f"[Open Approved {picked_hist_rev} in Google Drive]({sel_rec['drive_approved_url']})")
+                        if sel_rec.get("drive_signed_url"):
+                            drv_links.append(f"[Open Signed {picked_hist_rev} in Google Drive]({sel_rec['drive_signed_url']})")
+                        if drv_links:
+                            st.caption(" · ".join(drv_links))
+
+                        if len(revs_cur) >= 2:
+                            with st.expander("Compare Two Revisions (Terminal-Level Diff)", expanded=False):
+                                dc1, dc2 = st.columns(2)
+                                rev_old = dc1.selectbox("Older Revision", options=rev_names, index=min(1, len(rev_names) - 1), key="vc_diff_old")
+                                rev_new = dc2.selectbox("Newer Revision", options=rev_names, index=0, key="vc_diff_new")
+                                if rev_old != rev_new:
+                                    s_old, e1 = vc_load_snapshot(rev_by_code[rev_old].get("snapshot_path", ""), rev_by_code[rev_old].get("snapshot_file_id", ""))
+                                    s_new, e2 = vc_load_snapshot(rev_by_code[rev_new].get("snapshot_path", ""), rev_by_code[rev_new].get("snapshot_file_id", ""))
+                                    if s_old and s_new:
+                                        diff_df = vc_compute_terminal_diff(s_old.get("rows", []), s_new.get("rows", []))
+                                        if diff_df.empty:
+                                            st.info("No terminal row differences (changes were metadata/alterations/symbol tuning only).")
+                                        else:
+                                            st.dataframe(diff_df, hide_index=True, width="stretch")
+                                    else:
+                                        st.warning(e1 or e2)
+
+                with st.expander("Cloud Storage Setup — Google Sheets + Apps Script (Recommended) or GitHub Hybrid", expanded=False):
+                    st.markdown("**Option A (Recommended — Zero Expiring Tokens): Google Sheets + Apps Script (5 TB Drive)**")
+                    st.caption(
+                        "Paste `Code.gs` into **Google Sheets → Extensions → Apps Script**, deploy as Web App (`Execute as: Me`, `Who has access: Anyone`), "
+                        "and add these 4 keys in **Streamlit Cloud → App Settings → Secrets**:"
+                    )
+                    st.code(
+                        'APPS_SCRIPT_URL = "https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec"\n'
+                        'APPS_SCRIPT_SECRET = "choose-a-strong-shared-secret"\n'
+                        'PUBLISHER_PIN = "choose-a-strong-pin"\n'
+                        'APP_PUBLIC_URL = "https://your-app-name.streamlit.app"\n'
+                        'GDRIVE_ROOT_FOLDER_NAME = "CTR_Studio_Archive"',
+                        language="toml",
+                    )
+                    ga1, ga2 = st.columns(2)
+                    with ga1:
+                        if st.button("Test Apps Script Connection", width="stretch", disabled=not gas_active, key="vc_btn_test_gas"):
+                            ok_g, msg_g, info_g = _gas_test_connection()
+                            if ok_g:
+                                st.success(msg_g)
+                            else:
+                                st.error(msg_g)
+                    with ga2:
+                        gas_meta = st.session_state.get("_gas_last_meta") or {}
+                        if gas_meta.get("sheet_url"):
+                            st.link_button("Open Master Google Sheet", gas_meta["sheet_url"], width="stretch")
+                        elif gas_meta.get("root_folder_url"):
+                            st.link_button("Open Drive Archive Folder", gas_meta["root_folder_url"], width="stretch")
+                        else:
+                            st.button("Open Master Google Sheet", disabled=True, width="stretch", help="Click Test Apps Script Connection to load your Sheet link")
+
+                    st.markdown('<div style="border-top:1px solid #E2E8F0;margin:10px 0 8px 0;"></div>', unsafe_allow_html=True)
+                    st.markdown("**Option B (Alternative): GitHub Registry + Personal 5 TB Drive OAuth2 Hybrid**")
+                    st.code(
+                        'GITHUB_TOKEN = "github_pat_your_fine_grained_token"\n'
+                        'GITHUB_REPO = "your-username/your-ctr-repo"\n'
+                        'GITHUB_BRANCH = "main"\n'
+                        'PUBLISHER_PIN = "choose-a-strong-pin"\n'
+                        'APP_PUBLIC_URL = "https://your-app-name.streamlit.app"\n'
+                        'GDRIVE_CLIENT_ID = "xxxx.apps.googleusercontent.com"\n'
+                        'GDRIVE_CLIENT_SECRET = "GOCSPX-xxxx"\n'
+                        'GDRIVE_REFRESH_TOKEN = "1//0gxxxx"\n'
+                        'GDRIVE_ROOT_FOLDER_NAME = "CTR_Studio_Archive"',
+                        language="toml",
+                    )
+                    if gd_active and not gas_active:
+                        td1, td2 = st.columns(2)
+                        with td1:
+                            if st.button("Test OAuth2 Drive Connection", width="stretch", key="vc_btn_test_gd"):
+                                ok_gd, msg_gd = _gdrive_test_connection()
+                                if ok_gd:
+                                    st.success(msg_gd)
+                                else:
+                                    st.error(msg_gd)
+                        with td2:
+                            if st.button("Sync Master Register to Drive", width="stretch", key="vc_btn_sync_reg_gd"):
+                                res_m, err_m = _gdrive_upload_binary(
+                                    "_Master_Drawing_Register.xlsx",
+                                    vc_build_master_register_xlsx(vc_registry),
+                                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                    [gd_root_name],
+                                    replace_existing=True,
+                                )
+                                if res_m:
+                                    st.success(f"Synced `_Master_Drawing_Register.xlsx` to `{gd_root_name}/` in Google Drive.")
+                                else:
+                                    st.error(err_m)
+
+    # =======================================================================
+    # 3. LIVE-SYNCED TOP COMMAND STRIP EXPORTS (Always Up-to-Date)
+    # =======================================================================
+    final_alt_records = extract_clean_alterations(st.session_state["alterations"])
+
+    # Populate top command strip export buttons using freshly edited state & content-hash cache
+    final_adj_fp = _adjustments_fingerprint(st.session_state["symbol_adjustments"])
+    final_sym_scale = float(st.session_state["symbol_scale"])
+    final_show_pins = bool(st.session_state["show_symbol_pin_nums"])
+    final_ink_mode = st.session_state.get("symbol_ink_mode", "dark_crisp")
+    final_render_symbols = prepare_symbols_for_render(all_symbols, final_ink_mode)
+    all_sheet_ids = list(range(len(st.session_state["sheets"])))
+
+    vc_show_qr = bool(st.session_state.get("vc_show_qr_stamp", True))
+    vc_show_wm = bool(st.session_state.get("vc_show_draft_watermark", True))
+    all_vc_stamps = [
+        vc_get_sheet_stamp(
+            meta=sm,
+            df=sdf,
+            alterations=final_alt_records,
+            symbol_placement=st.session_state["symbol_placement"],
+            group_style=st.session_state["group_style"],
+            symbol_scale=final_sym_scale,
+            show_symbol_pin_nums=final_show_pins,
+            symbol_adjustments=st.session_state["symbol_adjustments"],
+            sheet_id=s_i,
+            registry=vc_registry,
+            show_stamp=vc_show_qr,
+            show_draft_watermark=vc_show_wm,
+        )
+        for s_i, (sm, sdf) in enumerate(st.session_state["sheets"])
+    ]
+    all_vc_fp = tuple(
+        (stmp["status"], stmp["rev"], stmp["short_hash"], stmp["approved_at"], stmp["show_stamp"], stmp["show_draft_watermark"], stmp["qr_payload"])
+        for stmp in all_vc_stamps
+    )
+
+    xlsx_key = _sheets_fingerprint(
+        st.session_state["sheets"],
+        alterations=final_alt_records,
+        extra_parts=(tuple(all_symbol_keys),),
+    )
+    common_key = _sheets_fingerprint(
+        st.session_state["sheets"],
+        alterations=final_alt_records,
+        extra_parts=(
+            tuple(all_symbol_keys),
+            tuple(custom_symbol_keys),
+            st.session_state["symbol_placement"],
+            st.session_state["group_style"],
+            round(final_sym_scale, 3),
+            final_show_pins,
+            final_adj_fp,
+            all_vc_fp,
+        ),
+    )
+    pdf_key = _sheets_fingerprint(
+        st.session_state["sheets"],
+        alterations=final_alt_records,
+        extra_parts=(
+            _symbols_fingerprint(all_symbols),
+            final_ink_mode,
+            tuple(custom_symbol_keys),
+            st.session_state["symbol_placement"],
+            st.session_state["group_style"],
+            round(final_sym_scale, 3),
+            final_show_pins,
+            final_adj_fp,
+            all_vc_fp,
+        ),
+    )
+    dwg_key = _sheets_fingerprint(
+        st.session_state["sheets"],
+        alterations=final_alt_records,
+        extra_parts=(
+            tuple(all_symbol_keys),
+            tuple(custom_symbol_keys),
+            st.session_state["symbol_placement"],
+            st.session_state["group_style"],
+            round(final_sym_scale, 3),
+            final_show_pins,
+            final_adj_fp,
+            st.session_state["dwg_version"],
+            st.session_state["odafc_path"],
+            all_vc_fp,
+        ),
+    )
+
+    # Pure local snapshots for zero-session-state deferred export callables on Streamlit >= 1.52
+    lazy_dl = _supports_lazy_download()
+    snap_sheets = [(dict(m), df.copy()) for m, df in st.session_state["sheets"]]
+    snap_alts = [dict(a) for a in final_alt_records]
+    snap_sym_keys = list(all_symbol_keys)
+    snap_custom_keys = list(custom_symbol_keys)
+    snap_placement = str(st.session_state["symbol_placement"])
+    snap_group_style = str(st.session_state["group_style"])
+    snap_adjs = {k: dict(v) for k, v in st.session_state["symbol_adjustments"].items()}
+    snap_dwg_ver = str(st.session_state["dwg_version"])
+    snap_odafc = str(st.session_state["odafc_path"])
+    snap_vc_stamps = [dict(stmp) for stmp in all_vc_stamps]
+
+    # Sync direct edits (Excel sheet cells, Tuner sliders, Title Block, Alterations, Drafting) into Global Undo
+    _sync_global_undo_checkpoint()
+
+    with exp_col_slot:
+        e1, e2, e3, e4, e5, e6, e7 = st.columns([0.95, 0.95, 0.95, 0.78, 0.78, 0.78, 1.20], vertical_alignment="center")
+        with e1:
+            undo_cnt = _get_global_undo_count()
+            undo_lbl = f"↩ Undo ({undo_cnt})" if undo_cnt > 0 else "↩ Undo"
+            if st.button(
+                undo_lbl,
+                disabled=(undo_cnt == 0),
+                width="stretch",
+                key="top_global_undo_btn",
+                help=f"Undo last change ({undo_cnt} step(s) saved — covers Excel edits, Quick-Add, Rows, Sheets, Symbol Tuner & Title Block)",
+            ):
+                if _undo_global():
+                    st.rerun()
+        with e2:
+            tpl_bytes = _get_cached_artifact(
+                "template_xlsx",
+                repr(tuple(all_symbol_keys)),
+                lambda: create_excel_template(symbol_keys=snap_sym_keys),
+            )
+            st.download_button(
+                "Template",
+                data=tpl_bytes,
+                file_name="CTR3_MRDL_Template.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                width="stretch",
+                help="Download pre-filled Excel input template",
+            )
+        with e3:
+            edited_xlsx = _get_cached_artifact(
+                "workbook_xlsx",
+                xlsx_key,
+                lambda: build_excel_workbook_bytes(
+                    snap_sheets,
+                    alterations=snap_alts,
+                    symbol_keys=snap_sym_keys,
+                ),
+            )
+            st.download_button(
+                "Save .xlsx",
+                data=edited_xlsx,
+                file_name="CTR_Edited_Workbook.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                width="stretch",
+                help="Export edited workbook back to Excel",
+            )
+        with e4:
+            if st.button("Reset", width="stretch", help="Reset to sample MRDL CTR-3 sheet"):
+                meta_s, df_s, alts_s = get_sample_mrdl_data()
+                _load_sheets_into_state([(meta_s, df_s)], alts_s, record_undo=True)
+                st.session_state["last_upload_sig"] = None
+                st.session_state["active_row_id"] = "ALL"
+                st.rerun()
+        with e5:
+            if HAS_EZDXF:
+                if lazy_dl:
+                    dxf_payload = lambda: generate_ctr_dxf_bytes(
+                        snap_sheets,
+                        snap_sym_keys,
+                        alterations=snap_alts,
+                        symbol_placement=snap_placement,
+                        group_style=snap_group_style,
+                        auto_match_keys=snap_custom_keys,
+                        symbol_scale=final_sym_scale,
+                        show_symbol_pin_nums=final_show_pins,
+                        symbol_adjustments=snap_adjs,
+                        sheet_ids=all_sheet_ids,
+                        vc_stamps=snap_vc_stamps,
+                    )
+                else:
+                    dxf_payload = _get_cached_artifact(
+                        "all_dxf",
+                        common_key,
+                        lambda: generate_ctr_dxf_bytes(
+                            snap_sheets,
+                            snap_sym_keys,
+                            alterations=snap_alts,
+                            symbol_placement=snap_placement,
+                            group_style=snap_group_style,
+                            auto_match_keys=snap_custom_keys,
+                            symbol_scale=final_sym_scale,
+                            show_symbol_pin_nums=final_show_pins,
+                            symbol_adjustments=snap_adjs,
+                            sheet_ids=all_sheet_ids,
+                            vc_stamps=snap_vc_stamps,
+                        ),
+                    )
+                st.download_button(
+                    "DXF",
+                    data=dxf_payload,
+                    file_name="CTR_Drawings_A3.dxf",
+                    mime="application/dxf",
+                    width="stretch",
+                    help="Export 1:1 mm AutoCAD / LibreCAD DXF",
+                )
+            else:
+                st.button("DXF", disabled=True, width="stretch")
+        with e6:
+            backend_dwg, dwg_info = detect_dwg_backend(snap_odafc)
+            if backend_dwg is not None:
+                if lazy_dl:
+                    st.download_button(
+                        "DWG",
+                        data=lambda: (
+                            generate_ctr_dwg_bytes(
+                                snap_sheets,
+                                snap_sym_keys,
+                                alterations=snap_alts,
+                                symbol_placement=snap_placement,
+                                dwg_version=snap_dwg_ver,
+                                custom_odafc_path=snap_odafc,
+                                group_style=snap_group_style,
+                                auto_match_keys=snap_custom_keys,
+                                symbol_scale=final_sym_scale,
+                                show_symbol_pin_nums=final_show_pins,
+                                symbol_adjustments=snap_adjs,
+                                sheet_ids=all_sheet_ids,
+                                vc_stamps=snap_vc_stamps,
+                            )[0]
+                            or b""
+                        ),
+                        file_name="CTR_Drawings_A3.dwg",
+                        mime="application/acad",
+                        width="stretch",
+                        help=f"Export binary DWG ({snap_dwg_ver}) via {dwg_info}",
+                    )
+                else:
+                    dwg_bytes, dwg_msg = _get_cached_artifact(
+                        "all_dwg",
+                        dwg_key,
+                        lambda: generate_ctr_dwg_bytes(
+                            snap_sheets,
+                            snap_sym_keys,
+                            alterations=snap_alts,
+                            symbol_placement=snap_placement,
+                            dwg_version=snap_dwg_ver,
+                            custom_odafc_path=snap_odafc,
+                            group_style=snap_group_style,
+                            auto_match_keys=snap_custom_keys,
+                            symbol_scale=final_sym_scale,
+                            show_symbol_pin_nums=final_show_pins,
+                            symbol_adjustments=snap_adjs,
+                            sheet_ids=all_sheet_ids,
+                            vc_stamps=snap_vc_stamps,
+                        ),
+                    )
+                    if dwg_bytes:
+                        st.download_button(
+                            "DWG",
+                            data=dwg_bytes,
+                            file_name="CTR_Drawings_A3.dwg",
+                            mime="application/acad",
+                            width="stretch",
+                            help=dwg_msg,
+                        )
+                    else:
+                        st.button("DWG", disabled=True, width="stretch", help=dwg_msg)
+            else:
+                st.button(
+                    "DWG",
+                    disabled=True,
+                    width="stretch",
+                    help="Add `ezdwg` to requirements.txt and redeploy to enable native binary .DWG export.",
+                )
+        with e7:
+            # Reuse the single-sheet preview PDF when workbook has 1 sheet (avoids duplicate render)
+            single_cache = st.session_state.get("_artifact_cache", {}).get("single_pdf")
+            if len(snap_sheets) == 1 and single_cache is not None and single_cache[1]:
+                expected_single_key = _sheets_fingerprint(
+                    [snap_sheets[0]],
+                    alterations=snap_alts,
+                    extra_parts=(
+                        _symbols_fingerprint(all_symbols),
+                        final_ink_mode,
+                        tuple(snap_custom_keys),
+                        snap_placement,
+                        snap_group_style,
+                        round(final_sym_scale, 3),
+                        final_show_pins,
+                        final_adj_fp,
+                        0,
+                        all_vc_fp[0],
+                    ),
+                )
+                if single_cache[0] == expected_single_key:
+                    pdf_all = single_cache[1]
+                else:
+                    pdf_all = _get_cached_artifact(
+                        "all_pdf",
+                        pdf_key,
+                        lambda: generate_ctr_pdf(
+                            snap_sheets,
+                            final_render_symbols,
+                            alterations=snap_alts,
+                            symbol_placement=snap_placement,
+                            group_style=snap_group_style,
+                            auto_match_keys=snap_custom_keys,
+                            symbol_scale=final_sym_scale,
+                            show_symbol_pin_nums=final_show_pins,
+                            symbol_adjustments=snap_adjs,
+                            sheet_ids=all_sheet_ids,
+                            vc_stamps=snap_vc_stamps,
+                        ),
+                    )
+            else:
+                pdf_all = _get_cached_artifact(
+                    "all_pdf",
+                    pdf_key,
+                    lambda: generate_ctr_pdf(
+                        snap_sheets,
+                        final_render_symbols,
+                        alterations=snap_alts,
+                        symbol_placement=snap_placement,
+                        group_style=snap_group_style,
+                        auto_match_keys=snap_custom_keys,
+                        symbol_scale=final_sym_scale,
+                        show_symbol_pin_nums=final_show_pins,
+                        symbol_adjustments=snap_adjs,
+                        sheet_ids=all_sheet_ids,
+                        vc_stamps=snap_vc_stamps,
+                    ),
+                )
+            st.download_button(
+                "Export A3 PDF",
+                data=pdf_all,
+                file_name="CTR_Drawings_A3.pdf",
+                mime="application/pdf",
+                type="primary",
+                width="stretch",
+                help="Download print-ready multi-sheet A3 Landscape PDF",
+            )
+
+
+if __name__ == "__main__":
+    main()
