@@ -2467,6 +2467,9 @@ def vc_load_registry(force_refresh: bool = False, station: str = "", full: bool 
                         "folder_url": info.get("station_folder_url", ""),
                     }
 
+        if isinstance(res.get("pending_queue"), list):
+            st.session_state["_vc_pending_queue"] = list(res["pending_queue"])
+
         st.session_state["_vc_registry_cache"] = reg
         st.session_state["_vc_registry_err"] = ""
         return reg, ""
@@ -2529,6 +2532,8 @@ def vc_save_registry(
                     "sheet_url": res.get("station_sheet_url", ""),
                     "folder_url": res.get("station_folder_url", ""),
                 }
+            if isinstance(res.get("pending_queue"), list):
+                st.session_state["_vc_pending_queue"] = list(res["pending_queue"])
             return True, f"Synced `{stn_slug}_CTR_Register` & `Division_Dashboard` in Google Sheets."
 
         res, err = _gas_post("save_registry", {"registry": registry}, timeout=45)
@@ -2540,6 +2545,8 @@ def vc_save_registry(
             meta_g = dict(st.session_state.get("_gas_last_meta") or {})
             meta_g["sheet_url"] = res["sheet_url"]
             st.session_state["_gas_last_meta"] = meta_g
+        if isinstance(res.get("pending_queue"), list):
+            st.session_state["_vc_pending_queue"] = list(res["pending_queue"])
         return True, "Synced Station Register & Division Dashboard in Google Sheets."
 
     raw = json.dumps(registry, indent=2, ensure_ascii=False).encode("utf-8")
@@ -3688,6 +3695,131 @@ def _vc_fetch_revision_pdf_cached(rev_rec: Optional[Dict], prefer: str = "signed
             pdf_cache.pop(next(iter(pdf_cache)))
         pdf_cache[ck] = (data, fname)
     return data, fname, err
+
+
+def vc_get_division_pending_queue(registry: Optional[Dict] = None) -> List[Dict]:
+    """Return division-wide pending 3-level workflow items across ALL stations (Apps Script + local/GitHub)."""
+    by_dkey: Dict[str, Dict] = {}
+
+    # 1. Start from Apps Script O(1) division_index.json pending_queue (covers all 100+ stations)
+    if _gas_is_configured():
+        for item in (st.session_state.get("_vc_pending_queue") or []):
+            if not isinstance(item, dict):
+                continue
+            dk = str(item.get("dkey", "")).strip().upper()
+            st_u = str(item.get("stage", "")).strip().upper()
+            if dk and st_u in ("PENDING_ASTE", "PENDING_APPROVAL", "RETURNED"):
+                rec = dict(item)
+                rec["dkey"] = dk
+                rec["stage"] = st_u
+                rec["station_slug"] = str(rec.get("station_slug") or _vc_safe_slug(rec.get("station", "GENERAL"))).upper()
+                by_dkey[dk] = rec
+
+    # 2. Merge live drawings from loaded registry (authoritative for loaded stations & local/GitHub mode)
+    drawings = (registry or {}).get("drawings") or {}
+    for dk_raw, en in drawings.items():
+        if not isinstance(en, dict):
+            continue
+        dk = str(dk_raw).strip().upper()
+        pw = en.get("pending_workflow")
+        if isinstance(pw, dict) and str(pw.get("stage", "")).upper() in ("PENDING_ASTE", "PENDING_APPROVAL", "RETURNED"):
+            stn_val = str(en.get("station", "") or "GENERAL").strip()
+            by_dkey[dk] = {
+                "dkey": dk,
+                "station": stn_val,
+                "station_slug": _vc_safe_slug(stn_val).upper(),
+                "location": str(en.get("location", "") or "").strip(),
+                "sheet": str(en.get("sheet", "") or "").strip(),
+                "drg_no": str(en.get("drg_no", "") or "").strip(),
+                "heading": str(en.get("heading", "") or "").strip(),
+                "stage": str(pw.get("stage", "")).upper(),
+                "target_rev": str(pw.get("target_rev", "") or "").strip(),
+                "draft_short_hash": str(pw.get("draft_short_hash", "") or "").strip().upper(),
+                "sse_checked_by": str(pw.get("sse_checked_by", "") or "").strip(),
+                "sse_checked_at": str(pw.get("sse_checked_at", "") or "").strip(),
+                "aste_verified_by": str(pw.get("aste_verified_by", "") or "").strip(),
+                "aste_verified_at": str(pw.get("aste_verified_at", "") or "").strip(),
+                "particulars": str(pw.get("particulars", "") or "").strip(),
+                "return_remarks": str(pw.get("return_remarks", "") or "").strip(),
+                "returned_by": str(pw.get("returned_by", "") or "").strip(),
+                "returned_role": str(pw.get("returned_role", "") or "").strip(),
+                "snapshot_path": str(pw.get("snapshot_path", "") or "").strip(),
+                "snapshot_file_id": str(pw.get("snapshot_file_id", "") or "").strip(),
+            }
+        elif dk in by_dkey:
+            # Drawing is loaded in current station shard and no longer has a pending workflow (e.g. just approved)
+            by_dkey.pop(dk, None)
+
+    items = list(by_dkey.values())
+    items.sort(key=lambda x: (str(x.get("station", "")).upper(), str(x.get("location", "")).upper(), str(x.get("sheet", "")).upper()))
+    return items
+
+
+def _vc_apply_render_settings_to_session(sheet_idx: int, render_settings: Optional[Dict]) -> None:
+    """Apply saved snapshot render settings (scale, placement, group style, pin # toggle, per-symbol dx/dy/scale)."""
+    if not isinstance(render_settings, dict):
+        return
+    if render_settings.get("symbol_placement") in ("replace", "above"):
+        st.session_state["symbol_placement"] = str(render_settings["symbol_placement"])
+    if render_settings.get("group_style") in ("detached_bracket", "horizontal_bar"):
+        st.session_state["group_style"] = str(render_settings["group_style"])
+    if render_settings.get("symbol_scale") is not None:
+        try:
+            sc_val = float(render_settings["symbol_scale"])
+            st.session_state["symbol_scale"] = max(0.50, min(2.50, round(sc_val, 2)))
+        except Exception:
+            pass
+    if "show_symbol_pin_nums" in render_settings:
+        st.session_state["show_symbol_pin_nums"] = bool(render_settings["show_symbol_pin_nums"])
+
+    # Replace per-symbol adjustments ONLY for this sheet_idx so other sheets in the booklet stay intact
+    adjs = dict(st.session_state.get("symbol_adjustments") or {})
+    for k in list(adjs.keys()):
+        if isinstance(k, tuple) and len(k) == 4 and int(k[0]) == int(sheet_idx):
+            adjs.pop(k, None)
+
+    saved_adjs = render_settings.get("symbol_adjustments") or {}
+    if isinstance(saved_adjs, dict):
+        for sk, sv in saved_adjs.items():
+            parts = str(sk).split("|")
+            if len(parts) == 3 and isinstance(sv, dict):
+                try:
+                    adjs[(int(sheet_idx), str(parts[0]).strip(), int(parts[1]), int(parts[2]))] = {
+                        "scale": float(sv.get("scale", st.session_state.get("symbol_scale", 1.35))),
+                        "dx": float(sv.get("dx", 0.0)),
+                        "dy": float(sv.get("dy", 0.0)),
+                        "func_dy": float(sv.get("func_dy", 0.0)),
+                    }
+                except Exception:
+                    pass
+    st.session_state["symbol_adjustments"] = adjs
+
+
+def _vc_restore_snapshot_into_workbench(sheet_idx: int, snap_data: Dict) -> Dict[str, str]:
+    """Restore a revision or pending snapshot (meta, rows, alterations, and exact symbol tuning) into workbench."""
+    _push_global_undo()
+    snap_meta = dict(DEFAULT_META)
+    snap_meta.update(snap_data.get("meta") or {})
+    snap_df = normalize_editor_df(pd.DataFrame(snap_data.get("rows", []), columns=TERMINAL_COLUMNS))
+    restored_alts = normalize_alterations_df(snap_data.get("alterations", []))
+
+    _vc_apply_render_settings_to_session(sheet_idx, snap_data.get("render_settings"))
+
+    st.session_state["base_sheets"][sheet_idx] = (dict(snap_meta), snap_df.copy())
+    st.session_state["sheets"][sheet_idx] = (dict(snap_meta), snap_df.copy())
+    st.session_state["base_alterations"] = restored_alts.copy()
+    st.session_state["alterations"] = restored_alts.copy()
+    st.session_state["active_row_id"] = "ALL"
+    st.session_state["prev_row_filter"] = "ALL"
+    st.session_state["data_version"] = int(st.session_state.get("data_version", 0)) + 1
+    st.session_state["undo_version"] = int(st.session_state.get("undo_version", 0)) + 1
+    _refresh_undo_checkpoint()
+
+    # Pre-warm target station's registry shard so Tab 04 immediately displays its Level 2/3 workflow state
+    target_stn = str(snap_meta.get("STATION", "")).strip()
+    if target_stn:
+        vc_load_registry(force_refresh=False, station=target_stn)
+    return snap_meta
 
 
 def vc_parse_verify_string(raw_text: str) -> Dict[str, str]:
@@ -9633,56 +9765,67 @@ def main():
             active_pw = (d_entry_cur or {}).get("pending_workflow") if isinstance((d_entry_cur or {}).get("pending_workflow"), dict) else None
             active_pw_stage = str((active_pw or {}).get("stage", "")).upper()
 
-            # Compact Pending Queue for ASTE / Approving Officer across this station
-            cur_stn_u = _vc_safe_slug(live_meta_vc.get("STATION", "")).upper()
-            stn_pending_items = []
-            for dk_q, en_q in sorted((vc_registry.get("drawings") or {}).items()):
-                if _vc_safe_slug((en_q or {}).get("station", "")).upper() != cur_stn_u:
-                    continue
-                pw_q = (en_q or {}).get("pending_workflow")
-                if isinstance(pw_q, dict) and str(pw_q.get("stage", "")).upper() in ("PENDING_ASTE", "PENDING_APPROVAL", "RETURNED"):
-                    stn_pending_items.append((dk_q, en_q, pw_q))
-
-            if stn_pending_items:
-                with st.expander(f"Pending 3-Level Approvals Queue — {cur_stn_u} ({len(stn_pending_items)})", expanded=True):
-                    q_rows = [
-                        {
-                            "Drawing": f"{en_q.get('location', '')} / SH-{en_q.get('sheet', '')}",
-                            "Target Rev": pw_q.get("target_rev", ""),
-                            "Stage": pw_q.get("stage", ""),
-                            "SSE Checked": pw_q.get("sse_checked_by", "—"),
-                            "ASTE Verified": pw_q.get("aste_verified_by", "—") or "—",
-                            "Hash": pw_q.get("draft_short_hash", ""),
-                            "Particulars / Remarks": pw_q.get("return_remarks") if pw_q.get("stage") == "RETURNED" else pw_q.get("particulars", ""),
-                        }
-                        for _, en_q, pw_q in stn_pending_items
-                    ]
-                    st.dataframe(pd.DataFrame(q_rows), hide_index=True, width="stretch", height=min(190, 42 + 35 * len(q_rows)))
-                    ql1, ql2 = st.columns([2.2, 1.0], vertical_alignment="bottom")
-                    q_keys = [dk_q for dk_q, _, _ in stn_pending_items]
-                    q_map = {dk_q: (en_q, pw_q) for dk_q, en_q, pw_q in stn_pending_items}
-                    pick_q = ql1.selectbox(
-                        "Inspect Pending Sheet in Workbench",
-                        options=q_keys,
-                        format_func=lambda k: f"{q_map[k][0].get('location', '')} / SH-{q_map[k][0].get('sheet', '')} · {q_map[k][1].get('target_rev', '')} [{q_map[k][1].get('stage', '')}]",
-                        key="vc_queue_pick",
+            # Division-wide Pending 3-Level Approvals Queue (all stations, with Station & Stage filters)
+            all_pending_items = vc_get_division_pending_queue(vc_registry)
+            if all_pending_items:
+                with st.expander(f"Pending 3-Level Approvals Queue — All Stations ({len(all_pending_items)})", expanded=True):
+                    avail_q_stns = sorted({str(it.get("station", "") or it.get("station_slug", "")).strip() for it in all_pending_items if str(it.get("station", "") or it.get("station_slug", "")).strip()})
+                    qf1, qf2 = st.columns([1.2, 1.2])
+                    pick_q_stn = qf1.selectbox(
+                        "Filter Station",
+                        options=["All Stations"] + avail_q_stns,
+                        index=0,
+                        key="vc_queue_filter_stn",
                     )
-                    if ql2.button("Load Pending Sheet", width="stretch", key="vc_btn_load_pending_q"):
-                        _, pw_load = q_map[pick_q]
-                        snap_p, err_p = vc_load_snapshot(pw_load.get("snapshot_path", ""), pw_load.get("snapshot_file_id", ""))
-                        if snap_p:
-                            snap_meta = dict(DEFAULT_META)
-                            snap_meta.update(snap_p.get("meta") or {})
-                            snap_df = normalize_editor_df(pd.DataFrame(snap_p.get("rows", []), columns=TERMINAL_COLUMNS))
-                            _commit_df_mutation(selected_idx, snap_meta, snap_df)
-                            restored_alts = normalize_alterations_df(snap_p.get("alterations", []))
-                            st.session_state["base_alterations"] = restored_alts.copy()
-                            st.session_state["alterations"] = restored_alts.copy()
-                            _refresh_undo_checkpoint()
-                            st.toast(f"Loaded pending {pw_load.get('target_rev', '')} sheet into workbench.", icon="📂")
-                            st.rerun()
-                        else:
-                            st.error(err_p or "Could not load pending snapshot.")
+                    pick_q_stg = qf2.selectbox(
+                        "Filter Stage",
+                        options=["All Stages", "PENDING_ASTE", "PENDING_APPROVAL", "RETURNED"],
+                        index=0,
+                        key="vc_queue_filter_stage",
+                    )
+                    filtered_pending = [
+                        it for it in all_pending_items
+                        if (pick_q_stn == "All Stations" or str(it.get("station", "") or it.get("station_slug", "")).strip() == pick_q_stn)
+                        and (pick_q_stg == "All Stages" or str(it.get("stage", "")).upper() == pick_q_stg)
+                    ]
+                    if not filtered_pending:
+                        st.caption("No pending drawings match the selected filters.")
+                    else:
+                        q_rows = [
+                            {
+                                "Station": it.get("station", ""),
+                                "Drawing": f"{it.get('location', '')} / SH-{it.get('sheet', '')}",
+                                "Target Rev": it.get("target_rev", ""),
+                                "Stage": it.get("stage", ""),
+                                "SSE Checked": it.get("sse_checked_by", "—") or "—",
+                                "ASTE Verified": it.get("aste_verified_by", "—") or "—",
+                                "Hash": it.get("draft_short_hash", ""),
+                                "Particulars / Remarks": it.get("return_remarks") if it.get("stage") == "RETURNED" else it.get("particulars", ""),
+                            }
+                            for it in filtered_pending
+                        ]
+                        st.dataframe(pd.DataFrame(q_rows), hide_index=True, width="stretch", height=min(200, 42 + 35 * len(q_rows)))
+                        ql1, ql2 = st.columns([2.3, 1.0], vertical_alignment="bottom")
+                        q_keys = [it["dkey"] for it in filtered_pending]
+                        q_map = {it["dkey"]: it for it in filtered_pending}
+                        pick_q = ql1.selectbox(
+                            "Load Pending Sheet into Workbench (Restores Exact Layout & Symbol Tuning)",
+                            options=q_keys,
+                            format_func=lambda k: f"{q_map[k].get('station', '')} / {q_map[k].get('location', '')} / SH-{q_map[k].get('sheet', '')} · {q_map[k].get('target_rev', '')} [{q_map[k].get('stage', '')}]",
+                            key="vc_queue_pick",
+                        )
+                        if ql2.button("Load Pending Sheet", type="primary", width="stretch", key="vc_btn_load_pending_q"):
+                            item_load = q_map[pick_q]
+                            snap_p, err_p = vc_load_snapshot(item_load.get("snapshot_path", ""), item_load.get("snapshot_file_id", ""))
+                            if snap_p:
+                                restored_meta = _vc_restore_snapshot_into_workbench(selected_idx, snap_p)
+                                st.toast(
+                                    f"Loaded {restored_meta.get('STATION', '')} / SH-{restored_meta.get('SHEET', '')} ({item_load.get('target_rev', '')}) with exact symbol tuning.",
+                                    icon="📂",
+                                )
+                                st.rerun()
+                            else:
+                                st.error(err_p or "Could not load pending snapshot.")
 
             vcol1, vcol2 = st.columns([1.15, 1.15], gap="medium")
 
@@ -9862,11 +10005,13 @@ def main():
                             if ok_p:
                                 if app_payload:
                                     _push_global_undo()
+                                    _vc_apply_render_settings_to_session(selected_idx, app_payload.get("render_settings"))
                                     _commit_df_mutation(selected_idx, app_payload["meta"], app_payload["df"], record_undo=False)
                                     alt_df_new = normalize_alterations_df(app_payload["alterations"])
                                     st.session_state["base_alterations"] = alt_df_new.copy()
                                     st.session_state["alterations"] = alt_df_new.copy()
                                     st.session_state["data_version"] += 1
+                                    st.session_state["undo_version"] = int(st.session_state.get("undo_version", 0)) + 1
                                     _refresh_undo_checkpoint()
                                 st.success(msg_p)
                                 st.toast(f"Published {new_rec['rev']} ({new_rec['short_hash']})", icon="✅")
@@ -10018,18 +10163,11 @@ def main():
                         sel_rec = rev_by_code[picked_hist_rev]
 
                         with ac2:
-                            if st.button("Load Snapshot", width="stretch", key="vc_btn_load_snap", help="Restore this revision's exact terminal schedule into the workbench"):
+                            if st.button("Load Snapshot", width="stretch", key="vc_btn_load_snap", help="Restore this revision's exact terminal schedule & symbol tuning into the workbench"):
                                 snap_data, s_err = vc_load_snapshot(sel_rec.get("snapshot_path", ""), sel_rec.get("snapshot_file_id", ""))
                                 if snap_data:
-                                    snap_meta = dict(DEFAULT_META)
-                                    snap_meta.update(snap_data.get("meta", {}))
-                                    snap_df = normalize_editor_df(pd.DataFrame(snap_data.get("rows", []), columns=TERMINAL_COLUMNS))
-                                    _commit_df_mutation(selected_idx, snap_meta, snap_df)
-                                    restored_alts = normalize_alterations_df(snap_data.get("alterations", []))
-                                    st.session_state["base_alterations"] = restored_alts.copy()
-                                    st.session_state["alterations"] = restored_alts.copy()
-                                    _refresh_undo_checkpoint()
-                                    st.toast(f"Loaded snapshot {picked_hist_rev} into workbench.", icon="📂")
+                                    _vc_restore_snapshot_into_workbench(selected_idx, snap_data)
+                                    st.toast(f"Loaded snapshot {picked_hist_rev} (with exact symbol tuning) into workbench.", icon="📂")
                                     st.rerun()
                                 else:
                                     st.error(s_err)
