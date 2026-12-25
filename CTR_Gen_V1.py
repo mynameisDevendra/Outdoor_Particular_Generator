@@ -2028,9 +2028,9 @@ def _gdrive_drawing_folder_parts(meta: Dict[str, str]) -> List[str]:
     _, _, _, root_name = _gdrive_config()
     rly = _vc_safe_slug(meta.get("RAILWAY", "RLY"))
     div = _vc_safe_slug(meta.get("DIVISION", "DIV"))
-    stn = _vc_safe_slug(meta.get("STATION", "STATION"))
-    drg = _vc_safe_slug(meta.get("DRG_NO", "NO_DRG"))
-    return [root_name, f"{rly}_{div}", stn, drg]
+    stn = _vc_safe_slug(meta.get("STATION", "GENERAL")).upper()
+    loc = _vc_safe_slug(meta.get("LOCATION", "GENERAL")).upper()
+    return [root_name, f"{rly}_{div}", stn, loc]
 
 
 def _vc_fetch_revision_pdf(rev_rec: Optional[Dict], prefer: str = "signed") -> Tuple[Optional[bytes], str, str]:
@@ -2101,14 +2101,36 @@ def _vc_safe_slug(val: str) -> str:
     return cleaned or "UNTITLED"
 
 
-def _vc_drawing_key(drg_no: str, sheet_no: str) -> str:
+def _vc_drawing_key(station: str, location: str, sheet_no: str) -> str:
+    st = _vc_safe_slug(station or "GENERAL").upper()
+    lc = _vc_safe_slug(location or "GENERAL").upper()
+    sh = str(sheet_no or "").strip().upper() or "001"
+    return f"{st}::{lc}::SH{sh}"
+
+
+def _vc_legacy_drawing_key(drg_no: str, sheet_no: str) -> str:
     d = str(drg_no or "").strip().upper() or "NO_DRG"
     s = str(sheet_no or "").strip().upper() or "001"
     return f"{d}::SH{s}"
 
 
 def _vc_drawing_key_from_meta(meta: Dict[str, str]) -> str:
-    return _vc_drawing_key(meta.get("DRG_NO", ""), meta.get("SHEET", ""))
+    return _vc_drawing_key(
+        meta.get("STATION", ""),
+        meta.get("LOCATION", ""),
+        meta.get("SHEET", ""),
+    )
+
+
+def _vc_display_sheet_id(station: str, location: str, sheet_no: str, drg_no: str = "") -> str:
+    st = str(station or "").strip() or "GENERAL"
+    lc = str(location or "").strip() or "GENERAL"
+    sh = str(sheet_no or "").strip() or "001"
+    base = f"{st} / {lc} / SH-{sh}"
+    d_clean = str(drg_no or "").strip()
+    if d_clean and d_clean.upper() != "NO_DRG":
+        return f"{base} ({d_clean})"
+    return base
 
 
 def compute_sheet_content_hash(
@@ -2357,7 +2379,7 @@ def vc_load_registry(force_refresh: bool = False, station: str = "", full: bool 
     cache = st.session_state.get("_vc_registry_cache")
     loaded_stns = st.session_state.setdefault("_vc_loaded_stations", set())
     stn_clean = str(station or "").strip()
-    stn_slug = _vc_safe_slug(stn_clean) if stn_clean else ""
+    stn_slug = _vc_safe_slug(stn_clean).upper() if stn_clean else ""
 
     if _gas_is_configured():
         if not force_refresh and cache is not None:
@@ -2393,7 +2415,7 @@ def vc_load_registry(force_refresh: bool = False, station: str = "", full: bool 
             reg["drawings"] = dict(reg.get("drawings") or {})
             # Replace cached entries for this station with fresh shard entries
             for old_k, old_v in list(reg["drawings"].items()):
-                if _vc_safe_slug((old_v or {}).get("station", "")) == stn_slug:
+                if _vc_safe_slug((old_v or {}).get("station", "")).upper() == stn_slug:
                     reg["drawings"].pop(old_k, None)
             reg["drawings"].update(fetched.get("drawings") or {})
             if fetched.get("updated_at"):
@@ -2471,7 +2493,7 @@ def vc_save_registry(
                 return False, err or "Apps Script failed to save station drawing."
             st.session_state["_vc_registry_cache"] = registry
             st.session_state["_vc_registry_err"] = ""
-            stn_slug = str(res.get("station_slug") or _vc_safe_slug(changed_entry.get("station", "GENERAL")))
+            stn_slug = str(res.get("station_slug") or _vc_safe_slug(changed_entry.get("station", "GENERAL"))).upper()
             st.session_state.setdefault("_vc_loaded_stations", set()).add(stn_slug)
             meta_g = dict(st.session_state.get("_gas_last_meta") or {})
             if res.get("sheet_url"):
@@ -2543,11 +2565,19 @@ def vc_get_sheet_stamp(
         symbol_adjustments=symbol_adjustments,
         sheet_id=sheet_id,
     )
-    drg_no = str(meta.get("DRG_NO", "")).strip() or "NO_DRG"
+    stn_name = str(meta.get("STATION", "")).strip() or "GENERAL"
+    loc_name = str(meta.get("LOCATION", "")).strip() or "GENERAL"
+    drg_no = str(meta.get("DRG_NO", "")).strip()
     sh_no = str(meta.get("SHEET", "")).strip() or "001"
-    dkey = _vc_drawing_key(drg_no, sh_no)
+    dkey = _vc_drawing_key(stn_name, loc_name, sh_no)
 
-    entry = (registry.get("drawings") or {}).get(dkey)
+    drawings_map = registry.get("drawings") or {}
+    entry = drawings_map.get(dkey)
+    if entry is None and drg_no:
+        leg_k = _vc_legacy_drawing_key(drg_no, sh_no)
+        cand = drawings_map.get(leg_k)
+        if cand and _vc_safe_slug(cand.get("station", "")).upper() == _vc_safe_slug(stn_name).upper():
+            entry = cand
     revs = (entry or {}).get("revisions", [])
     latest_approved = None
     for r in reversed(revs):
@@ -2583,21 +2613,27 @@ def vc_get_sheet_stamp(
     _, _, _, public_url = _vc_github_config()
     if public_url:
         q = urllib.parse.urlencode({
-            "verify": drg_no,
+            "verify": dkey,
+            "stn": stn_name,
+            "loc": loc_name,
             "sh": sh_no,
+            "drg": drg_no,
             "rev": rev_label,
             "hash": short_hash,
         })
         qr_payload = f"{public_url}/?{q}"
     else:
-        qr_payload = f"CTR_VERIFY|DRG={drg_no}|SH={sh_no}|REV={rev_label}|HASH={short_hash}|STATUS={status}"
+        qr_payload = f"CTR_VERIFY|ID={dkey}|STN={stn_name}|LOC={loc_name}|SH={sh_no}|DRG={drg_no}|REV={rev_label}|HASH={short_hash}|STATUS={status}"
 
-    verify_tag = f"CTR_VERIFY|DRG={drg_no}|SH={sh_no}|REV={rev_label}|HASH={short_hash}|STATUS={status}"
+    verify_tag = f"CTR_VERIFY|ID={dkey}|STN={stn_name}|LOC={loc_name}|SH={sh_no}|DRG={drg_no}|REV={rev_label}|HASH={short_hash}|STATUS={status}"
 
     return {
         "drg_key": dkey,
+        "station": stn_name,
+        "location": loc_name,
         "drg_no": drg_no,
         "sheet": sh_no,
+        "display_id": _vc_display_sheet_id(stn_name, loc_name, sh_no, drg_no),
         "status": status,
         "rev": rev_label,
         "latest_rev": str(latest_approved.get("rev", "")) if latest_approved else "",
@@ -2639,14 +2675,20 @@ def vc_publish_revision(
     if not hmac.compare_digest(str(entered_pin or "").strip(), str(expected_pin)):
         return False, "Invalid Publisher PIN.", None, alterations
 
-    reg, err = vc_load_registry(force_refresh=True, station=str(meta.get("STATION", "")).strip())
+    stn_name = str(meta.get("STATION", "")).strip()
+    loc_name = str(meta.get("LOCATION", "")).strip()
+    sh_no = str(meta.get("SHEET", "")).strip() or "001"
+    drg_no = str(meta.get("DRG_NO", "")).strip()
+    if not stn_name or not loc_name:
+        return False, "Please fill both **Station Name** and **Rack / Location ID** in Tab 02 before publishing.", None, alterations
+
+    reg, err = vc_load_registry(force_refresh=True, station=stn_name)
     if err and (_gas_is_configured() or _vc_is_github_configured()):
         return False, f"Could not reach central registry before publishing: {err}", None, alterations
 
-    drg_no = str(meta.get("DRG_NO", "")).strip() or "NO_DRG"
-    sh_no = str(meta.get("SHEET", "")).strip() or "001"
-    stn_slug = _vc_safe_slug(meta.get("STATION", "GENERAL"))
-    dkey = _vc_drawing_key(drg_no, sh_no)
+    stn_slug = _vc_safe_slug(stn_name).upper()
+    loc_slug = _vc_safe_slug(loc_name).upper()
+    dkey = _vc_drawing_key(stn_name, loc_name, sh_no)
     drawings = reg.setdefault("drawings", {})
     d_entry = drawings.setdefault(
         dkey,
@@ -2655,8 +2697,8 @@ def vc_publish_revision(
             "sheet": sh_no,
             "railway": str(meta.get("RAILWAY", "E.Co.R.")).strip(),
             "division": str(meta.get("DIVISION", "DIV-KUR")).strip(),
-            "station": str(meta.get("STATION", "")).strip(),
-            "location": str(meta.get("LOCATION", "")).strip(),
+            "station": stn_name,
+            "location": loc_name,
             "heading": str(meta.get("HEADING", "")).strip(),
             "latest_rev": "",
             "revisions": [],
@@ -2696,7 +2738,7 @@ def vc_publish_revision(
         if str(r.get("status", "")).upper() == "APPROVED" and str(r.get("full_hash", "")).upper() == full_hash:
             return False, f"This exact drawing content is already published as latest approved revision {r.get('rev')} ({short_hash}).", None, alterations
 
-    slug = f"{_vc_safe_slug(drg_no)}_SH{_vc_safe_slug(sh_no)}_{next_rev}"
+    slug = f"{stn_slug}_{loc_slug}_SH{_vc_safe_slug(sh_no)}_{next_rev}"
     snap_rel = f"registry/snapshots/{stn_slug}/{slug}.json"
     approved_pdf_name = f"{slug}_APPROVED.pdf"
     signed_pdf_name = f"{slug}_SIGNED.pdf"
@@ -2714,12 +2756,22 @@ def vc_publish_revision(
     if archive_approved_pdf and not signed_pdf_bytes:
         _, _, _, public_url = _vc_github_config()
         if public_url:
-            q_qr = urllib.parse.urlencode({"verify": drg_no, "sh": sh_no, "rev": next_rev, "hash": short_hash})
+            q_qr = urllib.parse.urlencode({
+                "verify": dkey,
+                "stn": stn_name,
+                "loc": loc_name,
+                "sh": sh_no,
+                "drg": drg_no,
+                "rev": next_rev,
+                "hash": short_hash,
+            })
             qr_payload = f"{public_url}/?{q_qr}"
         else:
-            qr_payload = f"CTR_VERIFY|DRG={drg_no}|SH={sh_no}|REV={next_rev}|HASH={short_hash}|STATUS=APPROVED"
+            qr_payload = f"CTR_VERIFY|ID={dkey}|STN={stn_name}|LOC={loc_name}|SH={sh_no}|DRG={drg_no}|REV={next_rev}|HASH={short_hash}|STATUS=APPROVED"
         approved_stamp = {
             "drg_key": dkey,
+            "station": stn_name,
+            "location": loc_name,
             "drg_no": drg_no,
             "sheet": sh_no,
             "status": "APPROVED",
@@ -2730,7 +2782,7 @@ def vc_publish_revision(
             "approved_by": pub_clean,
             "signature_mode": signature_mode,
             "qr_payload": qr_payload,
-            "verify_tag": f"CTR_VERIFY|DRG={drg_no}|SH={sh_no}|REV={next_rev}|HASH={short_hash}|STATUS=APPROVED",
+            "verify_tag": f"CTR_VERIFY|ID={dkey}|STN={stn_name}|LOC={loc_name}|SH={sh_no}|DRG={drg_no}|REV={next_rev}|HASH={short_hash}|STATUS=APPROVED",
             "show_stamp": True,
             "show_draft_watermark": False,
         }
@@ -2914,7 +2966,7 @@ def vc_publish_revision(
         except Exception:
             pass
 
-    return True, f"Published **{drg_no} / SH-{sh_no} · {next_rev}** (`{short_hash}`). {msg_reg}{drive_note}", new_rec, final_alts
+    return True, f"Published **{_vc_display_sheet_id(stn_name, loc_name, sh_no, drg_no)} · {next_rev}** (`{short_hash}`). {msg_reg}{drive_note}", new_rec, final_alts
 
 
 def vc_attach_signed_pdf(
@@ -2925,6 +2977,8 @@ def vc_attach_signed_pdf(
     signed_pdf_bytes: bytes,
     signature_mode: str,
     meta: Optional[Dict[str, str]] = None,
+    station: str = "",
+    location: str = "",
 ) -> Tuple[bool, str]:
     """Attach a DSC-signed or wet-signed scanned PDF to an already-approved revision without changing its REV/hash."""
     expected_pin, _ = _vc_publisher_pin()
@@ -2933,16 +2987,22 @@ def vc_attach_signed_pdf(
     if not signed_pdf_bytes:
         return False, "No PDF file provided."
 
-    stn_hint = str((meta or {}).get("STATION", "")).strip()
-    reg, err = vc_load_registry(force_refresh=True, station=stn_hint)
+    stn_name = str(station or (meta or {}).get("STATION", "")).strip() or "GENERAL"
+    loc_name = str(location or (meta or {}).get("LOCATION", "")).strip() or "GENERAL"
+    reg, err = vc_load_registry(force_refresh=True, station=stn_name)
     if err and (_gas_is_configured() or _vc_is_github_configured()):
         return False, f"Could not load central registry: {err}"
 
-    dkey = _vc_drawing_key(drg_no, sheet_no)
+    dkey = _vc_drawing_key(stn_name, loc_name, sheet_no)
     d_entry = (reg.get("drawings") or {}).get(dkey)
     if not d_entry and _gas_is_configured():
-        l_res, _ = _gas_post("lookup_drawing", {"dkey": dkey, "drg_no": drg_no, "sheet_no": sheet_no}, timeout=25)
+        l_res, _ = _gas_post(
+            "lookup_drawing",
+            {"dkey": dkey, "station": stn_name, "location": loc_name, "sheet_no": sheet_no, "drg_no": drg_no},
+            timeout=25,
+        )
         if l_res and l_res.get("found") and isinstance(l_res.get("entry"), dict):
+            dkey = str(l_res.get("dkey") or dkey)
             d_entry = l_res["entry"]
             reg.setdefault("drawings", {})[dkey] = d_entry
     if not d_entry:
@@ -2959,11 +3019,13 @@ def vc_attach_signed_pdf(
     folder_meta = dict(meta or {})
     folder_meta.setdefault("RAILWAY", d_entry.get("railway", "E.Co.R."))
     folder_meta.setdefault("DIVISION", d_entry.get("division", "DIV-KUR"))
-    folder_meta.setdefault("STATION", d_entry.get("station", "GENERAL"))
-    folder_meta.setdefault("DRG_NO", drg_no)
+    folder_meta["STATION"] = d_entry.get("station", stn_name) or stn_name
+    folder_meta["LOCATION"] = d_entry.get("location", loc_name) or loc_name
+    folder_meta.setdefault("DRG_NO", d_entry.get("drg_no", drg_no))
 
-    stn_slug = _vc_safe_slug(folder_meta.get("STATION", "GENERAL"))
-    slug = f"{_vc_safe_slug(drg_no)}_SH{_vc_safe_slug(sheet_no)}_{target_rev['rev']}"
+    stn_slug = _vc_safe_slug(folder_meta.get("STATION", "GENERAL")).upper()
+    loc_slug = _vc_safe_slug(folder_meta.get("LOCATION", "GENERAL")).upper()
+    slug = f"{stn_slug}_{loc_slug}_SH{_vc_safe_slug(sheet_no)}_{target_rev['rev']}"
     signed_pdf_name = f"{slug}_SIGNED.pdf"
     old_approved_id = str(target_rev.get("drive_approved_file_id", "")).strip()
     old_approved_name = str(target_rev.get("approved_pdf_name", "")).strip()
@@ -3056,7 +3118,7 @@ def vc_attach_signed_pdf(
             pass
 
     trash_note = " Unsigned copy moved to Trash." if replaced_unsigned else ""
-    return True, f"Archived signed PDF to **{dest_lbl}** for **{drg_no} / SH-{sheet_no} · {target_rev['rev']}** (hash `{target_rev.get('short_hash', '')}` unchanged).{trash_note}"
+    return True, f"Archived signed PDF to **{dest_lbl}** for **{_vc_display_sheet_id(folder_meta['STATION'], folder_meta['LOCATION'], sheet_no, folder_meta.get('DRG_NO', ''))} · {target_rev['rev']}** (hash `{target_rev.get('short_hash', '')}` unchanged).{trash_note}"
 
 
 def vc_load_snapshot(snapshot_path: str, snapshot_file_id: str = "") -> Tuple[Optional[Dict], str]:
@@ -3075,14 +3137,24 @@ def vc_load_snapshot(snapshot_path: str, snapshot_file_id: str = "") -> Tuple[Op
 
 
 def vc_parse_verify_string(raw_text: str) -> Dict[str, str]:
-    """Parse a scanned QR URL, CTR_VERIFY|... tag, or compact 'R01-8F3A2C91' code."""
+    """Parse a scanned QR URL, CTR_VERIFY|... tag, or compact 'R01-8F3A2C91' code (V3 + legacy V1/V2)."""
     txt = str(raw_text or "").strip()
-    out = {"DRG": "", "SH": "", "REV": "", "HASH": ""}
+    out = {"ID": "", "STN": "", "LOC": "", "DRG": "", "SH": "", "REV": "", "HASH": ""}
     if not txt:
         return out
     if "?" in txt and "verify=" in txt:
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(txt).query)
-        out["DRG"] = (qs.get("verify", [""])[0] or "").strip()
+        ver_val = (qs.get("verify", [""])[0] or "").strip()
+        stn_val = (qs.get("stn", [""])[0] or "").strip()
+        loc_val = (qs.get("loc", [""])[0] or "").strip()
+        drg_val = (qs.get("drg", [""])[0] or "").strip()
+        if "::" in ver_val:
+            out["ID"] = ver_val.upper()
+            out["DRG"] = drg_val
+        else:
+            out["DRG"] = drg_val or ver_val
+        out["STN"] = stn_val
+        out["LOC"] = loc_val
         out["SH"] = (qs.get("sh", [""])[0] or "").strip()
         out["REV"] = (qs.get("rev", [""])[0] or "").strip().upper()
         out["HASH"] = (qs.get("hash", [""])[0] or "").strip().upper()
@@ -3095,6 +3167,7 @@ def vc_parse_verify_string(raw_text: str) -> Dict[str, str]:
                 k_u = k.strip().upper()
                 if k_u in out:
                     out[k_u] = v.strip()
+        out["ID"] = out["ID"].upper()
         out["REV"] = out["REV"].upper()
         out["HASH"] = out["HASH"].upper()
         return out
@@ -3125,7 +3198,7 @@ def vc_extract_pdf_verify_tag(pdf_bytes: bytes) -> Optional[Dict[str, str]]:
             pass
     try:
         latin = pdf_bytes.decode("latin-1", errors="ignore")
-        for m in re.finditer(r"CTR_VERIFY\|[A-Za-z0-9._=\-|/ ]{10,220}", latin):
+        for m in re.finditer(r"CTR_VERIFY\|[A-Za-z0-9._:=,\-|/ ]{10,320}", latin):
             candidates.append(m.group(0))
     except Exception:
         pass
@@ -3133,33 +3206,47 @@ def vc_extract_pdf_verify_tag(pdf_bytes: bytes) -> Optional[Dict[str, str]]:
     for c_str in candidates:
         if "CTR_VERIFY|" in c_str:
             parsed = vc_parse_verify_string(c_str)
-            if parsed.get("HASH") or parsed.get("DRG"):
+            if parsed.get("HASH") or parsed.get("ID") or parsed.get("DRG"):
                 return parsed
     return None
 
 
 def vc_verify_lookup(
-    drg_no: str,
-    sheet_no: str,
-    short_hash: str,
+    drg_no: str = "",
+    sheet_no: str = "",
+    short_hash: str = "",
     rev_hint: str = "",
     registry: Optional[Dict] = None,
     force_remote: bool = False,
+    station: str = "",
+    location: str = "",
+    dkey_hint: str = "",
 ) -> Dict:
-    """Cross-check a drawing's (DRG_NO, SHEET, HASH) against the central registry (O(1) across all 100+ stations)."""
+    """Cross-check a sheet by (STATION, LOCATION, SHEET, HASH) across all 100+ stations (with legacy DRG_NO fallback)."""
     h_clean = str(short_hash or "").strip().upper()[:8]
+    stn_clean = str(station or "").strip()
+    loc_clean = str(location or "").strip()
     drg_clean = str(drg_no or "").strip()
     sh_clean = str(sheet_no or "").strip()
-    dkey = _vc_drawing_key(drg_clean, sh_clean) if (drg_clean and sh_clean) else ""
+
+    dkey = str(dkey_hint or "").strip().upper()
+    if not dkey and stn_clean and loc_clean and sh_clean:
+        dkey = _vc_drawing_key(stn_clean, loc_clean, sh_clean)
+    legacy_key = _vc_legacy_drawing_key(drg_clean, sh_clean) if (drg_clean and sh_clean) else ""
     d_entry = None
 
-    # Fast O(1) cross-division lookup when Apps Script V2 is active (especially for mobile QR scans)
+    lookup_payload = {
+        "dkey": dkey,
+        "station": stn_clean,
+        "location": loc_clean,
+        "sheet_no": sh_clean,
+        "drg_no": drg_clean,
+        "short_hash": h_clean,
+    }
+
+    # Fast O(1) cross-division lookup when Apps Script V3 is active (especially for mobile QR scans)
     if _gas_is_configured() and force_remote:
-        l_res, l_err = _gas_post(
-            "lookup_drawing",
-            {"dkey": dkey, "drg_no": drg_clean, "sheet_no": sh_clean, "short_hash": h_clean},
-            timeout=25,
-        )
+        l_res, l_err = _gas_post("lookup_drawing", lookup_payload, timeout=25)
         if l_err:
             st.session_state["_vc_registry_err"] = l_err
         elif l_res and l_res.get("found") and isinstance(l_res.get("entry"), dict):
@@ -3171,9 +3258,9 @@ def vc_verify_lookup(
 
     if d_entry is None:
         if registry is None:
-            registry, _ = vc_load_registry(force_refresh=False)
+            registry, _ = vc_load_registry(force_refresh=False, station=stn_clean)
         drawings = (registry or {}).get("drawings") or {}
-        if dkey:
+        if dkey and dkey in drawings:
             d_entry = drawings.get(dkey)
         elif h_clean:
             for k, entry in drawings.items():
@@ -3184,25 +3271,32 @@ def vc_verify_lookup(
                         break
                 if d_entry:
                     break
+        if d_entry is None and legacy_key:
+            if legacy_key in drawings:
+                dkey = legacy_key
+                d_entry = drawings.get(legacy_key)
+            else:
+                for k, entry in drawings.items():
+                    if _vc_legacy_drawing_key(entry.get("drg_no", ""), entry.get("sheet", "")) == legacy_key:
+                        dkey = k
+                        d_entry = entry
+                        break
 
     # Cross-station fallback: if not in currently cached station shard, query Apps Script division index
     if d_entry is None and _gas_is_configured() and not force_remote:
-        l_res, _ = _gas_post(
-            "lookup_drawing",
-            {"dkey": dkey, "drg_no": drg_clean, "sheet_no": sh_clean, "short_hash": h_clean},
-            timeout=25,
-        )
+        l_res, _ = _gas_post("lookup_drawing", lookup_payload, timeout=25)
         if l_res and l_res.get("found") and isinstance(l_res.get("entry"), dict):
             dkey = str(l_res.get("dkey") or dkey)
             d_entry = l_res["entry"]
             if isinstance(registry, dict) and isinstance(registry.get("drawings"), dict):
                 registry["drawings"][dkey] = d_entry
 
+    disp_target = _vc_display_sheet_id(stn_clean or "?", loc_clean or "?", sh_clean or "?", drg_clean)
     if not d_entry or not d_entry.get("revisions"):
         return {
             "verdict": "NOT_FOUND",
             "title": "NOT FOUND IN CENTRAL REGISTRY",
-            "detail": f"No approved revision exists in the central repository for `{drg_clean or '?'} / SH-{sh_clean or '?'}` (hash `{h_clean or '?'}`). Treat this sheet as an UNAPPROVED DRAFT.",
+            "detail": f"No approved revision exists in the central repository for `{disp_target}` (hash `{h_clean or '?'}`). Treat this sheet as an UNAPPROVED DRAFT.",
             "dkey": dkey,
             "entry": None,
             "matched_rev": None,
@@ -3250,7 +3344,7 @@ def vc_verify_lookup(
     return {
         "verdict": "UNAPPROVED_OR_MODIFIED",
         "title": "UNAPPROVED DRAFT OR MODIFIED DRAWING",
-        "detail": f"Hash `{h_clean or '?'}` does NOT match any approved revision for `{d_entry.get('drg_no')} / SH-{d_entry.get('sheet')}`. Latest central approved revision is **{latest.get('rev') if latest else 'None'}** (`{latest.get('short_hash') if latest else '—'}`).",
+        "detail": f"Hash `{h_clean or '?'}` does NOT match any approved revision for `{_vc_display_sheet_id(d_entry.get('station', ''), d_entry.get('location', ''), d_entry.get('sheet', ''), d_entry.get('drg_no', ''))}`. Latest central approved revision is **{latest.get('rev') if latest else 'None'}** (`{latest.get('short_hash') if latest else '—'}`).",
         "dkey": dkey,
         "entry": d_entry,
         "matched_rev": None,
@@ -3636,11 +3730,11 @@ def vc_build_master_register_xlsx(registry: Dict) -> bytes:
     bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
 
     headers = [
-        "Drawing No", "Sheet", "Station", "Location", "Heading",
+        "Unique ID", "Station", "Rack / Location", "Sheet", "Drawing No", "Heading",
         "Latest Rev", "Short Hash", "Status", "Approved Date",
         "Approved By", "Signature Mode", "Sign Status", "Particulars", "Total Revs",
     ]
-    ws.merge_cells("A1:N1")
+    ws.merge_cells("A1:O1")
     ws["A1"] = f"CTR STUDIO — CENTRAL MASTER DRAWING REGISTER (Generated {datetime.datetime.now().strftime('%d-%m-%Y %H:%M')})"
     ws["A1"].font = Font(name="Calibri", size=12, bold=True, color="FFFFFF")
     ws["A1"].fill = navy
@@ -3661,10 +3755,11 @@ def vc_build_master_register_xlsx(registry: Dict) -> bytes:
         revs = entry.get("revisions", [])
         latest = next((r for r in reversed(revs) if str(r.get("status", "")).upper() == "APPROVED"), revs[-1] if revs else {})
         vals = [
-            entry.get("drg_no", ""),
-            entry.get("sheet", ""),
+            dkey,
             entry.get("station", ""),
             entry.get("location", ""),
+            entry.get("sheet", ""),
+            entry.get("drg_no", ""),
             entry.get("heading", ""),
             latest.get("rev", ""),
             latest.get("short_hash", ""),
@@ -3682,11 +3777,11 @@ def vc_build_master_register_xlsx(registry: Dict) -> bytes:
             c.font = Font(name="Calibri", size=10, color="0F172A")
             c.fill = fill
             c.border = bdr
-            c.alignment = Alignment(horizontal="center" if ci in (2, 6, 7, 8, 9, 12, 14) else "left", vertical="center", wrap_text=True)
+            c.alignment = Alignment(horizontal="center" if ci in (4, 7, 8, 9, 10, 13, 15) else "left", vertical="center", wrap_text=True)
         ws.row_dimensions[r_idx].height = 20
         r_idx += 1
 
-    widths = {1: 22, 2: 8, 3: 16, 4: 18, 5: 18, 6: 11, 7: 12, 8: 12, 9: 14, 10: 18, 11: 26, 12: 18, 13: 36, 14: 11}
+    widths = {1: 34, 2: 16, 3: 20, 4: 8, 5: 20, 6: 18, 7: 11, 8: 12, 9: 12, 10: 14, 11: 18, 12: 26, 13: 18, 14: 36, 15: 11}
     for ci, w in widths.items():
         ws.column_dimensions[openpyxl.utils.get_column_letter(ci)].width = w
 
@@ -7266,18 +7361,32 @@ def _render_public_qr_verification_view() -> bool:
     if not qp or "verify" not in qp or st.session_state.get("_exit_verify_mode", False):
         return False
 
-    drg_q = str(qp.get("verify", "") or "").strip()
+    verify_raw = str(qp.get("verify", "") or "").strip()
+    stn_q = str(qp.get("stn", "") or "").strip()
+    loc_q = str(qp.get("loc", "") or "").strip()
+    drg_q = str(qp.get("drg", "") or "").strip()
+    dkey_q = ""
+    if "::" in verify_raw:
+        dkey_q = verify_raw.upper()
+    elif not drg_q:
+        drg_q = verify_raw
     sh_q = str(qp.get("sh", "") or "").strip()
     rev_q = str(qp.get("rev", "") or "").strip().upper()
     hash_q = str(qp.get("hash", "") or "").strip().upper()
 
     if _gas_is_configured():
         st.session_state["_vc_registry_err"] = ""
-        res = vc_verify_lookup(drg_q, sh_q, hash_q, rev_hint=rev_q, force_remote=True)
+        res = vc_verify_lookup(
+            drg_no=drg_q, sheet_no=sh_q, short_hash=hash_q, rev_hint=rev_q,
+            force_remote=True, station=stn_q, location=loc_q, dkey_hint=dkey_q,
+        )
         reg_err = st.session_state.get("_vc_registry_err", "")
     else:
-        reg, reg_err = vc_load_registry(force_refresh=True)
-        res = vc_verify_lookup(drg_q, sh_q, hash_q, rev_hint=rev_q, registry=reg)
+        reg, reg_err = vc_load_registry(force_refresh=True, station=stn_q)
+        res = vc_verify_lookup(
+            drg_no=drg_q, sheet_no=sh_q, short_hash=hash_q, rev_hint=rev_q,
+            registry=reg, station=stn_q, location=loc_q, dkey_hint=dkey_q,
+        )
     verdict = res["verdict"]
 
     st.markdown(
@@ -7309,7 +7418,10 @@ def _render_public_qr_verification_view() -> bool:
         c1, c2 = st.columns(2)
         with c1:
             st.markdown("**Scanned Sheet Details**")
-            st.write(f"- **Drawing No:** `{drg_q or '—'}`")
+            if stn_q or loc_q:
+                st.write(f"- **Station / Rack:** `{stn_q or '—'}` / `{loc_q or '—'}`")
+            if drg_q:
+                st.write(f"- **Drawing No:** `{drg_q}`")
             st.write(f"- **Sheet No:** `{sh_q or '—'}`")
             st.write(f"- **Scanned Revision:** `{rev_q or '—'}`")
             st.write(f"- **Scanned Hash:** `{hash_q or '—'}`")
@@ -8788,14 +8900,17 @@ def main():
                         unsafe_allow_html=True,
                     )
 
+                    disp_hdr = cur_stamp.get("display_id") or _vc_display_sheet_id(
+                        cur_stamp.get("station", ""), cur_stamp.get("location", ""), cur_stamp.get("sheet", ""), cur_stamp.get("drg_no", "")
+                    )
                     if cur_stamp["status"] == "APPROVED":
                         st.success(
-                            f"**APPROVED & LATEST — {cur_stamp['drg_no']} / SH-{cur_stamp['sheet']} · {cur_stamp['rev']}** "
+                            f"**APPROVED & LATEST — {disp_hdr} · {cur_stamp['rev']}** "
                             f"| Hash: `{cur_stamp['short_hash']}` | Approved by `{cur_stamp['approved_by']}` on `{cur_stamp['approved_at'][:10]}`"
                         )
                     elif cur_stamp["status"] == "SUPERSEDED":
                         st.error(
-                            f"**SUPERSEDED REVISION — {cur_stamp['drg_no']} / SH-{cur_stamp['sheet']} · {cur_stamp['rev']}** "
+                            f"**SUPERSEDED REVISION — {disp_hdr} · {cur_stamp['rev']}** "
                             f"(Latest approved is `{cur_stamp['latest_rev']}` · `{cur_stamp['latest_hash']}`)"
                         )
                     else:
@@ -8805,7 +8920,7 @@ def main():
                             else "No approved revision published yet"
                         )
                         st.warning(
-                            f"**UNPUBLISHED DRAFT — {cur_stamp['drg_no']} / SH-{cur_stamp['sheet']}** "
+                            f"**UNPUBLISHED DRAFT — {disp_hdr}** "
                             f"| Live Hash: `{cur_stamp['short_hash']}` | {latest_hint}"
                         )
                 with hs2:
@@ -8833,7 +8948,7 @@ def main():
 
                 # Compact quick-links to the Station Register Sheet & Division Dashboard (Option 1)
                 if gas_active:
-                    cur_stn_slug = _vc_safe_slug(live_meta_vc.get("STATION", ""))
+                    cur_stn_slug = _vc_safe_slug(live_meta_vc.get("STATION", "")).upper()
                     stn_link_info = (st.session_state.get("_vc_station_sheet_links") or {}).get(cur_stn_slug) or {}
                     dash_url_now = (st.session_state.get("_gas_last_meta") or {}).get("sheet_url", "")
                     sheet_links_md = []
@@ -8975,6 +9090,8 @@ def main():
                                     signed_pdf_bytes=att_pdf.getvalue(),
                                     signature_mode=att_mode,
                                     meta=live_meta_vc,
+                                    station=cur_stamp.get("station", ""),
+                                    location=cur_stamp.get("location", ""),
                                 )
                                 if ok_a:
                                     st.success(msg_a)
@@ -8989,21 +9106,34 @@ def main():
                     )
                     v_input = st.text_input(
                         "Paste QR Text / URL, or enter 8-char Hash (e.g., 8F3A2C91 or R01-8F3A2C91)",
-                        placeholder="e.g., 8F3A2C91 or CTR_VERIFY|DRG=...|SH=005|REV=R01|HASH=...",
+                        placeholder="e.g., 8F3A2C91 or CTR_VERIFY|ID=...|SH=005|REV=R01|HASH=...",
                         key="vc_verify_code_input",
                     )
-                    vc1, vc2, vc3 = st.columns([1.3, 0.7, 1.0], vertical_alignment="bottom")
-                    v_drg = vc1.text_input("Drawing No (optional if hash unique)", value=cur_stamp["drg_no"], key="vc_v_drg")
-                    v_sh = vc2.text_input("Sheet", value=cur_stamp["sheet"], key="vc_v_sh")
-                    if vc3.button("Cross-Check", type="primary", width="stretch", key="vc_btn_crosscheck"):
+                    vc1, vc2, vc3, vc4 = st.columns([1.15, 1.25, 0.65, 0.95], vertical_alignment="bottom")
+                    v_stn = vc1.text_input("Station (optional)", value=cur_stamp.get("station", ""), key="vc_v_stn")
+                    v_loc = vc2.text_input("Rack / Location", value=cur_stamp.get("location", ""), key="vc_v_loc")
+                    v_sh = vc3.text_input("Sheet", value=cur_stamp["sheet"], key="vc_v_sh")
+                    if vc4.button("Cross-Check", type="primary", width="stretch", key="vc_btn_crosscheck"):
                         parsed_q = vc_parse_verify_string(v_input)
-                        use_drg = parsed_q["DRG"] or v_drg.strip()
+                        use_id = parsed_q["ID"]
+                        use_stn = parsed_q["STN"] or v_stn.strip()
+                        use_loc = parsed_q["LOC"] or v_loc.strip()
                         use_sh = parsed_q["SH"] or v_sh.strip()
+                        use_drg = parsed_q["DRG"]
                         use_hash = parsed_q["HASH"]
                         if not use_hash:
                             st.warning("Enter an 8-character hash or paste a QR verification string.")
                         else:
-                            v_res = vc_verify_lookup(use_drg, use_sh, use_hash, rev_hint=parsed_q["REV"], registry=vc_registry)
+                            v_res = vc_verify_lookup(
+                                drg_no=use_drg,
+                                sheet_no=use_sh,
+                                short_hash=use_hash,
+                                rev_hint=parsed_q["REV"],
+                                registry=vc_registry,
+                                station=use_stn,
+                                location=use_loc,
+                                dkey_hint=use_id,
+                            )
                             st.session_state["_vc_last_verify_result"] = v_res
 
                     st.markdown('<div style="border-top:1px solid #E2E8F0;margin:8px 0 6px 0;"></div>', unsafe_allow_html=True)
@@ -9020,11 +9150,14 @@ def main():
                                 st.error("No CTR Studio verification metadata found inside this PDF. Scanned wet-signed PDFs (paper → scanner) strip digital PDF metadata — to verify a scanned printout, scan its printed QR code or enter its 8-character hash in the box above.")
                             else:
                                 v_res = vc_verify_lookup(
-                                    tag_dict.get("DRG", ""),
-                                    tag_dict.get("SH", ""),
-                                    tag_dict.get("HASH", ""),
+                                    drg_no=tag_dict.get("DRG", ""),
+                                    sheet_no=tag_dict.get("SH", ""),
+                                    short_hash=tag_dict.get("HASH", ""),
                                     rev_hint=tag_dict.get("REV", ""),
                                     registry=vc_registry,
+                                    station=tag_dict.get("STN", ""),
+                                    location=tag_dict.get("LOC", ""),
+                                    dkey_hint=tag_dict.get("ID", ""),
                                 )
                                 st.session_state["_vc_last_verify_result"] = v_res
                         else:
@@ -9045,7 +9178,14 @@ def main():
                                         symbol_adjustments={},
                                         sheet_id=0,
                                     )
-                                    v_res = vc_verify_lookup(fm.get("DRG_NO", ""), fm.get("SHEET", ""), f_short, registry=vc_registry)
+                                    v_res = vc_verify_lookup(
+                                        drg_no=fm.get("DRG_NO", ""),
+                                        sheet_no=fm.get("SHEET", ""),
+                                        short_hash=f_short,
+                                        registry=vc_registry,
+                                        station=fm.get("STATION", ""),
+                                        location=fm.get("LOCATION", ""),
+                                    )
                                     st.session_state["_vc_last_verify_result"] = v_res
                             except Exception as exc:
                                 st.error(f"Excel verification failed: {exc}")
@@ -9061,7 +9201,7 @@ def main():
                             st.warning(f"**⚠️ {last_vres['title']}**  \n{last_vres['detail']}")
 
                 with st.expander(
-                    f"4. Revision History & Diff ({cur_stamp['drg_no']} / SH-{cur_stamp['sheet']})",
+                    f"4. Revision History & Diff ({cur_stamp.get('station', '')} / {cur_stamp.get('location', '')} / SH-{cur_stamp['sheet']})",
                     expanded=False,
                 ):
                     if not revs_cur:
