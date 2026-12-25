@@ -3008,13 +3008,21 @@ def vc_attach_signed_pdf(
     if not d_entry:
         return False, f"Drawing `{dkey}` not found in central registry."
 
-    target_rev = None
-    for r in d_entry.get("revisions", []):
-        if str(r.get("rev", "")).upper() == str(rev_code).strip().upper():
-            target_rev = r
-            break
-    if target_rev is None:
-        return False, f"Revision `{rev_code}` not found for `{dkey}`."
+    revs_all = d_entry.get("revisions", [])
+    latest_approved = next(
+        (r for r in reversed(revs_all) if str(r.get("status", "")).upper() == "APPROVED"),
+        revs_all[-1] if revs_all else None,
+    )
+    if latest_approved is None:
+        return False, f"No published revision found for `{dkey}`."
+
+    req_code = str(rev_code or "").strip().upper()
+    if req_code and req_code != str(latest_approved.get("rev", "")).upper():
+        return (
+            False,
+            f"Only the latest approved revision (**{latest_approved.get('rev')}**) can be signed; `{rev_code}` is superseded.",
+        )
+    target_rev = latest_approved
 
     folder_meta = dict(meta or {})
     folder_meta.setdefault("RAILWAY", d_entry.get("railway", "E.Co.R."))
@@ -9021,7 +9029,7 @@ def main():
             vcol1, vcol2 = st.columns([1.15, 1.15], gap="medium")
 
             with vcol1:
-                with st.expander("1. Approve & Publish Revision", expanded=False):
+                with st.expander("1. Approve Draft & Publish Revision", expanded=False):
                     st.caption("Locks an immutable snapshot, stamps the QR hash, removes the DRAFT watermark, and supersedes prior revisions.")
                     p1, p2 = st.columns(2)
                     pub_pin = p1.text_input("Publisher PIN", type="password", placeholder="Enter PIN", key="vc_pub_pin")
@@ -9053,7 +9061,7 @@ def main():
                         key="vc_pub_signed_pdf",
                     )
 
-                    if st.button("Approve & Publish Revision", type="primary", width="stretch", key="vc_btn_publish"):
+                    if st.button("Approve Draft & Publish Revision", type="primary", width="stretch", key="vc_btn_publish"):
                         pdf_payload = pub_signed_pdf.getvalue() if pub_signed_pdf is not None else None
                         pub_render_syms = prepare_symbols_for_render(
                             all_symbols, st.session_state.get("symbol_ink_mode", "dark_crisp")
@@ -9095,15 +9103,25 @@ def main():
                 d_entry_cur = (vc_registry.get("drawings") or {}).get(cur_stamp["drg_key"])
                 revs_cur = (d_entry_cur or {}).get("revisions", [])
                 with st.expander("2. Upload Signed PDF (Replaces Unsigned Copy)", expanded=False):
-                    st.caption("Upload the DSC or wet-signed A3 PDF to replace the unsigned copy while keeping the same Rev & Hash.")
-                    if not revs_cur:
-                        st.info("Publish a revision first to attach a signed PDF.")
+                    st.caption("Upload the DSC or wet-signed A3 PDF for the latest approved revision (replaces the unsigned copy while keeping the same Rev & Hash).")
+                    latest_rev_rec = next(
+                        (r for r in reversed(revs_cur) if str(r.get("status", "")).upper() == "APPROVED"),
+                        revs_cur[-1] if revs_cur else None,
+                    )
+                    if not latest_rev_rec:
+                        st.info("Approve and publish a revision in Step 1 first.")
                     else:
-                        rev_choices = [r["rev"] for r in reversed(revs_cur)]
+                        att_rev = str(latest_rev_rec.get("rev", ""))
+                        is_already_signed = bool(
+                            latest_rev_rec.get("drive_signed_file_id") or latest_rev_rec.get("signed_pdf_path")
+                        )
+                        sign_badge = "Signed (re-upload to replace)" if is_already_signed else "Pending Signature"
+                        st.markdown(
+                            f"Latest Approved Revision: **`{att_rev}`** · Hash `{latest_rev_rec.get('short_hash', '')}` · *{sign_badge}*"
+                        )
                         a1, a2 = st.columns([1.0, 1.4])
-                        att_rev = a1.selectbox("Target Revision", options=rev_choices, key="vc_att_rev")
-                        att_pin = a2.text_input("Publisher PIN", type="password", placeholder="Enter PIN", key="vc_att_pin")
-                        att_mode = st.selectbox(
+                        att_pin = a1.text_input("Publisher PIN", type="password", placeholder="Enter PIN", key="vc_att_pin")
+                        att_mode = a2.selectbox(
                             "Signed Copy Type",
                             options=SIGNATURE_MODE_OPTIONS[:2],
                             index=1,
