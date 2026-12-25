@@ -3122,6 +3122,11 @@ def vc_attach_signed_pdf(
 
 
 def vc_load_snapshot(snapshot_path: str, snapshot_file_id: str = "") -> Tuple[Optional[Dict], str]:
+    cache_key = f"{str(snapshot_file_id or '').strip()}|{str(snapshot_path or '').strip()}"
+    snap_cache = st.session_state.setdefault("_vc_snapshot_cache", {})
+    if cache_key and cache_key in snap_cache:
+        return snap_cache[cache_key], ""
+
     raw = None
     err = ""
     if snapshot_file_id and _gas_is_configured():
@@ -3131,9 +3136,40 @@ def vc_load_snapshot(snapshot_path: str, snapshot_file_id: str = "") -> Tuple[Op
     if err or not raw:
         return None, err or "Snapshot file not found."
     try:
-        return json.loads(raw.decode("utf-8")), ""
+        parsed = json.loads(raw.decode("utf-8"))
+        if cache_key and isinstance(parsed, dict):
+            snap_cache[cache_key] = parsed
+        return parsed, ""
     except Exception as exc:
         return None, f"Invalid snapshot JSON: {exc}"
+
+
+def _vc_revision_pdf_cache_key(rev_rec: Optional[Dict], prefer: str = "signed") -> str:
+    if not rev_rec:
+        return ""
+    return "|".join([
+        prefer,
+        str(rev_rec.get("drive_signed_file_id", "")).strip(),
+        str(rev_rec.get("signed_pdf_path", "")).strip(),
+        str(rev_rec.get("drive_approved_file_id", "")).strip(),
+        str(rev_rec.get("approved_pdf_path", "")).strip(),
+    ])
+
+
+def _vc_fetch_revision_pdf_cached(rev_rec: Optional[Dict], prefer: str = "signed") -> Tuple[Optional[bytes], str, str]:
+    """Fetch archived revision PDF with session caching so repeated downloads avoid extra network round-trips."""
+    ck = _vc_revision_pdf_cache_key(rev_rec, prefer=prefer)
+    pdf_cache = st.session_state.setdefault("_vc_rev_pdf_cache", {})
+    if ck and ck in pdf_cache:
+        data, fname = pdf_cache[ck]
+        return data, fname, ""
+    data, fname, err = _vc_fetch_revision_pdf(rev_rec, prefer=prefer)
+    if data and ck:
+        # Keep cache bounded to last 6 PDFs to stay lean on RAM
+        if len(pdf_cache) >= 6:
+            pdf_cache.pop(next(iter(pdf_cache)))
+        pdf_cache[ck] = (data, fname)
+    return data, fname, err
 
 
 def vc_parse_verify_string(raw_text: str) -> Dict[str, str]:
@@ -8855,7 +8891,8 @@ def main():
         else:
             live_meta_vc, live_df_vc = st.session_state["sheets"][selected_idx]
             cur_alts_vc = extract_clean_alterations(st.session_state["alterations"])
-            cur_stamp = vc_get_sheet_stamp(
+            # Reuse header_stamp already computed above (avoids duplicate SHA-256 work)
+            cur_stamp = header_stamp if header_stamp is not None else vc_get_sheet_stamp(
                 meta=live_meta_vc,
                 df=live_df_vc,
                 alterations=cur_alts_vc,
@@ -8870,13 +8907,14 @@ def main():
                 show_draft_watermark=bool(st.session_state.get("vc_show_draft_watermark", True)),
             )
 
-            gh_token_v, gh_repo_v, gh_branch_v, pub_url_v = _vc_github_config()
+            _, gh_repo_v, gh_branch_v, _ = _vc_github_config()
             gas_active = _gas_is_configured()
             _, _, gas_root_name = _gas_config()
             gh_active = _vc_is_github_configured()
             gd_active = _gdrive_is_configured()
             _, _, _, gd_root_name = _gdrive_config()
             _, using_default_pin = _vc_publisher_pin()
+            lazy_dl_vc = _supports_lazy_download()
 
             with st.container(border=True):
                 hs1, hs2 = st.columns([3.5, 1.0], vertical_alignment="center")
@@ -8920,30 +8958,31 @@ def main():
                     if cur_stamp["status"] == "APPROVED":
                         st.success(
                             f"**APPROVED & LATEST — {disp_hdr} · {cur_stamp['rev']}** "
-                            f"| Hash: `{cur_stamp['short_hash']}` | Approved by `{cur_stamp['approved_by']}` on `{cur_stamp['approved_at'][:10]}`"
+                            f"| Hash: `{cur_stamp['short_hash']}` | By `{cur_stamp['approved_by']}` ({cur_stamp['approved_at'][:10]})"
                         )
                     elif cur_stamp["status"] == "SUPERSEDED":
                         st.error(
-                            f"**SUPERSEDED REVISION — {disp_hdr} · {cur_stamp['rev']}** "
-                            f"(Latest approved is `{cur_stamp['latest_rev']}` · `{cur_stamp['latest_hash']}`)"
+                            f"**SUPERSEDED — {disp_hdr} · {cur_stamp['rev']}** "
+                            f"(Latest: `{cur_stamp['latest_rev']}` · `{cur_stamp['latest_hash']}`)"
                         )
                     else:
                         latest_hint = (
-                            f"Latest approved in registry: `{cur_stamp['latest_rev']}` (`{cur_stamp['latest_hash']}`)"
+                            f"Latest approved: `{cur_stamp['latest_rev']}` (`{cur_stamp['latest_hash']}`)"
                             if cur_stamp["latest_rev"]
-                            else "No approved revision published yet"
+                            else "Not published yet"
                         )
                         st.warning(
-                            f"**UNPUBLISHED DRAFT — {disp_hdr}** "
-                            f"| Live Hash: `{cur_stamp['short_hash']}` | {latest_hint}"
+                            f"**DRAFT — {disp_hdr}** | Hash: `{cur_stamp['short_hash']}` | {latest_hint}"
                         )
                 with hs2:
                     active_vc_stn = str(live_meta_vc.get("STATION", "")).strip()
-                    if st.button("↻ Refresh Registry", width="stretch", key="vc_btn_refresh_reg"):
+                    if st.button("↻ Refresh", width="stretch", key="vc_btn_refresh_reg", help="Reload this station's registry from cloud"):
+                        st.session_state.pop("_vc_snapshot_cache", None)
+                        st.session_state.pop("_vc_rev_pdf_cache", None)
                         vc_load_registry(force_refresh=True, station=active_vc_stn)
                         st.toast("Station registry refreshed.", icon="🔄")
                         st.rerun()
-                    if _supports_lazy_download() and _gas_is_configured():
+                    if lazy_dl_vc and gas_active:
                         def _build_full_div_xlsx():
                             full_r, _ = vc_load_registry(force_refresh=True, full=True)
                             return vc_build_master_register_xlsx(full_r)
@@ -8956,11 +8995,10 @@ def main():
                         file_name="CTR_Master_Drawing_Register.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         width="stretch",
-                        help="Export central Master Drawing Register for CRS / S&T audits",
+                        help="Export full division Master Drawing Register for CRS / S&T audits",
                         key="vc_dl_master_reg",
                     )
 
-                # Compact quick-links to the Station Register Sheet & Division Dashboard (Option 1)
                 if gas_active:
                     cur_stn_slug = _vc_safe_slug(live_meta_vc.get("STATION", "")).upper()
                     stn_link_info = (st.session_state.get("_vc_station_sheet_links") or {}).get(cur_stn_slug) or {}
@@ -8976,59 +9014,42 @@ def main():
                         st.caption(" · ".join(sheet_links_md))
 
                 if using_default_pin:
-                    st.info(
-                        "Demo Publisher PIN **`1234`** is active because `PUBLISHER_PIN` is not yet set in Streamlit Secrets. "
-                        "Before deploying to production, set `PUBLISHER_PIN`, `GITHUB_TOKEN`, and `GITHUB_REPO` in Streamlit Cloud Secrets."
-                    )
+                    st.info("Demo Publisher PIN **`1234`** is active. Set `PUBLISHER_PIN` in Streamlit Cloud Secrets for production.")
                 if vc_registry_err:
                     st.error(f"Registry sync notice: {vc_registry_err}")
 
             vcol1, vcol2 = st.columns([1.15, 1.15], gap="medium")
 
             with vcol1:
-                with st.expander("1. Approve & Publish Revision (Single Publisher PIN)", expanded=False):
-                    st.caption(
-                        "Publishes an immutable snapshot of the active sheet to the central repository, updates the QR verification hash, "
-                        "removes the DRAFT watermark, and marks any previous revision as SUPERSEDED."
-                    )
+                with st.expander("1. Approve & Publish Revision", expanded=False):
+                    st.caption("Locks an immutable snapshot, stamps the QR hash, removes the DRAFT watermark, and supersedes prior revisions.")
                     p1, p2 = st.columns(2)
-                    pub_pin = p1.text_input("Publisher PIN", type="password", placeholder="Enter Publisher PIN", key="vc_pub_pin")
+                    pub_pin = p1.text_input("Publisher PIN", type="password", placeholder="Enter PIN", key="vc_pub_pin")
                     pub_by = p2.text_input(
-                        "Approved / Published By",
+                        "Approved By",
                         value=str(live_meta_vc.get("APPROVED_BY", "") or "DY.CSTE/C/BBS"),
                         key=f"vc_pub_by_{ver}_{selected_idx}",
                     )
                     pub_part = st.text_input(
-                        "Revision Note / Particulars of Alteration",
-                        placeholder="e.g., Initial Approved Issue, or Updated Row B 13-16 TopCable 1X30C",
+                        "Particulars of Alteration",
+                        placeholder="e.g., Initial Approved Issue or Updated Row B 13–16",
                         key="vc_pub_part",
                     )
                     pub_sig_mode = st.selectbox(
-                        "Signature Workflow for This Revision",
+                        "Signature Workflow",
                         options=SIGNATURE_MODE_OPTIONS,
                         index=0,
-                        help="Both manual wet-ink signatures after printing and official USB DSC digital signatures are supported without altering the verification hash.",
                         key="vc_pub_sig_mode",
                     )
                     pub_append_alt = st.checkbox(
-                        "Auto-append revision entry to left-most ALTERATION column before locking hash",
+                        "Auto-append to left ALTERATION column",
                         value=True,
                         key="vc_pub_append_alt",
                     )
-                    st.markdown(
-                        "<div style='margin-top:6px;margin-bottom:2px;font-size:0.86rem;font-weight:600;color:#1F2933;'>"
-                        "Optional: Attach Signed A3 PDF Now "
-                        "<span style='font-weight:400;font-size:0.78rem;color:#52606D;'>"
-                        "— Use only if you already have a pre-signed (DSC or scanned wet-signed) PDF ready; "
-                        "it skips uploading an unsigned copy. For normal workflow (publish first, sign offline later), "
-                        "leave this blank and upload under <b>Option 2</b> once signed.</span></div>",
-                        unsafe_allow_html=True,
-                    )
                     pub_signed_pdf = st.file_uploader(
-                        "Optional: Attach Signed A3 PDF Now",
+                        "Optional: Pre-Signed A3 PDF (leave blank to sign later in Step 2)",
                         type=["pdf"],
-                        label_visibility="collapsed",
-                        help="Skip if unsigned — publish first, sign offline, then replace using Option 2.",
+                        help="Upload only if already signed (DSC or scanned wet-ink). Otherwise publish now and upload the signed PDF under Step 2.",
                         key="vc_pub_signed_pdf",
                     )
 
@@ -9073,25 +9094,22 @@ def main():
 
                 d_entry_cur = (vc_registry.get("drawings") or {}).get(cur_stamp["drg_key"])
                 revs_cur = (d_entry_cur or {}).get("revisions", [])
-                with st.expander("2. Replace With DSC / Wet-Signed PDF (Keeps Same Rev & Hash)", expanded=False):
-                    st.caption(
-                        "Workflow: Publish revision above → download A3 PDF → sign with ink & scan (or sign with Class-3 USB DSC token in Adobe Reader) → "
-                        "upload the signed PDF here. Automatically replaces and trashes the unsigned copy in Google Drive so only one official PDF exists per revision."
-                    )
+                with st.expander("2. Upload Signed PDF (Replaces Unsigned Copy)", expanded=False):
+                    st.caption("Upload the DSC or wet-signed A3 PDF to replace the unsigned copy while keeping the same Rev & Hash.")
                     if not revs_cur:
                         st.info("Publish a revision first to attach a signed PDF.")
                     else:
                         rev_choices = [r["rev"] for r in reversed(revs_cur)]
                         a1, a2 = st.columns([1.0, 1.4])
                         att_rev = a1.selectbox("Target Revision", options=rev_choices, key="vc_att_rev")
-                        att_pin = a2.text_input("Publisher PIN", type="password", key="vc_att_pin")
+                        att_pin = a2.text_input("Publisher PIN", type="password", placeholder="Enter PIN", key="vc_att_pin")
                         att_mode = st.selectbox(
                             "Signed Copy Type",
                             options=SIGNATURE_MODE_OPTIONS[:2],
                             index=1,
                             key="vc_att_mode",
                         )
-                        att_pdf = st.file_uploader("Upload Signed A3 PDF (.pdf)", type=["pdf"], key="vc_att_pdf")
+                        att_pdf = st.file_uploader("Signed A3 PDF (.pdf)", type=["pdf"], key="vc_att_pdf")
                         if st.button("Archive Signed PDF", width="stretch", key="vc_btn_attach_pdf"):
                             if att_pdf is None:
                                 st.warning("Please upload a signed PDF first.")
@@ -9108,19 +9126,18 @@ def main():
                                     location=cur_stamp.get("location", ""),
                                 )
                                 if ok_a:
+                                    st.session_state.pop("_vc_rev_pdf_cache", None)
                                     st.success(msg_a)
                                     st.rerun()
                                 else:
                                     st.error(msg_a)
 
             with vcol2:
-                with st.expander("3. Site Cross-Check & Authenticity Verifier", expanded=False):
-                    st.caption(
-                        "Cross-check any printed A3 sheet (using its 8-character hash or scanned QR code) or upload a site PDF / Excel file to confirm it matches the central approved version."
-                    )
+                with st.expander("3. Site Cross-Check (QR / Hash)", expanded=False):
+                    st.caption("Cross-check any printed A3 sheet using its 8-character hash or scanned QR code against the central approved version.")
                     v_input = st.text_input(
-                        "Paste QR Text / URL, or enter 8-char Hash (e.g., 8F3A2C91 or R01-8F3A2C91)",
-                        placeholder="e.g., 8F3A2C91 or CTR_VERIFY|ID=...|SH=005|REV=R01|HASH=...",
+                        "QR Text / URL or 8-char Hash",
+                        placeholder="e.g., 8F3A2C91 or R01-8F3A2C91",
                         key="vc_verify_code_input",
                     )
                     vc1, vc2, vc3, vc4 = st.columns([1.15, 1.25, 0.65, 0.95], vertical_alignment="bottom")
@@ -9150,60 +9167,6 @@ def main():
                             )
                             st.session_state["_vc_last_verify_result"] = v_res
 
-                    st.markdown('<div style="border-top:1px solid #E2E8F0;margin:8px 0 6px 0;"></div>', unsafe_allow_html=True)
-                    v_file = st.file_uploader(
-                        "Or Verify Site File Directly (.pdf exported by CTR Studio, or .xlsx workbook)",
-                        type=["pdf", "xlsx"],
-                        key="vc_verify_file_up",
-                    )
-                    if v_file is not None and st.button("Verify Uploaded File", width="stretch", key="vc_btn_verify_file"):
-                        raw_f = v_file.getvalue()
-                        if v_file.name.lower().endswith(".pdf"):
-                            tag_dict = vc_extract_pdf_verify_tag(raw_f)
-                            if not tag_dict:
-                                st.error("No CTR Studio verification metadata found inside this PDF. Scanned wet-signed PDFs (paper → scanner) strip digital PDF metadata — to verify a scanned printout, scan its printed QR code or enter its 8-character hash in the box above.")
-                            else:
-                                v_res = vc_verify_lookup(
-                                    drg_no=tag_dict.get("DRG", ""),
-                                    sheet_no=tag_dict.get("SH", ""),
-                                    short_hash=tag_dict.get("HASH", ""),
-                                    rev_hint=tag_dict.get("REV", ""),
-                                    registry=vc_registry,
-                                    station=tag_dict.get("STN", ""),
-                                    location=tag_dict.get("LOC", ""),
-                                    dkey_hint=tag_dict.get("ID", ""),
-                                )
-                                st.session_state["_vc_last_verify_result"] = v_res
-                        else:
-                            try:
-                                p_sheets, p_alts = parse_ctr_excel(io.BytesIO(raw_f), filename=v_file.name)
-                                if not p_sheets:
-                                    st.error("No CTR sheets found in uploaded Excel file.")
-                                else:
-                                    fm, fdf = p_sheets[0]
-                                    _, f_short = compute_sheet_content_hash(
-                                        meta=fm,
-                                        df=fdf,
-                                        alterations=p_alts,
-                                        symbol_placement=st.session_state["symbol_placement"],
-                                        group_style=st.session_state["group_style"],
-                                        symbol_scale=float(st.session_state["symbol_scale"]),
-                                        show_symbol_pin_nums=bool(st.session_state["show_symbol_pin_nums"]),
-                                        symbol_adjustments={},
-                                        sheet_id=0,
-                                    )
-                                    v_res = vc_verify_lookup(
-                                        drg_no=fm.get("DRG_NO", ""),
-                                        sheet_no=fm.get("SHEET", ""),
-                                        short_hash=f_short,
-                                        registry=vc_registry,
-                                        station=fm.get("STATION", ""),
-                                        location=fm.get("LOCATION", ""),
-                                    )
-                                    st.session_state["_vc_last_verify_result"] = v_res
-                            except Exception as exc:
-                                st.error(f"Excel verification failed: {exc}")
-
                     last_vres = st.session_state.get("_vc_last_verify_result")
                     if last_vres:
                         vd = last_vres["verdict"]
@@ -9225,19 +9188,15 @@ def main():
                             {
                                 "Rev": r.get("rev", ""),
                                 "Status": r.get("status", ""),
-                                "Sign Status": "Signed" if (r.get("drive_signed_file_id") or r.get("signed_pdf_path")) else "Pending Signature",
+                                "Sign": "Signed" if (r.get("drive_signed_file_id") or r.get("signed_pdf_path")) else "Pending",
                                 "Hash": r.get("short_hash", ""),
                                 "Date": r.get("approved_date", ""),
                                 "By": r.get("approved_by", ""),
-                                "PDF": (
-                                    "Drive" if (r.get("drive_signed_file_id") or r.get("drive_approved_file_id"))
-                                    else ("Repo" if (r.get("signed_pdf_path") or r.get("approved_pdf_path")) else "—")
-                                ),
                                 "Particulars": r.get("particulars", ""),
                             }
                             for r in reversed(revs_cur)
                         ]
-                        st.dataframe(pd.DataFrame(hist_rows), hide_index=True, width="stretch", height=185)
+                        st.dataframe(pd.DataFrame(hist_rows), hide_index=True, width="stretch", height=180)
 
                         rev_names = [r["rev"] for r in reversed(revs_cur)]
                         rev_by_code = {r["rev"]: r for r in revs_cur}
@@ -9266,31 +9225,52 @@ def main():
                             has_spdf = bool(sel_rec.get("drive_signed_file_id") or sel_rec.get("signed_pdf_path"))
                             has_apdf = bool(sel_rec.get("drive_approved_file_id") or sel_rec.get("approved_pdf_path"))
                             if has_spdf or has_apdf:
-                                opdf_bytes, opdf_name, opdf_err = _vc_fetch_revision_pdf(sel_rec, prefer="signed")
                                 dl_lbl = f"Signed {picked_hist_rev} PDF" if has_spdf else f"Unsigned {picked_hist_rev} PDF"
-                                if opdf_bytes:
+                                fallback_fname = (
+                                    str(sel_rec.get("signed_pdf_name", "")).strip() or f"CTR_{picked_hist_rev}_SIGNED.pdf"
+                                    if has_spdf
+                                    else str(sel_rec.get("approved_pdf_name", "")).strip() or f"CTR_{picked_hist_rev}_APPROVED.pdf"
+                                )
+                                if lazy_dl_vc:
+                                    # Zero network calls on rerun — fetches from Drive ONLY when clicked!
+                                    sel_rec_snap = dict(sel_rec)
                                     st.download_button(
                                         dl_lbl,
-                                        data=opdf_bytes,
-                                        file_name=opdf_name,
+                                        data=lambda _rec=sel_rec_snap: (_vc_fetch_revision_pdf_cached(_rec, prefer="signed")[0] or b""),
+                                        file_name=fallback_fname,
                                         mime="application/pdf",
                                         width="stretch",
                                         key=f"vc_dl_opdf_{picked_hist_rev}",
                                     )
                                 else:
-                                    st.button(dl_lbl, disabled=True, width="stretch", help=opdf_err or "Not found")
+                                    pdf_ck = _vc_revision_pdf_cache_key(sel_rec, prefer="signed")
+                                    cached_pdf_tuple = (st.session_state.get("_vc_rev_pdf_cache") or {}).get(pdf_ck)
+                                    if cached_pdf_tuple:
+                                        st.download_button(
+                                            dl_lbl,
+                                            data=cached_pdf_tuple[0],
+                                            file_name=cached_pdf_tuple[1] or fallback_fname,
+                                            mime="application/pdf",
+                                            width="stretch",
+                                            key=f"vc_dl_opdf_{picked_hist_rev}",
+                                        )
+                                    elif st.button(f"Fetch {dl_lbl}", width="stretch", key=f"vc_fetch_opdf_{picked_hist_rev}"):
+                                        fetched_b, _, f_err = _vc_fetch_revision_pdf_cached(sel_rec, prefer="signed")
+                                        if fetched_b:
+                                            st.rerun()
+                                        else:
+                                            st.error(f_err or "Unable to fetch archived PDF.")
                             else:
                                 st.button("No Archived PDF", disabled=True, width="stretch")
 
-                        # Single Official Google Drive link (Signed replaces Unsigned)
                         if sel_rec.get("drive_signed_url"):
-                            st.caption(f"[Open Official Signed {picked_hist_rev} PDF in Google Drive]({sel_rec['drive_signed_url']})")
+                            st.caption(f"[Open Signed {picked_hist_rev} PDF in Google Drive]({sel_rec['drive_signed_url']})")
                         elif sel_rec.get("drive_approved_url"):
-                            st.caption(f"[Open Unsigned {picked_hist_rev} PDF in Google Drive (Pending Signature)]({sel_rec['drive_approved_url']})")
+                            st.caption(f"[Open Unsigned {picked_hist_rev} PDF in Google Drive]({sel_rec['drive_approved_url']})")
 
                         if len(revs_cur) >= 2:
                             st.markdown('<div style="border-top:1px solid #E2E8F0;margin:8px 0 6px 0;"></div>', unsafe_allow_html=True)
-                            if st.toggle("Compare Two Revisions (Exact Pin, Title Block & Layout Diff)", value=False, key="vc_diff_toggle"):
+                            if st.toggle("Compare Two Revisions", value=False, key="vc_diff_toggle"):
                                 dc1, dc2 = st.columns(2)
                                 rev_old = dc1.selectbox("Older Revision", options=rev_names, index=min(1, len(rev_names) - 1), key="vc_diff_old")
                                 rev_new = dc2.selectbox("Newer Revision", options=rev_names, index=0, key="vc_diff_new")
@@ -9329,20 +9309,28 @@ def main():
 
     vc_show_qr = bool(st.session_state.get("vc_show_qr_stamp", True))
     vc_show_wm = bool(st.session_state.get("vc_show_draft_watermark", True))
+    can_reuse_hdr_stamp = (
+        header_stamp is not None
+        and active_view in ("03 · Symbol Repository", "04 · Version Control & Verify")
+    )
     all_vc_stamps = [
-        vc_get_sheet_stamp(
-            meta=sm,
-            df=sdf,
-            alterations=final_alt_records,
-            symbol_placement=st.session_state["symbol_placement"],
-            group_style=st.session_state["group_style"],
-            symbol_scale=final_sym_scale,
-            show_symbol_pin_nums=final_show_pins,
-            symbol_adjustments=st.session_state["symbol_adjustments"],
-            sheet_id=s_i,
-            registry=vc_registry,
-            show_stamp=vc_show_qr,
-            show_draft_watermark=vc_show_wm,
+        (
+            header_stamp
+            if (can_reuse_hdr_stamp and s_i == selected_idx)
+            else vc_get_sheet_stamp(
+                meta=sm,
+                df=sdf,
+                alterations=final_alt_records,
+                symbol_placement=st.session_state["symbol_placement"],
+                group_style=st.session_state["group_style"],
+                symbol_scale=final_sym_scale,
+                show_symbol_pin_nums=final_show_pins,
+                symbol_adjustments=st.session_state["symbol_adjustments"],
+                sheet_id=s_i,
+                registry=vc_registry,
+                show_stamp=vc_show_qr,
+                show_draft_watermark=vc_show_wm,
+            )
         )
         for s_i, (sm, sdf) in enumerate(st.session_state["sheets"])
     ]
