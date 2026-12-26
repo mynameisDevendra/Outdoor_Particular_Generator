@@ -1015,15 +1015,15 @@ def build_excel_workbook_bytes(
     ws_ins.row_dimensions[1].height = 24
 
     guide_rows = [
-        ("1. Dynamic Terminals (No Extra Pins)", "ONLY terminals entered in this sheet are drawn. If pins 1–30 are listed and 31–36 are omitted, pins 31–36 will NOT appear."),
-        ("2. Special Symbols (No Grouping Bracket)", "Enter the symbol name in Column H (Symbol), e.g., CHARGER, CHOKE, FUSE. When a symbol spans 2+ positions (like 27–28), a single clean symbol is drawn across those positions with NO top grouping bracket."),
-        ("3. Permanent Symbol Library", "Store reusable PNG/JPG symbols inside the 'Symbol_Library/' (or 'symbols/') folder next to app.py in your GitHub repo."),
-        ("4. CAD Export (.DXF & .DWG)", "Export layered A3 vector CAD drawings (.dxf for AutoCAD/LibreCAD, and direct .dwg when ODA File Converter or LibreDWG dxf2dwg is installed)."),
-        ("5. Multiple A3 Sheets", "Each worksheet tab (except 'Alterations' and 'Instructions') becomes one A3 Landscape sheet."),
-        ("6. Single Terminals", "For a single pin (e.g., Pin 17 = B24), put the same number in Start and End (or leave End blank). Its label prints vertically above the pin."),
-        ("7. Multi-line Labels", "Press Alt+Enter inside a cell (or type \\n) to stack text on 2 lines (e.g., '1' over 'TPPR')."),
-        ("8. Looped / Shorted Pairs", "Select 'Y' in Column F (Looped) for shorted power pairs (e.g., B60V, N60V) to draw the horizontal jumper bar."),
-        ("9. Blank Row / Terminal Gaps", "Leave a whole row empty by setting RowID = BLANK_1 (or Row letter C) with blank Start/End and Function = BLANK. Leave a blank gap on specific pins (e.g. 25–26) by setting Start=25, End=26, Function=BLANK."),
+        ("1. Dynamic Terminals (No Extra Pins)", "Only terminals entered in this sheet are drawn. Please omit unused trailing pins (e.g., 31–36) if you do not want them drawn."),
+        ("2. Special Symbols (No Grouping Bracket)", "Please select or enter the symbol name in Column I (Symbol), e.g., CHARGER, CHOKE, FUSE. When a symbol spans 2+ positions (like 27–28), a single clean symbol is drawn across those positions with no top grouping bracket."),
+        ("3. Permanent Symbol Library", "Please store reusable PNG/JPG symbols inside the 'Symbol_Library/' folder next to app.py in your GitHub repository."),
+        ("4. CAD Export (.DXF & .DWG)", "Please use the top toolbar in CTR Studio to export layered A3 vector CAD drawings (.dxf and binary .dwg)."),
+        ("5. Multiple A3 Sheets", "Please duplicate a sheet tab to add more A3 Landscape sheets. Every tab (except 'Alterations' and 'Instructions') becomes one A3 sheet."),
+        ("6. Single Terminals", "For a single pin (e.g., Pin 17 = B24), please enter the same number in Start and End (or leave End blank). Its label prints vertically above the pin."),
+        ("7. Multi-line Labels", "Please press Alt+Enter inside a cell (or type \\n) to stack text on 2 lines (e.g., '1' over 'TPPR')."),
+        ("8. Looped / Shorted Pairs", "Please select 'Y' in Column G (Looped) for shorted power pairs (e.g., B60V, N60V) to draw the horizontal jumper bar."),
+        ("9. Blank Row / Terminal Gaps", "Please leave a whole row empty by setting RowID = BLANK_1 with blank Start/End and Function = BLANK. For a pin gap (e.g., 25–26), please set Start=25, End=26, and Function=BLANK."),
     ]
     for idx, (topic, desc) in enumerate(guide_rows, start=2):
         c1 = ws_ins.cell(row=idx, column=1, value=topic)
@@ -7356,6 +7356,8 @@ def _init_session_state():
         "tuner_expanded": False,
         "vc_show_qr_stamp": True,
         "vc_show_draft_watermark": True,
+        "vc_subtab": "1 · Checking & Approval",
+        "_vc_inbox_expanded": True,
         "_undo_stack": {},
         "_global_undo_stack": [],
         "_last_committed_state": None,
@@ -8516,6 +8518,81 @@ def _compute_sheet_telemetry(df: pd.DataFrame) -> Tuple[int, int, int, Dict[str,
 # Streamlit UI (Corporate / Academic Research Workbench Architecture)
 # ---------------------------------------------------------------------------
 
+def _vc_render_selectable_table(df_show: pd.DataFrame, key: str, height: int) -> int:
+    """Render an interactive single-row-selectable dataframe; returns selected 0-based row index (default 0)."""
+    if df_show is None or df_show.empty:
+        return 0
+    try:
+        ev = st.dataframe(
+            df_show,
+            hide_index=True,
+            width="stretch",
+            height=height,
+            on_select="rerun",
+            selection_mode="single-row",
+            key=key,
+        )
+        sel_rows = getattr(getattr(ev, "selection", None), "rows", None)
+        if sel_rows:
+            idx_pick = int(sel_rows[0])
+            if 0 <= idx_pick < len(df_show):
+                return idx_pick
+    except TypeError:
+        st.dataframe(df_show, hide_index=True, width="stretch", height=height)
+    return 0
+
+
+def _vc_build_inline_preview_images(
+    meta: Dict[str, str],
+    df: pd.DataFrame,
+    alterations: List[Dict[str, str]],
+    symbol_library: Dict[str, Image.Image],
+    auto_match_keys: List[str],
+    symbol_placement: str,
+    group_style: str,
+    symbol_scale: float,
+    show_symbol_pin_nums: bool,
+    symbol_adjustments: Dict,
+    sheet_id: int,
+    vc_stamp: Optional[Dict],
+) -> List[Image.Image]:
+    """Build cached A3 preview images for inline Tab 04 review before signing/approving."""
+    fp = _sheets_fingerprint(
+        [(meta, df)],
+        alterations=alterations,
+        extra_parts=(
+            "tab04_inline_preview",
+            _symbols_fingerprint(symbol_library),
+            symbol_placement,
+            group_style,
+            round(float(symbol_scale), 3),
+            bool(show_symbol_pin_nums),
+            _adjustments_fingerprint(symbol_adjustments),
+            (vc_stamp or {}).get("status", ""),
+            (vc_stamp or {}).get("rev", ""),
+            (vc_stamp or {}).get("short_hash", ""),
+        ),
+    )
+
+    def _build():
+        pdf_raw = generate_ctr_pdf(
+            [(meta, df)],
+            symbol_library,
+            alterations=alterations,
+            symbol_placement=symbol_placement,
+            group_style=group_style,
+            auto_match_keys=auto_match_keys,
+            symbol_scale=symbol_scale,
+            show_symbol_pin_nums=show_symbol_pin_nums,
+            symbol_adjustments=symbol_adjustments,
+            sheet_ids=[sheet_id],
+            vc_stamps=[vc_stamp],
+        )
+        return render_pdf_preview_images(pdf_raw, scale=1.25)
+
+    return _get_cached_artifact("tab04_inline_preview", fp, _build)
+
+
 def _render_public_qr_verification_view() -> bool:
     """Render a clean mobile-friendly verification card when opened via ?verify=... QR scan.
     Returns True if verification landing view was rendered (short-circuiting main workbench)."""
@@ -8656,6 +8733,13 @@ def main():
     _role_jump = st.session_state.pop("_vc_role_jump", None)
     if _role_jump:
         st.session_state["vc_queue_role_view"] = _role_jump
+        st.session_state["_vc_inbox_expanded"] = True
+        st.session_state["vc_subtab"] = "1 · Checking & Approval"
+        st.session_state["vc_subtab_radio"] = "1 · Checking & Approval"
+    _subtab_jump = st.session_state.pop("_vc_subtab_jump", None)
+    if _subtab_jump:
+        st.session_state["vc_subtab"] = _subtab_jump
+        st.session_state["vc_subtab_radio"] = _subtab_jump
     if "dock_layout" not in st.session_state:
         st.session_state["dock_layout"] = "Canvas Left / Inspector Right"
     if "canvas_zoom_lbl" not in st.session_state:
@@ -10103,12 +10187,11 @@ def main():
 
 
         # ===================================================================
-        # VIEW 04: VERSION CONTROL, SINGLE-PUBLISHER APPROVAL & SITE VERIFY
+        # VIEW 04: VERSION CONTROL, 3-LEVEL CHECKING & SITE CROSS-CHECK
         # ===================================================================
         else:
             live_meta_vc, live_df_vc = st.session_state["sheets"][selected_idx]
             cur_alts_vc = extract_clean_alterations(st.session_state["alterations"])
-            # Reuse header_stamp already computed above (avoids duplicate SHA-256 work)
             cur_stamp = header_stamp if header_stamp is not None else vc_get_sheet_stamp(
                 meta=live_meta_vc,
                 df=live_df_vc,
@@ -10130,11 +10213,20 @@ def main():
             gh_active = _vc_is_github_configured()
             gd_active = _gdrive_is_configured()
             _, _, _, gd_root_name = _gdrive_config()
-            _, using_default_pin = _vc_publisher_pin()
             lazy_dl_vc = _supports_lazy_download()
 
+            d_entry_cur = (vc_registry.get("drawings") or {}).get(cur_stamp["drg_key"])
+            revs_cur = (d_entry_cur or {}).get("revisions", [])
+            active_pw = (d_entry_cur or {}).get("pending_workflow") if isinstance((d_entry_cur or {}).get("pending_workflow"), dict) else None
+            active_pw_stage = str((active_pw or {}).get("stage", "")).upper()
+            latest_approved_cur = next(
+                (r for r in reversed(revs_cur) if str(r.get("status", "")).upper() == "APPROVED"),
+                revs_cur[-1] if revs_cur else None,
+            )
+
+            # ---- COMPACT TOP STATUS BAR (Status + Cloud Pill + Refresh + Drive & Admin Popover) ----
             with st.container(border=True):
-                hs1, hs2 = st.columns([3.5, 1.0], vertical_alignment="center")
+                hs1, hs2, hs3 = st.columns([3.3, 0.72, 1.05], vertical_alignment="center")
                 with hs1:
                     cloud_configured = bool(gas_active or gh_active)
                     if gas_active:
@@ -10158,49 +10250,58 @@ def main():
                             "#D97706", "#FFFBEB", "#FCD34D", "#92400E", "Local Mode"
                         )
 
-                    safe_tip = conn_tip.replace('"', "&quot;")
-                    st.markdown(
-                        f'<div style="margin-bottom:6px;">'
-                        f'<span title="{safe_tip}" style="display:inline-flex;align-items:center;gap:6px;'
-                        f'background:{bg_col};color:{txt_col};border:1px solid {bdr_col};'
-                        f'padding:2px 9px;border-radius:999px;font-size:0.74rem;font-weight:600;cursor:help;">'
-                        f'<span style="width:8px;height:8px;border-radius:50%;background:{dot_col};display:inline-block;"></span>'
-                        f'{conn_lbl}</span></div>',
-                        unsafe_allow_html=True,
-                    )
-
                     disp_hdr = cur_stamp.get("display_id") or _vc_display_sheet_id(
                         cur_stamp.get("station", ""), cur_stamp.get("location", ""), cur_stamp.get("sheet", ""), cur_stamp.get("drg_no", "")
                     )
+                    demo_pins_list = _vc_any_default_role_pins()
+                    demo_badge = (
+                        ' <span title="Demo PINs are active. Please open Drive & Admin for details." '
+                        'style="background:#FEF3C7;color:#92400E;border:1px solid #FCD34D;padding:2px 8px;'
+                        'border-radius:999px;font-size:0.71rem;font-weight:600;">Demo PINs Active</span>'
+                        if demo_pins_list else ""
+                    )
+                    safe_tip = conn_tip.replace('"', "&quot;")
+                    st.markdown(
+                        f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">'
+                        f'<span title="{safe_tip}" style="display:inline-flex;align-items:center;gap:6px;'
+                        f'background:{bg_col};color:{txt_col};border:1px solid {bdr_col};'
+                        f'padding:2px 9px;border-radius:999px;font-size:0.73rem;font-weight:600;cursor:help;">'
+                        f'<span style="width:7px;height:7px;border-radius:50%;background:{dot_col};display:inline-block;"></span>'
+                        f'{conn_lbl}</span>'
+                        f'<span style="font-size:0.76rem;font-weight:600;color:#334E68;">Active Sheet: {disp_hdr}</span>'
+                        f'{demo_badge}</div>',
+                        unsafe_allow_html=True,
+                    )
+
                     if cur_stamp["status"] == "APPROVED":
                         st.success(
-                            f"**APPROVED & LATEST — {disp_hdr} · {cur_stamp['rev']}** "
-                            f"| Hash: `{cur_stamp['short_hash']}` | By `{cur_stamp['approved_by']}` ({cur_stamp['approved_at'][:10]})"
+                            f"**APPROVED & LATEST · {cur_stamp['rev']}** "
+                            f"| Hash: `{cur_stamp['short_hash']}` | Approved by `{cur_stamp['approved_by']}` ({cur_stamp['approved_at'][:10]})"
                         )
                     elif cur_stamp["status"] == "PENDING_ASTE":
                         pw_h = cur_stamp.get("pending_workflow") or {}
                         t_aste = pw_h.get("forwarded_to_aste") or "ASTE/DSTE"
                         st.info(
-                            f"**LEVEL 1 DONE (SSE CHECKED & HARD COPY SENT) — {disp_hdr} · {cur_stamp['rev']}** "
+                            f"**LEVEL 1 DONE (SSE CHECKED & HARD COPY SENT) · {cur_stamp['rev']}** "
                             f"| SSE: `{pw_h.get('sse_checked_by', '—')}` → **Pending `{t_aste}` Check & Hard Copy Signing**"
                         )
                     elif cur_stamp["status"] == "PENDING_APPROVAL":
                         pw_h = cur_stamp.get("pending_workflow") or {}
                         t_dy = pw_h.get("forwarded_to_officer") or "Dy.CSTE/Sr.DSTE"
                         st.info(
-                            f"**LEVEL 2 DONE (ASTE/DSTE CHECKED & HARD COPY SENT) — {disp_hdr} · {cur_stamp['rev']}** "
+                            f"**LEVEL 2 DONE (ASTE/DSTE CHECKED & HARD COPY SENT) · {cur_stamp['rev']}** "
                             f"| SSE: `{pw_h.get('sse_checked_by', '—')}` → ASTE/DSTE: `{pw_h.get('aste_verified_by', '—')}` → **Pending `{t_dy}` Approval & Drive Upload**"
                         )
                     elif cur_stamp["status"] == "RETURNED":
                         pw_h = cur_stamp.get("pending_workflow") or {}
                         st.error(
-                            f"**RETURNED TO SSE BY {vc_format_role_label(pw_h.get('returned_role', ''))} (`{pw_h.get('returned_by', '—')}`) — {disp_hdr}**  \n"
+                            f"**RETURNED TO SSE BY {vc_format_role_label(pw_h.get('returned_role', ''))} (`{pw_h.get('returned_by', '—')}`)**  \n"
                             f"Remarks: *{pw_h.get('return_remarks', '')}*"
                         )
                     elif cur_stamp["status"] == "SUPERSEDED":
                         st.error(
-                            f"**SUPERSEDED — {disp_hdr} · {cur_stamp['rev']}** "
-                            f"(Latest: `{cur_stamp['latest_rev']}` · `{cur_stamp['latest_hash']}`)"
+                            f"**SUPERSEDED · {cur_stamp['rev']}** "
+                            f"(Latest approved revision is `{cur_stamp['latest_rev']}` · `{cur_stamp['latest_hash']}`)"
                         )
                     else:
                         latest_hint = (
@@ -10209,8 +10310,9 @@ def main():
                             else "Not published yet"
                         )
                         st.warning(
-                            f"**DRAFT — {disp_hdr}** | Hash: `{cur_stamp['short_hash']}` | {latest_hint}"
+                            f"**DRAFT** | Hash: `{cur_stamp['short_hash']}` | {latest_hint}"
                         )
+
                 with hs2:
                     active_vc_stn = str(live_meta_vc.get("STATION", "")).strip()
                     if st.button("↻ Refresh", width="stretch", key="vc_btn_refresh_reg", help="Reload this station's registry from cloud"):
@@ -10219,328 +10321,489 @@ def main():
                         vc_load_registry(force_refresh=True, station=active_vc_stn)
                         st.toast("Station registry refreshed.", icon="🔄")
                         st.rerun()
-                    if lazy_dl_vc and gas_active:
-                        def _build_full_div_xlsx():
-                            full_r, _ = vc_load_registry(force_refresh=True, full=True)
-                            return vc_build_master_register_xlsx(full_r)
-                        reg_xlsx_payload = _build_full_div_xlsx
+
+                with hs3:
+                    def _render_drive_admin_menu():
+                        if gas_active:
+                            cur_stn_slug = _vc_safe_slug(live_meta_vc.get("STATION", "")).upper()
+                            stn_link_info = (st.session_state.get("_vc_station_sheet_links") or {}).get(cur_stn_slug) or {}
+                            dash_url_now = (st.session_state.get("_gas_last_meta") or {}).get("sheet_url", "")
+                            users_dir_url_now = (st.session_state.get("_gas_last_meta") or {}).get("users_directory_url", "")
+                            st.markdown("**Google Sheets & Drive Links**")
+                            any_lnk = False
+                            if stn_link_info.get("sheet_url"):
+                                st.markdown(f"- [Open {cur_stn_slug}_CTR_Register]({stn_link_info['sheet_url']})")
+                                any_lnk = True
+                            if stn_link_info.get("folder_url"):
+                                st.markdown(f"- [Open {cur_stn_slug} Drive Folder]({stn_link_info['folder_url']})")
+                                any_lnk = True
+                            if dash_url_now:
+                                st.markdown(f"- [Open Division Dashboard]({dash_url_now})")
+                                any_lnk = True
+                            if users_dir_url_now:
+                                st.markdown(f"- [Manage Users Directory (Admin)]({users_dir_url_now})")
+                                any_lnk = True
+                            if not any_lnk:
+                                st.caption("Please click **Refresh** once to load live Google Drive links.")
+                            st.markdown("---")
+                        if lazy_dl_vc and gas_active:
+                            def _build_full_div_xlsx():
+                                full_r, _ = vc_load_registry(force_refresh=True, full=True)
+                                return vc_build_master_register_xlsx(full_r)
+                            reg_xlsx_payload = _build_full_div_xlsx
+                        else:
+                            reg_xlsx_payload = vc_build_master_register_xlsx(vc_registry)
+                        st.download_button(
+                            "Export Master Register (.xlsx)",
+                            data=reg_xlsx_payload,
+                            file_name="CTR_Master_Drawing_Register.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            width="stretch",
+                            help="Export full division Master Drawing Register for CRS / S&T audits",
+                            key="vc_dl_master_reg",
+                        )
+                        if demo_pins_list:
+                            st.info(
+                                "Demo PINs are active (" + ", ".join(f"`{d}`" for d in demo_pins_list) + "). "
+                                "Please set `SSE_PIN`, `ASTE_PIN`, and `APPROVER_PIN` in Streamlit Cloud Secrets "
+                                "(or set individual `Personal_PIN` values in `CTR_Users_Directory`) for production."
+                            )
+
+                    if hasattr(st, "popover"):
+                        with st.popover("Drive & Admin", width="stretch"):
+                            _render_drive_admin_menu()
                     else:
-                        reg_xlsx_payload = vc_build_master_register_xlsx(vc_registry)
-                    st.download_button(
-                        "Master Register .xlsx",
-                        data=reg_xlsx_payload,
-                        file_name="CTR_Master_Drawing_Register.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        width="stretch",
-                        help="Export full division Master Drawing Register for CRS / S&T audits",
-                        key="vc_dl_master_reg",
-                    )
+                        with st.expander("Drive & Admin", expanded=False):
+                            _render_drive_admin_menu()
 
-                if gas_active:
-                    cur_stn_slug = _vc_safe_slug(live_meta_vc.get("STATION", "")).upper()
-                    stn_link_info = (st.session_state.get("_vc_station_sheet_links") or {}).get(cur_stn_slug) or {}
-                    dash_url_now = (st.session_state.get("_gas_last_meta") or {}).get("sheet_url", "")
-                    sheet_links_md = []
-                    if stn_link_info.get("sheet_url"):
-                        sheet_links_md.append(f"[Open {cur_stn_slug}_CTR_Register]({stn_link_info['sheet_url']})")
-                    if stn_link_info.get("folder_url"):
-                        sheet_links_md.append(f"[Open {cur_stn_slug} Drive Folder]({stn_link_info['folder_url']})")
-                    if dash_url_now:
-                        sheet_links_md.append(f"[Open Division Dashboard]({dash_url_now})")
-                    users_dir_url_now = (st.session_state.get("_gas_last_meta") or {}).get("users_directory_url", "")
-                    if users_dir_url_now:
-                        sheet_links_md.append(f"[Manage Users Directory (Admin)]({users_dir_url_now})")
-                    if sheet_links_md:
-                        st.caption(" · ".join(sheet_links_md))
-
-                demo_pins_list = _vc_any_default_role_pins()
-                if demo_pins_list:
-                    st.info(
-                        "Demo PINs active (" + ", ".join(f"`{d}`" for d in demo_pins_list) + "). "
-                        "Set `SSE_PIN`, `ASTE_PIN`, and `APPROVER_PIN` in Streamlit Cloud Secrets (or set individual `Personal_PIN` in `CTR_Users_Directory`)."
-                    )
                 if vc_registry_err:
                     st.error(f"Registry sync notice: {vc_registry_err}")
 
-            d_entry_cur = (vc_registry.get("drawings") or {}).get(cur_stamp["drg_key"])
-            revs_cur = (d_entry_cur or {}).get("revisions", [])
-            active_pw = (d_entry_cur or {}).get("pending_workflow") if isinstance((d_entry_cur or {}).get("pending_workflow"), dict) else None
-            active_pw_stage = str((active_pw or {}).get("stage", "")).upper()
+            # ---- 3 CLEAN FULL-WIDTH SUB-TABS ----
+            subtab_opts = [
+                "1 · Checking & Approval",
+                "2 · Revisions & Signed PDFs",
+                "3 · Site Cross-Check",
+            ]
+            if st.session_state.get("vc_subtab") not in subtab_opts:
+                st.session_state["vc_subtab"] = subtab_opts[0]
+            if st.session_state.get("vc_subtab_radio") not in subtab_opts:
+                st.session_state["vc_subtab_radio"] = st.session_state["vc_subtab"]
 
-            # Division-wide Person-Aware Pending Actions Inbox (Role + Designation + Pending With Me / Sent Tracking)
+            def _fmt_subtab(lbl: str) -> str:
+                if lbl == "1 · Checking & Approval" and pending_counts["workflow_total"] > 0:
+                    return f"{lbl} ({pending_counts['workflow_total']})"
+                if lbl == "2 · Revisions & Signed PDFs" and pending_counts["signed_pdf"] > 0:
+                    return f"{lbl} ({pending_counts['signed_pdf']} Pending PDF)"
+                return lbl
+
+            vc_active_subtab = st.radio(
+                "Version Control Section",
+                options=subtab_opts,
+                horizontal=True,
+                format_func=_fmt_subtab,
+                label_visibility="collapsed",
+                key="vc_subtab_radio",
+            )
+            st.session_state["vc_subtab"] = vc_active_subtab
+
+            # ---- SHARED HELPER: CONTROLLED USERS_DIRECTORY DESIGNATION PICKER ----
+            def _pick_designation(container, label: str, role_code: str, preferred: str, key_id: str) -> str:
+                pref_clean = str(preferred or "").strip()
+                cands = vc_get_role_designations(
+                    role_code,
+                    extra_candidates=[pref_clean] if pref_clean else [],
+                    pending_wf=div_pending_wf,
+                    pending_sigs=div_pending_sigs,
+                )
+                other_opt = "Other (Type manually)..."
+                opts = cands + [other_opt]
+                def_idx = 0
+                if pref_clean:
+                    for idx_c, c_val in enumerate(cands):
+                        if c_val.upper() == pref_clean.upper():
+                            def_idx = idx_c
+                            break
+                picked = container.selectbox(label, options=opts, index=def_idx, key=f"{key_id}_sel")
+                if picked == other_opt:
+                    return container.text_input(
+                        f"Please enter {label}",
+                        value=pref_clean,
+                        placeholder="e.g., DSTE/KUR or SR.DSTE/KUR",
+                        key=f"{key_id}_txt",
+                    ).strip()
+                return picked
+
+            # ---- UNIFIED "ACTING AS" BAR (Visible on Sub-Tabs 1 & 2; hidden on Site Cross-Check) ----
             all_pending_items = div_pending_wf
             all_pending_sigs = div_pending_sigs
-            if all_pending_items or all_pending_sigs:
+            role_opts = ["All Roles", "SSE", "ASTE/DSTE", "Dy.CSTE/Sr.DSTE"]
+            if st.session_state.get("vc_queue_role_view") not in role_opts:
+                st.session_state["vc_queue_role_view"] = "All Roles"
+
+            selected_person = "ALL"
+            acting_role_code = ""
+            if vc_active_subtab in ("1 · Checking & Approval", "2 · Revisions & Signed PDFs"):
                 with st.container(border=True):
-                    st.markdown(
-                        f'<div class="nav-eyebrow">Pending Actions Inbox — All Stations '
-                        f'({pending_counts["workflow_total"]} Pending Checking/Approval · {pending_counts["signed_pdf"]} Pending Signed PDF Upload to Drive)</div>',
-                        unsafe_allow_html=True,
-                    )
-                    role_opts = ["All Roles", "SSE", "ASTE/DSTE", "Dy.CSTE/Sr.DSTE"]
-                    if st.session_state.get("vc_queue_role_view") not in role_opts:
-                        st.session_state["vc_queue_role_view"] = "All Roles"
-
-                    role_view = st.radio(
-                        "View As",
-                        options=role_opts,
-                        horizontal=True,
-                        format_func=lambda rl: (
-                            f"All ({pending_counts['total']})" if rl == "All Roles"
-                            else (f"SSE ({pending_counts['returned']} Returned)" if rl == "SSE"
-                            else (f"ASTE/DSTE ({pending_counts['aste']})" if rl == "ASTE/DSTE"
-                            else f"Dy.CSTE/Sr.DSTE ({pending_counts['officer']} Approve · {pending_counts['signed_pdf']} Upload PDF)"))
-                        ),
-                        key="vc_queue_role_view",
-                    )
-
-                    all_inbox_stns = sorted({
-                        str(it.get("station", "") or it.get("station_slug", "")).strip()
-                        for it in (all_pending_items + all_pending_sigs)
-                        if str(it.get("station", "") or it.get("station_slug", "")).strip()
-                    })
-
-                    selected_person = "ALL"
-                    tray_mode = "Pending With Me"
-                    if role_view != "All Roles":
-                        role_code_for_dir = vc_normalize_role(role_view)
-                        person_list = vc_get_role_designations(
-                            role_code_for_dir,
-                            pending_wf=all_pending_items,
-                            pending_sigs=all_pending_sigs,
-                        )
-                        all_lbl = {"SSE": "All SSEs", "ASTE/DSTE": "All ASTE/DSTEs", "Dy.CSTE/Sr.DSTE": "All Dy.CSTE/Sr.DSTEs"}[role_view]
-                        person_opts = ["ALL"] + person_list
-                        f1, f2, f3 = st.columns([1.5, 1.15, 1.05], vertical_alignment="bottom")
-                        selected_person = f1.selectbox(
-                            f"Select {role_view}",
-                            options=person_opts,
-                            index=0,
-                            format_func=lambda p: (
-                                f"{all_lbl} ({vc_count_pending_for_person(role_view, 'ALL', all_pending_items, all_pending_sigs)})"
-                                if p == "ALL"
-                                else f"{p} ({vc_count_pending_for_person(role_view, p, all_pending_items, all_pending_sigs)})"
+                    act_c1, act_c2 = st.columns([2.25, 1.35], vertical_alignment="center")
+                    with act_c1:
+                        role_view = st.radio(
+                            "Acting As Role",
+                            options=role_opts,
+                            horizontal=True,
+                            format_func=lambda rl: (
+                                f"All ({pending_counts['total']})" if rl == "All Roles"
+                                else (f"SSE ({pending_counts['returned']} Returned)" if rl == "SSE"
+                                else (f"ASTE/DSTE ({pending_counts['aste']})" if rl == "ASTE/DSTE"
+                                else f"Dy.CSTE/Sr.DSTE ({pending_counts['officer']} App · {pending_counts['signed_pdf']} PDF)"))
                             ),
-                            key=f"vc_inbox_person_{role_code_for_dir}",
+                            key="vc_queue_role_view",
                         )
-                        if selected_person != "ALL":
-                            tray_mode = f2.selectbox(
+                    with act_c2:
+                        if role_view != "All Roles":
+                            acting_role_code = vc_normalize_role(role_view)
+                            person_list = vc_get_role_designations(
+                                acting_role_code,
+                                pending_wf=all_pending_items,
+                                pending_sigs=all_pending_sigs,
+                            )
+                            all_lbl = {
+                                "SSE": "All SSEs",
+                                "ASTE/DSTE": "All ASTE/DSTEs",
+                                "Dy.CSTE/Sr.DSTE": "All Dy.CSTE/Sr.DSTEs",
+                            }[role_view]
+                            selected_person = st.selectbox(
+                                f"Your Designation ({role_view})",
+                                options=["ALL"] + person_list,
+                                index=0,
+                                format_func=lambda p: (
+                                    f"{all_lbl} ({vc_count_pending_for_person(role_view, 'ALL', all_pending_items, all_pending_sigs)})"
+                                    if p == "ALL"
+                                    else f"{p} ({vc_count_pending_for_person(role_view, p, all_pending_items, all_pending_sigs)})"
+                                ),
+                                key=f"vc_inbox_person_{acting_role_code}",
+                            )
+                        else:
+                            st.caption("Please select your role & designation to filter your inbox and pre-fill forms automatically.")
+            else:
+                role_view = st.session_state.get("vc_queue_role_view", "All Roles")
+
+            # ===============================================================
+            # SUB-TAB 1: 1 · CHECKING & APPROVAL
+            # ===============================================================
+            if vc_active_subtab == "1 · Checking & Approval":
+                # ---- 1A. COLLAPSIBLE PENDING ACTIONS INBOX (Auto-collapses after loading a sheet) ----
+                has_any_pending = bool(all_pending_items or all_pending_sigs)
+                inbox_hdr = (
+                    f"Pending Actions Inbox — {pending_counts['workflow_total']} Checking/Approval · "
+                    f"{pending_counts['signed_pdf']} Pending Signed PDF Upload"
+                    if has_any_pending
+                    else "Pending Actions Inbox — All Clear (0 Pending)"
+                )
+                inbox_exp_default = bool(st.session_state.get("_vc_inbox_expanded", True)) if has_any_pending else False
+                with st.expander(inbox_hdr, expanded=inbox_exp_default):
+                    if not has_any_pending:
+                        st.caption("All drawings across the division are clear — there are no pending approvals or unsigned PDFs.")
+                    else:
+                        all_inbox_stns = sorted({
+                            str(it.get("station", "") or it.get("station_slug", "")).strip()
+                            for it in (all_pending_items + all_pending_sigs)
+                            if str(it.get("station", "") or it.get("station_slug", "")).strip()
+                        })
+                        tray_mode = "Pending With Me"
+                        if role_view != "All Roles" and selected_person != "ALL":
+                            if1, if2 = st.columns([1.2, 1.2], vertical_alignment="bottom")
+                            tray_mode = if1.selectbox(
                                 "Tray View",
                                 options=["Pending With Me", "Sent / Tracking"],
                                 index=0,
-                                key=f"vc_inbox_tray_{role_code_for_dir}",
+                                key=f"vc_inbox_tray_{acting_role_code}",
+                            )
+                            pick_q_stn = if2.selectbox(
+                                "Station Filter",
+                                options=["All Stations"] + all_inbox_stns,
+                                index=0,
+                                key="vc_queue_filter_stn",
                             )
                         else:
-                            f2.caption("Tip: Select your designation to see drawings forwarded to you (or keep **All** for look-after charge).")
-                        pick_q_stn = f3.selectbox(
-                            "Station Filter",
-                            options=["All Stations"] + all_inbox_stns,
-                            index=0,
-                            key="vc_queue_filter_stn",
-                        )
-                    else:
-                        pick_q_stn = st.selectbox(
-                            "Station Filter",
-                            options=["All Stations"] + all_inbox_stns,
-                            index=0,
-                            key="vc_queue_filter_stn",
-                        )
+                            if1, if2 = st.columns([1.6, 1.0], vertical_alignment="center")
+                            if1.caption("Please click any row in the table below to select a drawing, then click **Load Selected Sheet** (keep **All** selected for look-after charge).")
+                            pick_q_stn = if2.selectbox(
+                                "Station Filter",
+                                options=["All Stations"] + all_inbox_stns,
+                                index=0,
+                                label_visibility="collapsed",
+                                key="vc_queue_filter_stn",
+                            )
 
-                    filtered_pending, filtered_sigs = vc_filter_person_inbox(
-                        pending_wf=all_pending_items,
-                        pending_sigs=all_pending_sigs,
-                        role_view=role_view,
-                        selected_person=selected_person,
-                        tray_mode=tray_mode,
-                        station_filter=pick_q_stn,
-                    )
-                    show_sig_tab = (role_view in ("All Roles", "Dy.CSTE/Sr.DSTE")) and (tray_mode == "Pending With Me")
-
-                    def _render_wf_queue_panel(items_list: List[Dict]):
-                        if not items_list:
-                            if tray_mode == "Sent / Tracking" and selected_person != "ALL":
-                                st.caption(f"No forwarded drawings currently in transit from **{selected_person}**.")
-                            elif selected_person != "ALL":
-                                st.caption(f"No pending drawings currently assigned to **{selected_person}**.")
-                            else:
-                                empty_hint = {
-                                    "SSE": "No drawings returned to SSE.",
-                                    "ASTE/DSTE": "No drawings currently pending ASTE/DSTE check & hard copy signing.",
-                                    "Dy.CSTE/Sr.DSTE": "No drawings currently pending Dy.CSTE/Sr.DSTE approval.",
-                                    "All Roles": "No pending checking or approval drawings match the selected station.",
-                                }[role_view]
-                                st.caption(empty_hint)
-                            return
-                        q_rows = [
-                            {
-                                "Station": it.get("station", ""),
-                                "Drawing": f"{it.get('location', '')} / SH-{it.get('sheet', '')}",
-                                "Rev": it.get("target_rev", ""),
-                                "Site / Online Status": vc_format_stage_label(it.get("stage", "")),
-                                "Sent By": _vc_item_from_user(it) or "—",
-                                "Pending With": _vc_item_pending_with(it) or "Unassigned",
-                                "Hash": it.get("draft_short_hash", ""),
-                                "Particulars / Remarks": it.get("return_remarks") if it.get("stage") == "RETURNED" else it.get("particulars", ""),
-                            }
-                            for it in items_list
-                        ]
-                        st.dataframe(pd.DataFrame(q_rows), hide_index=True, width="stretch", height=min(200, 42 + 35 * len(q_rows)))
-                        ql1, ql2 = st.columns([2.3, 1.0], vertical_alignment="bottom")
-                        q_keys = [it["dkey"] for it in items_list]
-                        q_map = {it["dkey"]: it for it in items_list}
-                        pick_q = ql1.selectbox(
-                            "Load Pending Sheet into Workbench (Restores Exact Layout & Symbol Tuning)",
-                            options=q_keys,
-                            format_func=lambda k: (
-                                f"{q_map[k].get('station', '')} / {q_map[k].get('location', '')} / SH-{q_map[k].get('sheet', '')} "
-                                f"· {q_map[k].get('target_rev', '')} [{vc_format_stage_label(q_map[k].get('stage', ''))}"
-                                + (f" → {_vc_item_pending_with(q_map[k])}" if _vc_item_pending_with(q_map[k]) else "")
-                                + "]"
-                            ),
-                            key="vc_queue_pick",
+                        filtered_pending, filtered_sigs = vc_filter_person_inbox(
+                            pending_wf=all_pending_items,
+                            pending_sigs=all_pending_sigs,
+                            role_view=role_view,
+                            selected_person=selected_person,
+                            tray_mode=tray_mode,
+                            station_filter=pick_q_stn,
                         )
-                        if ql2.button("Load Pending Sheet", type="primary", width="stretch", key="vc_btn_load_pending_q"):
-                            item_load = q_map[pick_q]
-                            snap_p, err_p = vc_load_snapshot(item_load.get("snapshot_path", ""), item_load.get("snapshot_file_id", ""))
-                            if snap_p:
-                                restored_meta = _vc_restore_snapshot_into_workbench(selected_idx, snap_p)
-                                st.toast(
-                                    f"Loaded {restored_meta.get('STATION', '')} / SH-{restored_meta.get('SHEET', '')} ({item_load.get('target_rev', '')}) with exact symbol tuning.",
-                                    icon="📂",
-                                )
-                                st.rerun()
-                            else:
-                                st.error(err_p or "Could not load pending snapshot.")
+                        show_sig_tab = (role_view in ("All Roles", "Dy.CSTE/Sr.DSTE")) and (tray_mode == "Pending With Me")
 
-                    def _render_sig_queue_panel(sigs_list: List[Dict]):
-                        if not sigs_list:
-                            st.caption("All approved drawings for this filter already have their signed hard copy PDF uploaded to Drive.")
-                            return
-                        s_rows = [
-                            {
-                                "Station": it.get("station", ""),
-                                "Drawing": f"{it.get('location', '')} / SH-{it.get('sheet', '')}",
-                                "Approved Rev": it.get("rev", ""),
-                                "Hash": it.get("short_hash", ""),
-                                "Approved By (Dy.CSTE/Sr.DSTE)": it.get("approved_by", "") or "—",
-                                "Date": it.get("approved_date", "") or "—",
-                                "Signature Mode": it.get("signature_mode", "") or "—",
-                            }
-                            for it in sigs_list
-                        ]
-                        st.dataframe(pd.DataFrame(s_rows), hide_index=True, width="stretch", height=min(200, 42 + 35 * len(s_rows)))
-                        sl1, sl2 = st.columns([2.3, 1.0], vertical_alignment="bottom")
-                        s_keys = [it["dkey"] for it in sigs_list]
-                        s_map = {it["dkey"]: it for it in sigs_list}
-                        pick_s = sl1.selectbox(
-                            "Select Approved Sheet to Upload Signed Hard Copy PDF to Drive (Step 2)",
-                            options=s_keys,
-                            format_func=lambda k: f"{s_map[k].get('station', '')} / {s_map[k].get('location', '')} / SH-{s_map[k].get('sheet', '')} · {s_map[k].get('rev', '')} ({s_map[k].get('approved_by', '')})",
-                            key="vc_sig_queue_pick",
-                        )
-                        if sl2.button("Load for Drive Upload", width="stretch", key="vc_btn_load_sig_q"):
-                            s_load = s_map[pick_s]
-                            snap_s, err_s = vc_load_snapshot(s_load.get("snapshot_path", ""), s_load.get("snapshot_file_id", ""))
-                            if snap_s:
-                                restored_meta = _vc_restore_snapshot_into_workbench(selected_idx, snap_s)
-                                st.session_state["_vc_expand_step2"] = True
-                                st.toast(
-                                    f"Loaded {restored_meta.get('STATION', '')} / SH-{restored_meta.get('SHEET', '')} ({s_load.get('rev', '')}) — upload signed PDF to Drive in Step 2 below.",
-                                    icon="✍️",
-                                )
-                                st.rerun()
-                            else:
-                                cur_m, cur_d = st.session_state["sheets"][selected_idx]
-                                upd_m = dict(cur_m)
-                                upd_m["STATION"] = s_load.get("station", upd_m.get("STATION", ""))
-                                upd_m["LOCATION"] = s_load.get("location", upd_m.get("LOCATION", ""))
-                                upd_m["SHEET"] = s_load.get("sheet", upd_m.get("SHEET", ""))
-                                if s_load.get("drg_no"):
-                                    upd_m["DRG_NO"] = s_load["drg_no"]
-                                _commit_df_mutation(selected_idx, upd_m, cur_d)
-                                vc_load_registry(force_refresh=False, station=upd_m["STATION"])
-                                st.session_state["_vc_expand_step2"] = True
-                                st.toast(f"Targeted {upd_m['STATION']} / SH-{upd_m['SHEET']} for Step 2 Drive PDF upload.", icon="✍️")
-                                st.rerun()
+                        def _render_wf_queue_panel(items_list: List[Dict]):
+                            if not items_list:
+                                if tray_mode == "Sent / Tracking" and selected_person != "ALL":
+                                    st.caption(f"No forwarded drawings are currently in transit from **{selected_person}**.")
+                                elif selected_person != "ALL":
+                                    st.caption(f"No pending drawings are currently assigned to **{selected_person}**.")
+                                else:
+                                    empty_hint = {
+                                        "SSE": "No drawings are currently returned to SSE.",
+                                        "ASTE/DSTE": "No drawings are currently pending ASTE/DSTE check & hard copy signing.",
+                                        "Dy.CSTE/Sr.DSTE": "No drawings are currently pending Dy.CSTE/Sr.DSTE approval.",
+                                        "All Roles": "No pending checking or approval drawings match the selected station.",
+                                    }[role_view]
+                                    st.caption(empty_hint)
+                                return
+                            q_rows = [
+                                {
+                                    "Station": it.get("station", ""),
+                                    "Drawing": f"{it.get('location', '')} / SH-{it.get('sheet', '')}",
+                                    "Rev": it.get("target_rev", ""),
+                                    "Site / Online Status": vc_format_stage_label(it.get("stage", "")),
+                                    "Sent By": _vc_item_from_user(it) or "—",
+                                    "Pending With": _vc_item_pending_with(it) or "Unassigned",
+                                    "Hash": it.get("draft_short_hash", ""),
+                                    "Particulars / Remarks": it.get("return_remarks") if it.get("stage") == "RETURNED" else it.get("particulars", ""),
+                                }
+                                for it in items_list
+                            ]
+                            sel_wf_idx = _vc_render_selectable_table(
+                                pd.DataFrame(q_rows),
+                                key=f"vc_wf_tbl_{acting_role_code}_{pick_q_stn}",
+                                height=min(210, 42 + 35 * len(q_rows)),
+                            )
+                            item_load = items_list[sel_wf_idx]
+                            ql1, ql2 = st.columns([2.6, 1.0], vertical_alignment="center")
+                            ql1.caption(
+                                f"Selected: **{item_load.get('station', '')} / {item_load.get('location', '')} / SH-{item_load.get('sheet', '')}** "
+                                f"· `{item_load.get('target_rev', '')}` ({vc_format_stage_label(item_load.get('stage', ''))})"
+                            )
+                            if ql2.button("Load Selected Sheet", type="primary", width="stretch", key="vc_btn_load_pending_q"):
+                                snap_p, err_p = vc_load_snapshot(item_load.get("snapshot_path", ""), item_load.get("snapshot_file_id", ""))
+                                if snap_p:
+                                    restored_meta = _vc_restore_snapshot_into_workbench(selected_idx, snap_p)
+                                    st.session_state["_vc_inbox_expanded"] = False
+                                    st.toast(
+                                        f"Loaded {restored_meta.get('STATION', '')} / SH-{restored_meta.get('SHEET', '')} ({item_load.get('target_rev', '')}) with exact symbol tuning.",
+                                        icon="📂",
+                                    )
+                                    st.rerun()
+                                else:
+                                    st.error(err_p or "Could not load pending snapshot.")
 
-                    if show_sig_tab:
-                        q_tab1, q_tab2 = st.tabs([
-                            f"Pending Checking & Approval ({len(filtered_pending)})",
-                            f"Approved — Pending Signed PDF Upload ({len(filtered_sigs)})",
-                        ])
-                        with q_tab1:
+                        def _render_sig_queue_panel(sigs_list: List[Dict]):
+                            if not sigs_list:
+                                st.caption("All approved drawings for this filter already have their signed hard copy PDF uploaded to Drive.")
+                                return
+                            s_rows = [
+                                {
+                                    "Station": it.get("station", ""),
+                                    "Drawing": f"{it.get('location', '')} / SH-{it.get('sheet', '')}",
+                                    "Approved Rev": it.get("rev", ""),
+                                    "Hash": it.get("short_hash", ""),
+                                    "Approved By (Dy.CSTE/Sr.DSTE)": it.get("approved_by", "") or "—",
+                                    "Date": it.get("approved_date", "") or "—",
+                                    "Signature Mode": it.get("signature_mode", "") or "—",
+                                }
+                                for it in sigs_list
+                            ]
+                            sel_sig_idx = _vc_render_selectable_table(
+                                pd.DataFrame(s_rows),
+                                key=f"vc_sig_tbl_{acting_role_code}_{pick_q_stn}",
+                                height=min(210, 42 + 35 * len(s_rows)),
+                            )
+                            s_load = sigs_list[sel_sig_idx]
+                            sl1, sl2 = st.columns([2.6, 1.0], vertical_alignment="center")
+                            sl1.caption(
+                                f"Selected: **{s_load.get('station', '')} / {s_load.get('location', '')} / SH-{s_load.get('sheet', '')}** "
+                                f"· `{s_load.get('rev', '')}` (Approved by `{s_load.get('approved_by', '—')}`)"
+                            )
+                            if sl2.button("Load for Drive Upload →", type="primary", width="stretch", key="vc_btn_load_sig_q"):
+                                snap_s, _ = vc_load_snapshot(s_load.get("snapshot_path", ""), s_load.get("snapshot_file_id", ""))
+                                if snap_s:
+                                    restored_meta = _vc_restore_snapshot_into_workbench(selected_idx, snap_s)
+                                    st.session_state["_vc_inbox_expanded"] = False
+                                    st.session_state["_vc_subtab_jump"] = "2 · Revisions & Signed PDFs"
+                                    st.toast(
+                                        f"Loaded {restored_meta.get('STATION', '')} / SH-{restored_meta.get('SHEET', '')} ({s_load.get('rev', '')}) — please upload the signed PDF below.",
+                                        icon="✍️",
+                                    )
+                                    st.rerun()
+                                else:
+                                    cur_m, cur_d = st.session_state["sheets"][selected_idx]
+                                    upd_m = dict(cur_m)
+                                    upd_m["STATION"] = s_load.get("station", upd_m.get("STATION", ""))
+                                    upd_m["LOCATION"] = s_load.get("location", upd_m.get("LOCATION", ""))
+                                    upd_m["SHEET"] = s_load.get("sheet", upd_m.get("SHEET", ""))
+                                    if s_load.get("drg_no"):
+                                        upd_m["DRG_NO"] = s_load["drg_no"]
+                                    _commit_df_mutation(selected_idx, upd_m, cur_d)
+                                    vc_load_registry(force_refresh=False, station=upd_m["STATION"])
+                                    st.session_state["_vc_inbox_expanded"] = False
+                                    st.session_state["_vc_subtab_jump"] = "2 · Revisions & Signed PDFs"
+                                    st.toast(f"Targeted {upd_m['STATION']} / SH-{upd_m['SHEET']} — please upload the signed PDF below.", icon="✍️")
+                                    st.rerun()
+
+                        if show_sig_tab:
+                            q_tab1, q_tab2 = st.tabs([
+                                f"Pending Checking & Approval ({len(filtered_pending)})",
+                                f"Approved — Pending Signed PDF Upload ({len(filtered_sigs)})",
+                            ])
+                            with q_tab1:
+                                _render_wf_queue_panel(filtered_pending)
+                            with q_tab2:
+                                _render_sig_queue_panel(filtered_sigs)
+                        else:
                             _render_wf_queue_panel(filtered_pending)
-                        with q_tab2:
-                            _render_sig_queue_panel(filtered_sigs)
+
+                # ---- 1B. COMPACT 3-STEP VISUAL PROGRESS STEPPER ----
+                s1_done = active_pw_stage in ("PENDING_ASTE", "PENDING_APPROVAL")
+                s2_done = active_pw_stage == "PENDING_APPROVAL"
+                s3_done = cur_stamp["status"] == "APPROVED" and not active_pw_stage
+
+                def _step_chip(title: str, state: str) -> str:
+                    if state == "done":
+                        bg, bdr, col, ico = "#DCFCE7", "#86EFAC", "#166534", "✓"
+                    elif state == "active":
+                        bg, bdr, col, ico = "#DBEAFE", "#60A5FA", "#1E40AF", "▶"
+                    elif state == "returned":
+                        bg, bdr, col, ico = "#FFEDD5", "#FDBA74", "#9A3412", "↩"
                     else:
-                        _render_wf_queue_panel(filtered_pending)
+                        bg, bdr, col, ico = "#F8FAFC", "#E2E8F0", "#64748B", "○"
+                    return (
+                        f'<div style="flex:1;min-width:190px;background:{bg};border:1px solid {bdr};'
+                        f'color:{col};border-radius:6px;padding:7px 10px;font-size:0.78rem;font-weight:600;'
+                        f'text-align:center;">{ico} {title}</div>'
+                    )
 
-            vcol1, vcol2 = st.columns([1.15, 1.15], gap="medium")
+                s1_st = "done" if (s1_done or s3_done) else ("returned" if active_pw_stage == "RETURNED" else "active")
+                s2_st = "done" if (s2_done or s3_done) else ("active" if active_pw_stage == "PENDING_ASTE" else "idle")
+                s3_st = "done" if s3_done else ("active" if active_pw_stage == "PENDING_APPROVAL" else "idle")
+                st.markdown(
+                    '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:6px 0 8px 0;">'
+                    + _step_chip("1. SSE Check & Hard Copy", s1_st)
+                    + '<span style="color:#94A3B8;font-weight:700;">→</span>'
+                    + _step_chip("2. ASTE/DSTE Check & Hard Copy", s2_st)
+                    + '<span style="color:#94A3B8;font-weight:700;">→</span>'
+                    + _step_chip("3. Dy.CSTE/Sr.DSTE Approve & Drive Upload", s3_st)
+                    + '</div>',
+                    unsafe_allow_html=True,
+                )
 
-            with vcol1:
-                with st.expander("1. 3-Level Checking, Hard Copy Signing & Approval (SSE → ASTE/DSTE → Dy.CSTE/Sr.DSTE)", expanded=True):
-                    s1_done = active_pw_stage in ("PENDING_ASTE", "PENDING_APPROVAL")
-                    s2_done = active_pw_stage == "PENDING_APPROVAL"
-                    s3_done = cur_stamp["status"] == "APPROVED" and not active_pw_stage
-                    st1_txt = "✅ 1. SSE Checked & Hard Copy Sent" if (s1_done or s3_done) else ("↩ 1. SSE Revise & Resubmit" if active_pw_stage == "RETURNED" else "① 1. SSE Check & Sign Hard Copy")
-                    st2_txt = "✅ 2. ASTE/DSTE Checked & Hard Copy Sent" if (s2_done or s3_done) else ("▶ 2. ASTE/DSTE Check & Sign Hard Copy" if active_pw_stage == "PENDING_ASTE" else "② 2. ASTE/DSTE Check & Sign")
-                    st3_txt = "✅ 3. Approved by Dy.CSTE/Sr.DSTE" if s3_done else ("▶ 3. Dy.CSTE/Sr.DSTE Approve & Upload" if active_pw_stage == "PENDING_APPROVAL" else "③ 3. Dy.CSTE/Sr.DSTE Approve")
-                    st.markdown(f"**Site + Online Flow:** `{st1_txt}` &nbsp;→&nbsp; `{st2_txt}` &nbsp;→&nbsp; `{st3_txt}`")
+                # ---- 1C. COLLAPSIBLE INLINE A3 DRAWING PREVIEW (Inspect without leaving Tab 04) ----
+                with st.expander("Inspect Loaded A3 Drawing (Preview Before Signing / Approving)", expanded=False):
+                    prev_meta, prev_df, prev_alts = live_meta_vc, live_df_vc, cur_alts_vc
+                    prev_place = st.session_state["symbol_placement"]
+                    prev_grp = st.session_state["group_style"]
+                    prev_scale = float(st.session_state["symbol_scale"])
+                    prev_pins = bool(st.session_state["show_symbol_pin_nums"])
+                    prev_adjs = st.session_state["symbol_adjustments"]
+                    prev_sid = selected_idx
+                    prev_label = "Active Workbench Sheet"
 
+                    if active_pw and active_pw_stage in ("PENDING_ASTE", "PENDING_APPROVAL") and not cur_stamp.get("matched_pending"):
+                        snap_prev, _ = vc_load_snapshot(active_pw.get("snapshot_path", ""), active_pw.get("snapshot_file_id", ""))
+                        if snap_prev:
+                            prev_meta = dict(DEFAULT_META)
+                            prev_meta.update(snap_prev.get("meta") or {})
+                            prev_df = normalize_editor_df(pd.DataFrame(snap_prev.get("rows", []), columns=TERMINAL_COLUMNS))
+                            prev_alts = list(snap_prev.get("alterations") or [])
+                            rs_p = snap_prev.get("render_settings") or {}
+                            prev_place = str(rs_p.get("symbol_placement", prev_place))
+                            prev_grp = str(rs_p.get("group_style", prev_grp))
+                            prev_scale = float(rs_p.get("symbol_scale", prev_scale))
+                            prev_pins = bool(rs_p.get("show_symbol_pin_nums", prev_pins))
+                            prev_adjs = {}
+                            for sk, sv in (rs_p.get("symbol_adjustments") or {}).items():
+                                pts = str(sk).split("|")
+                                if len(pts) == 3:
+                                    try:
+                                        prev_adjs[(0, pts[0], int(pts[1]), int(pts[2]))] = dict(sv)
+                                    except Exception:
+                                        pass
+                            prev_sid = 0
+                            prev_label = f"Exact Locked Pending Snapshot ({active_pw.get('target_rev', '')} · {active_pw.get('draft_short_hash', '')})"
+
+                    st.caption(f"Previewing: **{prev_label}** — please verify all terminals, symbols, and title block details before signing or approving.")
+                    prev_syms = prepare_symbols_for_render(all_symbols, st.session_state.get("symbol_ink_mode", "dark_crisp"))
+                    prev_imgs = _vc_build_inline_preview_images(
+                        meta=prev_meta,
+                        df=prev_df,
+                        alterations=prev_alts,
+                        symbol_library=prev_syms,
+                        auto_match_keys=custom_symbol_keys,
+                        symbol_placement=prev_place,
+                        group_style=prev_grp,
+                        symbol_scale=prev_scale,
+                        show_symbol_pin_nums=prev_pins,
+                        symbol_adjustments=prev_adjs,
+                        sheet_id=prev_sid,
+                        vc_stamp=cur_stamp,
+                    )
+                    if prev_imgs:
+                        for p_i, p_img in enumerate(prev_imgs, start=1):
+                            st.image(p_img, caption=f"A3 Sheet Preview — Page {p_i} of {len(prev_imgs)}", width="stretch")
+                    else:
+                        st.info("Inline preview requires `pypdfium2`. Please use **Tab 01** or export the A3 PDF from the top bar to inspect.")
+
+                # ---- 1D. FULL-WIDTH ACTIVE STAGE ACTION CARD ----
+                with st.container(border=True):
                     if active_pw and active_pw_stage == "RETURNED":
                         st.error(
-                            f"**Returned to SSE by {vc_format_role_label(active_pw.get('returned_role', ''))} ({active_pw.get('returned_by')}) on {str(active_pw.get('returned_at', ''))[:16]}:**  \n"
+                            f"**Returned to SSE by {vc_format_role_label(active_pw.get('returned_role', ''))} "
+                            f"(`{active_pw.get('returned_by')}`) on {str(active_pw.get('returned_at', ''))[:16]}:**  \n"
                             f"{active_pw.get('return_remarks', '')}"
                         )
 
-                    def _pick_designation(container, label: str, role_code: str, preferred: str, key_id: str) -> str:
-                        pref_clean = str(preferred or "").strip()
-                        cands = vc_get_role_designations(
-                            role_code,
-                            extra_candidates=[pref_clean] if pref_clean else [],
-                            pending_wf=div_pending_wf,
-                            pending_sigs=div_pending_sigs,
+                    # Quick nudge if already approved & awaiting Drive signed PDF upload
+                    if s3_done and latest_approved_cur and not (
+                        latest_approved_cur.get("drive_signed_file_id") or latest_approved_cur.get("signed_pdf_path")
+                    ):
+                        n1, n2 = st.columns([2.8, 1.1], vertical_alignment="center")
+                        n1.info(
+                            f"**{latest_approved_cur.get('rev')}** is approved and waiting for the scanned signed hard copy PDF to be uploaded to Google Drive."
                         )
-                        other_opt = "Other (Type manually)..."
-                        opts = cands + [other_opt]
-                        def_idx = 0
-                        if pref_clean:
-                            for idx_c, c_val in enumerate(cands):
-                                if c_val.upper() == pref_clean.upper():
-                                    def_idx = idx_c
-                                    break
-                        picked = container.selectbox(label, options=opts, index=def_idx, key=f"{key_id}_sel")
-                        if picked == other_opt:
-                            return container.text_input(
-                                f"Enter {label}",
-                                value=pref_clean,
-                                placeholder="e.g., DSTE/KUR or SR.DSTE/KUR",
-                                key=f"{key_id}_txt",
-                            ).strip()
-                        return picked
+                        if n2.button("Upload Signed PDF →", type="primary", width="stretch", key="vc_btn_jump_subtab2"):
+                            st.session_state["_vc_subtab_jump"] = "2 · Revisions & Signed PDFs"
+                            st.rerun()
 
                     # ---- LEVEL 1: SSE CHECK, SIGN HARD COPY & FORWARD TO ASTE/DSTE ----
                     if active_pw_stage not in ("PENDING_ASTE", "PENDING_APPROVAL"):
-                        st.caption("Level 1 (SSE): Check drawing, sign the physical A3 hard copy & send it to ASTE/DSTE, then forward online here.")
-                        p1, p2 = st.columns(2)
-                        sse_pref = str((active_pw or {}).get("sse_checked_by", "") or live_meta_vc.get("CHECKED_1", "") or "SSE/S/C/HND")
+                        st.markdown('<div class="nav-eyebrow">Level 1 — SSE Check, Hard Copy Signing &amp; Forward to ASTE/DSTE</div>', unsafe_allow_html=True)
+                        st.caption("Please check the drawing, sign the printed A3 hard copy and send it physically to ASTE/DSTE, then forward it online below.")
+                        p1, p2, p3 = st.columns([1.25, 1.25, 1.0])
+                        sse_pref = (
+                            selected_person
+                            if (acting_role_code == "SSE" and selected_person != "ALL")
+                            else str((active_pw or {}).get("sse_checked_by", "") or live_meta_vc.get("CHECKED_1", "") or "SSE/S/C/HND")
+                        )
                         aste_pref = str((active_pw or {}).get("forwarded_to_aste", "") or live_meta_vc.get("CHECKED_2", "") or "ASTE/C/BBS")
                         sse_by = _pick_designation(p1, "Checked & Signed Hard Copy By (SSE)", "SSE", sse_pref, f"vc_sse_by_{ver}_{selected_idx}")
                         fwd_aste = _pick_designation(p2, "Forward Hard Copy & Online To (ASTE/DSTE)", "ASTE", aste_pref, f"vc_fwd_aste_{ver}_{selected_idx}")
                         sse_pin_lbl = f"Personal PIN ({sse_by})" if vc_user_has_personal_pin("SSE", sse_by) else "SSE PIN"
-                        sse_pin = st.text_input(sse_pin_lbl, type="password", placeholder="Enter PIN", key="vc_sse_pin")
-                        pub_part = st.text_input(
+                        sse_pin = p3.text_input(sse_pin_lbl, type="password", placeholder="Please enter PIN", key="vc_sse_pin")
+
+                        r1, r2 = st.columns(2)
+                        pub_part = r1.text_input(
                             "Particulars of Alteration",
                             value=str((active_pw or {}).get("particulars", "")) if active_pw_stage == "RETURNED" else "",
                             placeholder="e.g., Initial Issue or Updated Row B 13–16",
                             key="vc_pub_part",
                         )
-                        sse_rem = st.text_input(
+                        sse_rem = r2.text_input(
                             "SSE Checking / Physical Dispatch Remarks (Optional)",
                             placeholder="e.g., Checked against site CTR-3 & signed hard copy sent to ASTE/DSTE",
                             key="vc_sse_rem",
                         )
-                        c_sm, c_aa = st.columns([1.3, 1.0], vertical_alignment="bottom")
+
+                        c_sm, c_aa, c_btn = st.columns([1.3, 0.95, 1.35], vertical_alignment="bottom")
                         pub_sig_mode = c_sm.selectbox(
                             "Final Signed Copy Mode",
                             options=SIGNATURE_MODE_OPTIONS,
@@ -10552,7 +10815,7 @@ def main():
                             value=True,
                             key="vc_pub_append_alt",
                         )
-                        if st.button(f"Level 1: SSE Check & Forward to {fwd_aste or 'ASTE/DSTE'}", type="primary", width="stretch", key="vc_btn_sse_fwd"):
+                        if c_btn.button(f"SSE Check & Forward to {fwd_aste or 'ASTE/DSTE'}", type="primary", width="stretch", key="vc_btn_sse_fwd"):
                             ok_s, msg_s, _ = vc_sse_submit_for_checking(
                                 entered_pin=sse_pin,
                                 meta=live_meta_vc,
@@ -10578,9 +10841,10 @@ def main():
                             else:
                                 st.error(msg_s)
 
-                    # ---- LEVEL 2: ASTE/DSTE CHECK, SIGN HARD COPY & FORWARD TO DY.CSTE/SR.DSTE (or RETURN TO SSE) ----
+                    # ---- LEVEL 2: ASTE/DSTE CHECK, SIGN HARD COPY & FORWARD TO DY.CSTE/SR.DSTE ----
                     elif active_pw_stage == "PENDING_ASTE":
                         tagged_aste = str(active_pw.get("forwarded_to_aste", "") or active_pw.get("pending_with_user", "") or "").strip()
+                        st.markdown('<div class="nav-eyebrow">Level 2 — ASTE/DSTE Check, Hard Copy Signing &amp; Forward to Dy.CSTE/Sr.DSTE</div>', unsafe_allow_html=True)
                         st.info(
                             f"**Pending ASTE/DSTE Check & Hard Copy Signing ({active_pw.get('target_rev')} · `{active_pw.get('draft_short_hash')}`)**  \n"
                             f"- **SSE Checked & Hard Copy Sent By:** `{active_pw.get('sse_checked_by')}` ({str(active_pw.get('sse_checked_at', ''))[:16]})  \n"
@@ -10589,24 +10853,30 @@ def main():
                             f"- **SSE Remarks:** {active_pw.get('sse_remarks', '—')}"
                         )
                         if not cur_stamp.get("matched_pending"):
-                            st.warning("Your open workbench differs from the SSE-checked snapshot. Click **Load Pending Sheet** above to inspect the exact sheet SSE forwarded.")
-                        st.caption("Level 2 (ASTE/DSTE): Check the drawing, sign the physical hard copy received from SSE & send it to Dy.CSTE/Sr.DSTE, then forward online here.")
-                        a1, a2 = st.columns(2)
-                        aste_pref = tagged_aste or str(live_meta_vc.get("CHECKED_2", "") or "ASTE/C/BBS")
+                            st.warning("Your open workbench differs from the SSE-checked snapshot. Please expand **Inspect Loaded A3 Drawing** above or load the pending sheet from the Inbox to review the exact version SSE forwarded.")
+                        st.caption("Please check the drawing, sign the physical hard copy received from SSE and send it to Dy.CSTE/Sr.DSTE, then forward it online below.")
+
+                        a1, a2, a3 = st.columns([1.25, 1.25, 1.0])
+                        aste_pref = (
+                            selected_person
+                            if (acting_role_code == "ASTE" and selected_person != "ALL")
+                            else (tagged_aste or str(live_meta_vc.get("CHECKED_2", "") or "ASTE/C/BBS"))
+                        )
                         off_pref = str(live_meta_vc.get("APPROVED_BY", "") or "DY.CSTE/C/BBS")
                         aste_by = _pick_designation(a1, "Checked & Signed Hard Copy By (ASTE/DSTE)", "ASTE", aste_pref, f"vc_aste_by_{ver}_{selected_idx}")
                         fwd_officer = _pick_designation(a2, "Forward Hard Copy & Online To (Dy.CSTE/Sr.DSTE)", "APPROVER", off_pref, f"vc_fwd_off_{ver}_{selected_idx}")
-                        if tagged_aste and aste_by and tagged_aste.upper() != aste_by.upper():
-                            st.caption(f"ℹ️ Look-after mode: `{aste_by}` acting on behalf of `{tagged_aste}` (logged in audit trail).")
                         aste_pin_lbl = f"Personal PIN ({aste_by})" if vc_user_has_personal_pin("ASTE", aste_by) else "ASTE/DSTE PIN"
-                        aste_pin = st.text_input(aste_pin_lbl, type="password", placeholder="Enter PIN", key="vc_aste_pin")
+                        aste_pin = a3.text_input(aste_pin_lbl, type="password", placeholder="Please enter PIN", key="vc_aste_pin")
+                        if tagged_aste and aste_by and tagged_aste.upper() != aste_by.upper():
+                            st.caption(f"ℹ️ Look-after mode: `{aste_by}` acting on behalf of `{tagged_aste}` (recorded automatically in the audit trail).")
+
                         aste_rem = st.text_input(
-                            "ASTE/DSTE Remarks (Mandatory if Returning)",
-                            placeholder="e.g., Checked, hard copy signed & sent to Dy.CSTE/Sr.DSTE, OR correction required",
+                            "ASTE/DSTE Remarks (Please enter remarks if returning to SSE)",
+                            placeholder="e.g., Checked, hard copy signed & sent to Dy.CSTE/Sr.DSTE, OR specify correction required",
                             key="vc_aste_rem",
                         )
-                        ab1, ab2 = st.columns([1.35, 1.0])
-                        if ab1.button(f"Level 2: ASTE/DSTE Check & Forward to {fwd_officer or 'Dy.CSTE/Sr.DSTE'}", type="primary", width="stretch", key="vc_btn_aste_fwd"):
+                        ab1, ab2 = st.columns([1.6, 1.0])
+                        if ab1.button(f"ASTE/DSTE Check & Forward to {fwd_officer or 'Dy.CSTE/Sr.DSTE'}", type="primary", width="stretch", key="vc_btn_aste_fwd"):
                             ok_v, msg_v, _ = vc_aste_verify_and_forward(
                                 entered_pin=aste_pin,
                                 station=cur_stamp.get("station", ""),
@@ -10639,9 +10909,10 @@ def main():
                             else:
                                 st.error(msg_r)
 
-                    # ---- LEVEL 3: DY.CSTE/SR.DSTE FINAL SIGNATURE, APPROVAL & DRIVE UPLOAD (or RETURN TO SSE) ----
+                    # ---- LEVEL 3: DY.CSTE/SR.DSTE FINAL APPROVAL & DRIVE UPLOAD ----
                     elif active_pw_stage == "PENDING_APPROVAL":
                         tagged_off = str(active_pw.get("forwarded_to_officer", "") or active_pw.get("pending_with_user", "") or "").strip()
+                        st.markdown('<div class="nav-eyebrow">Level 3 — Dy.CSTE/Sr.DSTE Final Signature, Approval &amp; Drive Upload</div>', unsafe_allow_html=True)
                         st.info(
                             f"**Pending Dy.CSTE/Sr.DSTE Approval & Final Hard Copy Signature ({active_pw.get('target_rev')} · `{active_pw.get('draft_short_hash')}`)**  \n"
                             f"- **1. SSE Checked & Sent:** `{active_pw.get('sse_checked_by')}` ({str(active_pw.get('sse_checked_at', ''))[:16]}) — *{active_pw.get('sse_remarks', '—')}*  \n"
@@ -10650,27 +10921,33 @@ def main():
                             f"- **Particulars:** {active_pw.get('particulars', '—')}"
                         )
                         if not cur_stamp.get("matched_pending"):
-                            st.warning("Note: Final approval always publishes the exact locked snapshot checked by SSE & ASTE/DSTE. Click **Load Pending Sheet** above if you wish to inspect it first.")
-                        st.caption("Level 3 (Dy.CSTE/Sr.DSTE): Sign the physical hard copy received from ASTE/DSTE, approve online here, and upload the scanned signed PDF to Drive directly below (or upload it later in Step 2).")
+                            st.warning("Final approval publishes the exact locked snapshot checked by SSE and ASTE/DSTE. Please expand **Inspect Loaded A3 Drawing** above if you wish to inspect it first.")
+                        st.caption("Please sign the physical hard copy received from ASTE/DSTE, approve online below, and upload the scanned signed PDF to Drive directly here (or upload it later under **2 · Revisions & Signed PDFs**).")
+
                         o1, o2 = st.columns(2)
-                        off_pref = tagged_off or str(live_meta_vc.get("APPROVED_BY", "") or "DY.CSTE/C/BBS")
+                        off_pref = (
+                            selected_person
+                            if (acting_role_code == "APPROVER" and selected_person != "ALL")
+                            else (tagged_off or str(live_meta_vc.get("APPROVED_BY", "") or "DY.CSTE/C/BBS"))
+                        )
                         off_by = _pick_designation(o1, "Approved By (Dy.CSTE/Sr.DSTE)", "APPROVER", off_pref, f"vc_pub_by_{ver}_{selected_idx}")
                         off_pin_lbl = f"Personal PIN ({off_by})" if vc_user_has_personal_pin("APPROVER", off_by) else "Dy.CSTE/Sr.DSTE PIN"
-                        off_pin = o2.text_input(off_pin_lbl, type="password", placeholder="Enter PIN", key="vc_pub_pin")
+                        off_pin = o2.text_input(off_pin_lbl, type="password", placeholder="Please enter PIN", key="vc_pub_pin")
                         if tagged_off and off_by and tagged_off.upper() != off_by.upper():
-                            st.caption(f"ℹ️ Look-after mode: `{off_by}` acting on behalf of `{tagged_off}` (logged in audit trail).")
+                            st.caption(f"ℹ️ Look-after mode: `{off_by}` acting on behalf of `{tagged_off}` (recorded automatically in the audit trail).")
+
                         off_rem = st.text_input(
-                            "Dy.CSTE/Sr.DSTE Remarks (Mandatory if Returning)",
-                            placeholder="e.g., Hard copy signed & approved for site execution, OR correction required",
+                            "Dy.CSTE/Sr.DSTE Remarks (Please enter remarks if returning to SSE)",
+                            placeholder="e.g., Hard copy signed & approved for site execution, OR specify correction required",
                             key="vc_off_rem",
                         )
                         pub_signed_pdf = st.file_uploader(
-                            "Upload Scanned Signed Hard Copy / DSC PDF to Drive (Optional now — or upload later in Step 2)",
+                            "Please upload the scanned signed hard copy / DSC PDF to Drive (Optional now — or upload later under Revisions & Signed PDFs)",
                             type=["pdf"],
                             key="vc_pub_signed_pdf",
                         )
-                        ob1, ob2 = st.columns([1.45, 0.95])
-                        if ob1.button("Level 3: Dy.CSTE/Sr.DSTE Approve & Publish", type="primary", width="stretch", key="vc_btn_publish"):
+                        ob1, ob2 = st.columns([1.6, 1.0])
+                        if ob1.button("Dy.CSTE/Sr.DSTE Approve & Publish", type="primary", width="stretch", key="vc_btn_publish"):
                             pdf_payload = pub_signed_pdf.getvalue() if pub_signed_pdf is not None else None
                             pub_render_syms = prepare_symbols_for_render(
                                 all_symbols, st.session_state.get("symbol_ink_mode", "dark_crisp")
@@ -10720,43 +10997,52 @@ def main():
                                 st.error(msg_r)
 
                     if active_pw and active_pw.get("audit_trail"):
-                        st.markdown('<div style="border-top:1px solid #E2E8F0;margin:8px 0 6px 0;"></div>', unsafe_allow_html=True)
+                        st.markdown('<div style="border-top:1px solid #E2E8F0;margin:10px 0 6px 0;"></div>', unsafe_allow_html=True)
                         if st.toggle(f"Show Audit Trail ({len(active_pw['audit_trail'])} event(s))", value=False, key="vc_wf_audit_toggle"):
                             st.dataframe(pd.DataFrame(active_pw["audit_trail"]), hide_index=True, width="stretch")
 
-                _exp_s2 = bool(st.session_state.pop("_vc_expand_step2", False))
-                with st.expander("2. Upload Signed Hard Copy PDF to Drive (Dy.CSTE/Sr.DSTE)", expanded=_exp_s2):
-                    st.caption("After signing the physical hard copy received from ASTE/DSTE (or applying DSC), scan and upload the signed A3 PDF to Google Drive (replaces the unsigned copy while keeping the same Rev & Hash).")
-                    latest_rev_rec = next(
-                        (r for r in reversed(revs_cur) if str(r.get("status", "")).upper() == "APPROVED"),
-                        revs_cur[-1] if revs_cur else None,
+            # ===============================================================
+            # SUB-TAB 2: 2 · REVISIONS & SIGNED PDFs
+            # ===============================================================
+            elif vc_active_subtab == "2 · Revisions & Signed PDFs":
+                # ---- 2A. UPLOAD SIGNED HARD COPY PDF TO DRIVE ----
+                with st.container(border=True):
+                    st.markdown('<div class="nav-eyebrow">Upload Signed Hard Copy PDF to Google Drive (Dy.CSTE/Sr.DSTE)</div>', unsafe_allow_html=True)
+                    st.caption(
+                        "Please scan the physically signed A3 hard copy (after SSE, ASTE/DSTE, and Dy.CSTE/Sr.DSTE signatures) "
+                        "or apply your DSC token, then upload the PDF below. This replaces the unsigned copy in Drive while keeping the exact same Revision and Hash."
                     )
-                    if not latest_rev_rec:
-                        st.info("Complete Level 1–3 checking & approval in Step 1 first.")
+                    if not latest_approved_cur:
+                        st.info("Please complete Level 1–3 checking and approval under **1 · Checking & Approval** first.")
                     else:
-                        att_rev = str(latest_rev_rec.get("rev", ""))
+                        att_rev = str(latest_approved_cur.get("rev", ""))
                         is_already_signed = bool(
-                            latest_rev_rec.get("drive_signed_file_id") or latest_rev_rec.get("signed_pdf_path")
+                            latest_approved_cur.get("drive_signed_file_id") or latest_approved_cur.get("signed_pdf_path")
                         )
                         sign_badge = "Signed PDF Uploaded (re-upload to replace)" if is_already_signed else "Pending Signed PDF Upload to Drive"
                         st.markdown(
-                            f"Latest Approved Revision: **`{att_rev}`** · Hash `{latest_rev_rec.get('short_hash', '')}` · *{sign_badge}*"
+                            f"Latest Approved Revision: **`{att_rev}`** · Hash `{latest_approved_cur.get('short_hash', '')}` · *{sign_badge}*"
                         )
-                        s2_1, s2_2 = st.columns(2)
-                        att_off_pref = str(latest_rev_rec.get("approved_by", "") or live_meta_vc.get("APPROVED_BY", "") or "DY.CSTE/C/BBS")
+                        s2_1, s2_2, s2_3 = st.columns([1.25, 1.0, 1.25])
+                        att_off_pref = (
+                            selected_person
+                            if (acting_role_code == "APPROVER" and selected_person != "ALL")
+                            else str(latest_approved_cur.get("approved_by", "") or live_meta_vc.get("APPROVED_BY", "") or "DY.CSTE/C/BBS")
+                        )
                         att_off = _pick_designation(s2_1, "Signed & Uploaded By (Dy.CSTE/Sr.DSTE)", "APPROVER", att_off_pref, f"vc_att_off_{ver}_{selected_idx}")
                         att_pin_lbl = f"Personal PIN ({att_off})" if vc_user_has_personal_pin("APPROVER", att_off) else "Dy.CSTE/Sr.DSTE PIN"
-                        att_pin = s2_2.text_input(att_pin_lbl, type="password", placeholder="Enter PIN", key="vc_att_pin")
-                        att_mode = st.selectbox(
+                        att_pin = s2_2.text_input(att_pin_lbl, type="password", placeholder="Please enter PIN", key="vc_att_pin")
+                        att_mode = s2_3.selectbox(
                             "Signed Copy Type",
                             options=SIGNATURE_MODE_OPTIONS[:2],
                             index=0,
                             key="vc_att_mode",
                         )
-                        att_pdf = st.file_uploader("Scanned Signed Hard Copy / DSC PDF (.pdf)", type=["pdf"], key="vc_att_pdf")
-                        if st.button("Upload Signed PDF to Drive", width="stretch", key="vc_btn_attach_pdf"):
+                        up1, up2 = st.columns([2.2, 1.0], vertical_alignment="bottom")
+                        att_pdf = up1.file_uploader("Please select the scanned signed hard copy / DSC PDF (.pdf)", type=["pdf"], key="vc_att_pdf")
+                        if up2.button("Upload Signed PDF to Drive", type="primary", width="stretch", key="vc_btn_attach_pdf"):
                             if att_pdf is None:
-                                st.warning("Please upload a signed PDF first.")
+                                st.warning("Please select a signed PDF file before uploading.")
                             else:
                                 ok_a, msg_a = vc_attach_signed_pdf(
                                     entered_pin=att_pin,
@@ -10777,57 +11063,15 @@ def main():
                                 else:
                                     st.error(msg_a)
 
-            with vcol2:
-                with st.expander("3. Site Cross-Check (QR / Hash)", expanded=False):
-                    st.caption("Cross-check any printed A3 sheet using its 8-character hash or scanned QR code against the central approved version.")
-                    v_input = st.text_input(
-                        "QR Text / URL or 8-char Hash",
-                        placeholder="e.g., 8F3A2C91 or R01-8F3A2C91",
-                        key="vc_verify_code_input",
+                # ---- 2B. FULL-WIDTH REVISION HISTORY & COMPARISON ----
+                with st.container(border=True):
+                    st.markdown(
+                        f'<div class="nav-eyebrow">Revision History &amp; Comparison — '
+                        f'{cur_stamp.get("station", "")} / {cur_stamp.get("location", "")} / SH-{cur_stamp["sheet"]}</div>',
+                        unsafe_allow_html=True,
                     )
-                    vc1, vc2, vc3, vc4 = st.columns([1.15, 1.25, 0.65, 0.95], vertical_alignment="bottom")
-                    v_stn = vc1.text_input("Station (optional)", value=cur_stamp.get("station", ""), key="vc_v_stn")
-                    v_loc = vc2.text_input("Rack / Location", value=cur_stamp.get("location", ""), key="vc_v_loc")
-                    v_sh = vc3.text_input("Sheet", value=cur_stamp["sheet"], key="vc_v_sh")
-                    if vc4.button("Cross-Check", type="primary", width="stretch", key="vc_btn_crosscheck"):
-                        parsed_q = vc_parse_verify_string(v_input)
-                        use_id = parsed_q["ID"]
-                        use_stn = parsed_q["STN"] or v_stn.strip()
-                        use_loc = parsed_q["LOC"] or v_loc.strip()
-                        use_sh = parsed_q["SH"] or v_sh.strip()
-                        use_drg = parsed_q["DRG"]
-                        use_hash = parsed_q["HASH"]
-                        if not use_hash:
-                            st.warning("Enter an 8-character hash or paste a QR verification string.")
-                        else:
-                            v_res = vc_verify_lookup(
-                                drg_no=use_drg,
-                                sheet_no=use_sh,
-                                short_hash=use_hash,
-                                rev_hint=parsed_q["REV"],
-                                registry=vc_registry,
-                                station=use_stn,
-                                location=use_loc,
-                                dkey_hint=use_id,
-                            )
-                            st.session_state["_vc_last_verify_result"] = v_res
-
-                    last_vres = st.session_state.get("_vc_last_verify_result")
-                    if last_vres:
-                        vd = last_vres["verdict"]
-                        if vd == "VALID_LATEST":
-                            st.success(f"**✅ {last_vres['title']}**  \n{last_vres['detail']}")
-                        elif vd == "SUPERSEDED":
-                            st.error(f"**⛔ {last_vres['title']}**  \n{last_vres['detail']}")
-                        else:
-                            st.warning(f"**⚠️ {last_vres['title']}**  \n{last_vres['detail']}")
-
-                with st.expander(
-                    f"4. Revision History & Diff ({cur_stamp.get('station', '')} / {cur_stamp.get('location', '')} / SH-{cur_stamp['sheet']})",
-                    expanded=False,
-                ):
                     if not revs_cur:
-                        st.caption("No published revisions yet for this sheet.")
+                        st.caption("No published revisions exist yet for this sheet.")
                     else:
                         hist_rows = [
                             {
@@ -10843,12 +11087,12 @@ def main():
                             }
                             for r in reversed(revs_cur)
                         ]
-                        st.dataframe(pd.DataFrame(hist_rows), hide_index=True, width="stretch", height=180)
+                        st.dataframe(pd.DataFrame(hist_rows), hide_index=True, width="stretch", height=min(220, 42 + 35 * len(hist_rows)))
 
                         rev_names = [r["rev"] for r in reversed(revs_cur)]
                         rev_by_code = {r["rev"]: r for r in revs_cur}
                         ac1, ac2, ac3 = st.columns([0.9, 1.05, 1.45], vertical_alignment="bottom")
-                        picked_hist_rev = ac1.selectbox("Revision", options=rev_names, key="vc_hist_pick")
+                        picked_hist_rev = ac1.selectbox("Select Revision", options=rev_names, key="vc_hist_pick")
                         sel_rec = rev_by_code[picked_hist_rev]
 
                         with ac2:
@@ -10865,14 +11109,13 @@ def main():
                             has_spdf = bool(sel_rec.get("drive_signed_file_id") or sel_rec.get("signed_pdf_path"))
                             has_apdf = bool(sel_rec.get("drive_approved_file_id") or sel_rec.get("approved_pdf_path"))
                             if has_spdf or has_apdf:
-                                dl_lbl = f"Signed {picked_hist_rev} PDF" if has_spdf else f"Unsigned {picked_hist_rev} PDF"
+                                dl_lbl = f"Download Signed {picked_hist_rev} PDF" if has_spdf else f"Download Unsigned {picked_hist_rev} PDF"
                                 fallback_fname = (
                                     str(sel_rec.get("signed_pdf_name", "")).strip() or f"CTR_{picked_hist_rev}_SIGNED.pdf"
                                     if has_spdf
                                     else str(sel_rec.get("approved_pdf_name", "")).strip() or f"CTR_{picked_hist_rev}_APPROVED.pdf"
                                 )
                                 if lazy_dl_vc:
-                                    # Zero network calls on rerun — fetches from Drive ONLY when clicked!
                                     sel_rec_snap = dict(sel_rec)
                                     st.download_button(
                                         dl_lbl,
@@ -10909,13 +11152,13 @@ def main():
                             st.caption(f"[Open Unsigned {picked_hist_rev} PDF in Google Drive]({sel_rec['drive_approved_url']})")
 
                         if len(revs_cur) >= 2:
-                            st.markdown('<div style="border-top:1px solid #E2E8F0;margin:8px 0 6px 0;"></div>', unsafe_allow_html=True)
+                            st.markdown('<div style="border-top:1px solid #E2E8F0;margin:10px 0 6px 0;"></div>', unsafe_allow_html=True)
                             if st.toggle("Compare Two Revisions", value=False, key="vc_diff_toggle"):
                                 dc1, dc2 = st.columns(2)
                                 rev_old = dc1.selectbox("Older Revision", options=rev_names, index=min(1, len(rev_names) - 1), key="vc_diff_old")
                                 rev_new = dc2.selectbox("Newer Revision", options=rev_names, index=0, key="vc_diff_new")
                                 if rev_old == rev_new:
-                                    st.info("Select two different revisions to compare.")
+                                    st.info("Please select two different revisions to compare.")
                                 else:
                                     s_old, e1 = vc_load_snapshot(rev_by_code[rev_old].get("snapshot_path", ""), rev_by_code[rev_old].get("snapshot_file_id", ""))
                                     s_new, e2 = vc_load_snapshot(rev_by_code[rev_new].get("snapshot_path", ""), rev_by_code[rev_new].get("snapshot_file_id", ""))
@@ -10933,6 +11176,85 @@ def main():
                                             st.dataframe(full_diff_df, hide_index=True, width="stretch")
                                     else:
                                         st.warning(e1 or e2)
+
+            # ===============================================================
+            # SUB-TAB 3: 3 · SITE CROSS-CHECK (QR / HASH / PDF VERIFIER)
+            # ===============================================================
+            else:
+                with st.container(border=True):
+                    st.markdown('<div class="nav-eyebrow">Site Drawing Cross-Check (QR Code, 8-Character Hash or PDF File)</div>', unsafe_allow_html=True)
+                    st.caption(
+                        "Please paste a scanned QR string, enter the 8-character hash printed on the A3 sheet, "
+                        "or upload any CTR Studio PDF file to verify whether it matches the latest approved drawing."
+                    )
+                    v_input = st.text_input(
+                        "QR Text / URL or 8-Character Hash",
+                        placeholder="e.g., 8F3A2C91 or R01-8F3A2C91",
+                        key="vc_verify_code_input",
+                    )
+                    vc1, vc2, vc3, vc4 = st.columns([1.2, 1.3, 0.65, 1.0], vertical_alignment="bottom")
+                    v_stn = vc1.text_input("Station (Optional)", value=cur_stamp.get("station", ""), key="vc_v_stn")
+                    v_loc = vc2.text_input("Rack / Location (Optional)", value=cur_stamp.get("location", ""), key="vc_v_loc")
+                    v_sh = vc3.text_input("Sheet", value=cur_stamp["sheet"], key="vc_v_sh")
+                    if vc4.button("Cross-Check Drawing", type="primary", width="stretch", key="vc_btn_crosscheck"):
+                        parsed_q = vc_parse_verify_string(v_input)
+                        use_id = parsed_q["ID"]
+                        use_stn = parsed_q["STN"] or v_stn.strip()
+                        use_loc = parsed_q["LOC"] or v_loc.strip()
+                        use_sh = parsed_q["SH"] or v_sh.strip()
+                        use_drg = parsed_q["DRG"]
+                        use_hash = parsed_q["HASH"]
+                        if not use_hash:
+                            st.warning("Please enter an 8-character hash or paste a QR verification string.")
+                        else:
+                            v_res = vc_verify_lookup(
+                                drg_no=use_drg,
+                                sheet_no=use_sh,
+                                short_hash=use_hash,
+                                rev_hint=parsed_q["REV"],
+                                registry=vc_registry,
+                                station=use_stn,
+                                location=use_loc,
+                                dkey_hint=use_id,
+                            )
+                            st.session_state["_vc_last_verify_result"] = v_res
+
+                    st.markdown('<div style="border-top:1px solid #E2E8F0;margin:10px 0 8px 0;"></div>', unsafe_allow_html=True)
+                    pv1, pv2 = st.columns([2.2, 1.0], vertical_alignment="bottom")
+                    verify_pdf_file = pv1.file_uploader(
+                        "Or please upload a CTR Studio A3 PDF file to cross-check automatically",
+                        type=["pdf"],
+                        key="vc_verify_pdf_upload",
+                    )
+                    if pv2.button("Verify Uploaded PDF", width="stretch", key="vc_btn_verify_pdf"):
+                        if verify_pdf_file is None:
+                            st.warning("Please select a PDF file to verify.")
+                        else:
+                            extracted = vc_extract_pdf_verify_tag(verify_pdf_file.getvalue())
+                            if not extracted or not extracted.get("HASH"):
+                                st.warning("No embedded CTR Studio verification tag was found in this PDF. Please enter the 8-character hash printed on the A3 sheet above.")
+                            else:
+                                v_res_pdf = vc_verify_lookup(
+                                    drg_no=extracted.get("DRG", ""),
+                                    sheet_no=extracted.get("SH", ""),
+                                    short_hash=extracted.get("HASH", ""),
+                                    rev_hint=extracted.get("REV", ""),
+                                    registry=vc_registry,
+                                    station=extracted.get("STN", ""),
+                                    location=extracted.get("LOC", ""),
+                                    dkey_hint=extracted.get("ID", ""),
+                                )
+                                st.session_state["_vc_last_verify_result"] = v_res_pdf
+
+                    last_vres = st.session_state.get("_vc_last_verify_result")
+                    if last_vres:
+                        vd = last_vres["verdict"]
+                        if vd == "VALID_LATEST":
+                            st.success(f"**✅ {last_vres['title']}**  \n{last_vres['detail']}")
+                        elif vd == "SUPERSEDED":
+                            st.error(f"**⛔ {last_vres['title']}**  \n{last_vres['detail']}")
+                        else:
+                            st.warning(f"**⚠️ {last_vres['title']}**  \n{last_vres['detail']}")
 
     # =======================================================================
     # 3. LIVE-SYNCED TOP COMMAND STRIP EXPORTS (Always Up-to-Date)
