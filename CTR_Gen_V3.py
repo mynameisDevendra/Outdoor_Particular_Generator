@@ -3105,7 +3105,16 @@ def vc_get_sheet_stamp(
 
     matched_rev = None
     for r in reversed(revs):
-        if str(r.get("full_hash", "")).upper() == full_hash or str(r.get("short_hash", "")).upper() == short_hash:
+        r_fh = str(r.get("full_hash", "")).upper()
+        r_sh = str(r.get("short_hash", "")).upper()
+        r_sfh = str(r.get("signing_full_hash", "")).upper()
+        r_ssh = str(r.get("signing_short_hash", "")).upper()
+        if (
+            r_fh == full_hash
+            or r_sh == short_hash
+            or (r_sfh and r_sfh == full_hash)
+            or (r_ssh and r_ssh == short_hash)
+        ):
             matched_rev = r
             break
 
@@ -3154,9 +3163,12 @@ def vc_get_sheet_stamp(
         })
         qr_payload = f"{public_url}/?{q}"
     else:
-        qr_payload = f"CTR_VERIFY|ID={dkey}|STN={stn_name}|LOC={loc_name}|SH={sh_no}|DRG={drg_no}|REV={rev_label}|HASH={short_hash}|STATUS={status}"
+        if status in ("PENDING_ASTE", "PENDING_APPROVAL", "APPROVED"):
+            qr_payload = f"CTR_VERIFY|ID={dkey}|STN={stn_name}|LOC={loc_name}|SH={sh_no}|DRG={drg_no}|REV={rev_label}|HASH={short_hash}"
+        else:
+            qr_payload = f"CTR_VERIFY|ID={dkey}|STN={stn_name}|LOC={loc_name}|SH={sh_no}|DRG={drg_no}|REV={rev_label}|HASH={short_hash}|STATUS={status}"
 
-    verify_tag = f"CTR_VERIFY|ID={dkey}|STN={stn_name}|LOC={loc_name}|SH={sh_no}|DRG={drg_no}|REV={rev_label}|HASH={short_hash}|STATUS={status}"
+    verify_tag = f"CTR_VERIFY|ID={dkey}|STN={stn_name}|LOC={loc_name}|SH={sh_no}|DRG={drg_no}|REV={rev_label}|HASH={short_hash}"
 
     return {
         "drg_key": dkey,
@@ -3494,6 +3506,8 @@ def vc_publish_revision(
         "status": "APPROVED",
         "full_hash": full_hash,
         "short_hash": short_hash,
+        "signing_full_hash": str(wf_m.get("signing_full_hash", "")).strip().upper(),
+        "signing_short_hash": str(wf_m.get("signing_short_hash", "")).strip().upper(),
         "checked_by": str(wf_m.get("checked_by", "")).strip(),
         "checked_at": str(wf_m.get("checked_at", "")).strip(),
         "sse_remarks": str(wf_m.get("sse_remarks", "")).strip(),
@@ -3675,7 +3689,16 @@ def vc_sse_submit_for_checking(
 
     revs = d_entry.setdefault("revisions", [])
     next_rev = _next_revision_code(revs)
-    full_hash, short_hash = compute_sheet_content_hash(
+    now_dt = datetime.datetime.now()
+    date_str = now_dt.strftime("%d-%m-%Y")
+    ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    sse_clean = str(sse_name or "").strip() or str(meta.get("CHECKED_1", "")).strip() or "SSE/SIGNAL"
+    aste_target = str(forward_to_aste or "").strip() or str(meta.get("CHECKED_2", "")).strip() or "ASTE/DSTE"
+    part_clean = str(particulars or "").strip() or ("Initial Issue" if next_rev == "R00" else f"Revision {next_rev}")
+    rem_clean = str(sse_remarks or "").strip() or f"Checked, signed hard copy & forwarded to {aste_target}"
+
+    # Check if raw drawing already matches latest approved revision before appending alt row
+    raw_full_hash, raw_short_hash = compute_sheet_content_hash(
         meta=meta,
         df=df,
         alterations=alterations,
@@ -3686,16 +3709,38 @@ def vc_sse_submit_for_checking(
         symbol_adjustments=symbol_adjustments,
         sheet_id=sheet_id,
     )
-
     for r in reversed(revs):
-        if str(r.get("status", "")).upper() == "APPROVED" and str(r.get("full_hash", "")).upper() == full_hash:
-            return False, f"This exact sheet is already published as latest approved revision **{r.get('rev')}** (`{short_hash}`).", None
+        if str(r.get("status", "")).upper() == "APPROVED" and str(r.get("full_hash", "")).upper() == raw_full_hash:
+            return False, f"This exact sheet is already published as latest approved revision **{r.get('rev')}** (`{raw_short_hash}`).", None
 
-    ts_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    sse_clean = str(sse_name or "").strip() or str(meta.get("CHECKED_1", "")).strip() or "SSE/SIGNAL"
-    aste_target = str(forward_to_aste or "").strip() or str(meta.get("CHECKED_2", "")).strip() or "ASTE/DSTE"
-    part_clean = str(particulars or "").strip() or ("Initial Issue" if next_rev == "R00" else f"Revision {next_rev}")
-    rem_clean = str(sse_remarks or "").strip() or f"Checked, signed hard copy & forwarded to {aste_target}"
+    # Append/update the Alteration row right at SSE forward time so the printed hard copy
+    # already shows the revision entry AND its QR hash stays identical after final approval.
+    locked_alts = [dict(a) for a in (alterations or [])]
+    alt_appended_now = False
+    if auto_append_alt:
+        alt_entry = {
+            "AltNo": next_rev,
+            "Date": date_str,
+            "Particulars": part_clean,
+            "Sign": sse_clean[:16],
+        }
+        if locked_alts and str(locked_alts[-1].get("AltNo", "")).strip().upper() == next_rev.upper():
+            locked_alts[-1] = alt_entry
+        else:
+            locked_alts.append(alt_entry)
+        alt_appended_now = True
+
+    full_hash, short_hash = compute_sheet_content_hash(
+        meta=meta,
+        df=df,
+        alterations=locked_alts,
+        symbol_placement=symbol_placement,
+        group_style=group_style,
+        symbol_scale=symbol_scale,
+        show_symbol_pin_nums=show_symbol_pin_nums,
+        symbol_adjustments=symbol_adjustments,
+        sheet_id=sheet_id,
+    )
 
     slug = f"{stn_slug}_{loc_slug}_SH{_vc_safe_slug(sh_no)}_{next_rev}_PENDING"
     snap_rel = f"registry/pending/{stn_slug}/{slug}.json"
@@ -3706,7 +3751,7 @@ def vc_sse_submit_for_checking(
         short_hash=short_hash,
         meta=meta,
         df=df,
-        alterations=alterations,
+        alterations=locked_alts,
         symbol_placement=symbol_placement,
         group_style=group_style,
         symbol_scale=symbol_scale,
@@ -3753,6 +3798,7 @@ def vc_sse_submit_for_checking(
         "particulars": part_clean,
         "signature_mode": signature_mode,
         "auto_append_alt": bool(auto_append_alt),
+        "alt_already_appended": bool(alt_appended_now),
         "snapshot_path": snap_rel,
         "snapshot_file_id": (st.session_state.get("_gas_last_written_file") or {}).get("id", "") if (use_gas and not bundle_gas) else "",
         "snapshot_url": (st.session_state.get("_gas_last_written_file") or {}).get("url", "") if (use_gas and not bundle_gas) else "",
@@ -3793,9 +3839,16 @@ def vc_sse_submit_for_checking(
         return False, f"Failed to update central registry: {msg_reg}", None
 
     st.session_state.pop("_vc_snapshot_cache", None)
+    st.session_state["_vc_last_sse_forward"] = {
+        "dkey": dkey,
+        "rev": next_rev,
+        "short_hash": short_hash,
+        "forwarded_to": aste_target,
+        "alterations": locked_alts,
+    }
     return (
         True,
-        f"**Level 1 Complete (SSE):** Checked & signed hard copy sent by **{sse_clean}** — forwarded **{_vc_display_sheet_id(stn_name, loc_name, sh_no, drg_no)} · {next_rev}** (`{short_hash}`) to **{aste_target}**. {msg_reg}",
+        f"**Level 1 Complete (SSE):** Locked **{next_rev}** (`{short_hash}`) and forwarded to **{aste_target}**. Please print the clean watermark-free A3 signing copy below, sign in ink, and send it physically to ASTE/DSTE. {msg_reg}",
         pw_rec,
     )
 
@@ -4031,8 +4084,11 @@ def vc_officer_approve_pending(
         "aste_remarks": pw.get("aste_remarks", ""),
         "approved_remarks": off_rem,
         "audit_trail": audit_trail,
+        "signing_full_hash": pw.get("draft_full_hash", ""),
+        "signing_short_hash": pw.get("draft_short_hash", ""),
     }
 
+    alt_already_done = bool(pw.get("alt_already_appended", False))
     ok_p, msg_p, new_rec, final_alts = vc_publish_revision(
         entered_pin=entered_pin,
         meta=snap_meta,
@@ -4041,7 +4097,7 @@ def vc_officer_approve_pending(
         publisher_name=off_clean,
         particulars=pw.get("particulars", ""),
         signature_mode=pw.get("signature_mode", SIGNATURE_MODE_OPTIONS[0]),
-        auto_append_alt=bool(pw.get("auto_append_alt", True)),
+        auto_append_alt=(False if alt_already_done else bool(pw.get("auto_append_alt", True))),
         symbol_placement=str(rs.get("symbol_placement", "replace")),
         group_style=str(rs.get("group_style", "detached_bracket")),
         symbol_scale=float(rs.get("symbol_scale", 1.35)),
@@ -4764,7 +4820,10 @@ def vc_verify_lookup(
         elif h_clean:
             for k, entry in drawings.items():
                 for r in entry.get("revisions", []):
-                    if str(r.get("short_hash", "")).upper() == h_clean:
+                    if (
+                        str(r.get("short_hash", "")).upper() == h_clean
+                        or str(r.get("signing_short_hash", "")).upper() == h_clean
+                    ):
                         dkey = k
                         d_entry = entry
                         break
@@ -4815,6 +4874,8 @@ def vc_verify_lookup(
         if h_clean and (
             str(r.get("short_hash", "")).upper() == h_clean
             or str(r.get("full_hash", "")).upper().startswith(h_clean)
+            or str(r.get("signing_short_hash", "")).upper() == h_clean
+            or str(r.get("signing_full_hash", "")).upper().startswith(h_clean)
         ):
             matched = r
             break
@@ -5437,24 +5498,26 @@ def draw_mrdl_frame(
             c.drawCentredString(cx_alt, footer_top + 12.0, f"APPROVED {dt_short}".strip())
         elif status_txt == "SUPERSEDED":
             c.drawCentredString(cx_alt, footer_top + 12.0, "SUPERSEDED REV")
-        elif status_txt == "PENDING_ASTE":
-            c.drawCentredString(cx_alt, footer_top + 12.0, "PEND ASTE/DSTE CHECK")
-        elif status_txt == "PENDING_APPROVAL":
-            c.drawCentredString(cx_alt, footer_top + 12.0, "PEND DY/SR.DSTE APP")
+        elif status_txt in ("PENDING_ASTE", "PENDING_APPROVAL"):
+            c.drawCentredString(cx_alt, footer_top + 12.0, "CONTROLLED COPY")
         elif status_txt == "RETURNED":
             c.drawCentredString(cx_alt, footer_top + 12.0, "RETURNED TO SSE")
         else:
             c.drawCentredString(cx_alt, footer_top + 12.0, "UNAPPROVED DRAFT")
         c.setFont("Helvetica", 4.8)
-        c.drawCentredString(cx_alt, footer_top + 4.5, "SCAN QR TO CROSS-CHECK")
+        c.drawCentredString(
+            cx_alt,
+            footer_top + 4.5,
+            "SCAN QR FOR LIVE STATUS" if status_txt in ("PENDING_ASTE", "PENDING_APPROVAL", "APPROVED") else "SCAN QR TO CROSS-CHECK",
+        )
 
-    # 2c. Optional subtle diagonal watermark drawn behind terminal rows for non-approved states
+    # 2c. Subtle diagonal watermark ONLY for unforwarded Drafts, Returned, or Superseded sheets.
+    #     Once SSE forwards (PENDING_ASTE / PENDING_APPROVAL), watermark is omitted so the clean A3
+    #     printout can travel physically through SSE -> ASTE/DSTE -> Dy.CSTE/Sr.DSTE for wet-ink signing.
     if vc_stamp and vc_stamp.get("show_draft_watermark", True):
         st_u = str(vc_stamp.get("status", "DRAFT")).upper()
         wm_map = {
             "DRAFT": "DRAFT — NOT FOR SITE EXECUTION",
-            "PENDING_ASTE": "SSE CHECKED — PENDING ASTE/DSTE CHECK",
-            "PENDING_APPROVAL": "ASTE/DSTE CHECKED — PENDING DY.CSTE/SR.DSTE APPROVAL",
             "RETURNED": "RETURNED TO SSE — NOT FOR SITE",
             "SUPERSEDED": "SUPERSEDED — CHECK LATEST REVISION",
         }
@@ -6559,9 +6622,8 @@ def _draw_mrdl_frame_dxf(
         st_lbl = (
             f"APPROVED {str(vc_stamp.get('approved_at', ''))[:10]}".strip() if st_u == "APPROVED"
             else ("SUPERSEDED" if st_u == "SUPERSEDED"
-            else ("PENDING ASTE/DSTE" if st_u == "PENDING_ASTE"
-            else ("PENDING DY.CSTE/SR.DSTE" if st_u == "PENDING_APPROVAL"
-            else ("RETURNED TO SSE" if st_u == "RETURNED" else "UNAPPROVED DRAFT"))))
+            else ("CONTROLLED COPY" if st_u in ("PENDING_ASTE", "PENDING_APPROVAL")
+            else ("RETURNED TO SSE" if st_u == "RETURNED" else "UNAPPROVED DRAFT")))
         )
         _dxf_add_text(
             msp, st_lbl, cx_alt, footer_top + 13.0, 5.0, "ALTERATION",
@@ -9818,7 +9880,7 @@ def main():
                     st.session_state["vc_show_draft_watermark"] = st.checkbox(
                         "Watermark Unapproved Drafts",
                         value=bool(st.session_state.get("vc_show_draft_watermark", True)),
-                        help="Draws a light diagonal DRAFT watermark until the current sheet hash is approved in Tab 04.",
+                        help="Draws a light diagonal DRAFT watermark while editing. Automatically removed once SSE forwards the sheet so the clean A3 printout can be wet-signed.",
                         key="rail_vc_wm_chk",
                     )
 
@@ -11329,22 +11391,100 @@ def main():
                         st.markdown('<div style="border-top:1px solid #E2E8F0;margin:8px 0 10px 0;"></div>', unsafe_allow_html=True)
 
                         # ---- ROLE-MATCHED SINGLE ACTION FORM (ZERO REPETITIVE PIN ENTRY) ----
+                        # Helper: build watermark-free clean A3 PDF for wet-ink signing (SSE -> ASTE/DSTE -> Dy.CSTE/Sr.DSTE)
+                        def _build_clean_signing_pdf_bytes() -> Tuple[bytes, str]:
+                            s_meta, s_df, s_alts = live_meta_vc, live_df_vc, cur_alts_vc
+                            s_place = st.session_state["symbol_placement"]
+                            s_grp = st.session_state["group_style"]
+                            s_scale = float(st.session_state["symbol_scale"])
+                            s_pins = bool(st.session_state["show_symbol_pin_nums"])
+                            s_adjs = st.session_state["symbol_adjustments"]
+                            s_sid = selected_idx
+                            if active_pw and active_pw_stage in ("PENDING_ASTE", "PENDING_APPROVAL") and not cur_stamp.get("matched_pending"):
+                                snap_s, _ = vc_load_snapshot(active_pw.get("snapshot_path", ""), active_pw.get("snapshot_file_id", ""))
+                                if snap_s:
+                                    s_meta = dict(DEFAULT_META)
+                                    s_meta.update(snap_s.get("meta") or {})
+                                    s_df = normalize_editor_df(pd.DataFrame(snap_s.get("rows", []), columns=TERMINAL_COLUMNS))
+                                    s_alts = list(snap_s.get("alterations") or [])
+                                    rs_s = snap_s.get("render_settings") or {}
+                                    s_place = str(rs_s.get("symbol_placement", s_place))
+                                    s_grp = str(rs_s.get("group_style", s_grp))
+                                    s_scale = float(rs_s.get("symbol_scale", s_scale))
+                                    s_pins = bool(rs_s.get("show_symbol_pin_nums", s_pins))
+                                    s_adjs = {}
+                                    for sk, sv in (rs_s.get("symbol_adjustments") or {}).items():
+                                        pts = str(sk).split("|")
+                                        if len(pts) == 3:
+                                            try:
+                                                s_adjs[(0, pts[0], int(pts[1]), int(pts[2]))] = dict(sv)
+                                            except Exception:
+                                                pass
+                                    s_sid = 0
+                            sign_stamp = vc_get_sheet_stamp(
+                                meta=s_meta, df=s_df, alterations=s_alts,
+                                symbol_placement=s_place, group_style=s_grp,
+                                symbol_scale=s_scale, show_symbol_pin_nums=s_pins,
+                                symbol_adjustments=s_adjs, sheet_id=s_sid,
+                                registry=vc_registry, show_stamp=True,
+                                show_draft_watermark=False, include_pending=True,
+                            )
+                            s_syms = prepare_symbols_for_render(all_symbols, st.session_state.get("symbol_ink_mode", "dark_crisp"))
+                            pdf_b = generate_ctr_pdf(
+                                [(s_meta, s_df)], s_syms, alterations=s_alts,
+                                symbol_placement=s_place, group_style=s_grp,
+                                auto_match_keys=custom_symbol_keys, symbol_scale=s_scale,
+                                show_symbol_pin_nums=s_pins, symbol_adjustments=s_adjs,
+                                sheet_ids=[s_sid], vc_stamps=[sign_stamp],
+                            )
+                            rev_c = str((active_pw or {}).get("target_rev", "") or sign_stamp.get("rev", "R00"))
+                            stn_sl = _vc_safe_slug(s_meta.get("STATION", "CTR")).upper()
+                            sh_sl = _vc_safe_slug(s_meta.get("SHEET", "001"))
+                            return pdf_b, f"{stn_sl}_SH{sh_sl}_{rev_c}_FOR_SIGNING.pdf"
+
                         # CASE 1: SSE — LEVEL 1 CHECK, HARD COPY SIGNING & FORWARD TO ASTE/DSTE
                         if my_role == "SSE":
                             if active_pw_stage in ("PENDING_ASTE", "PENDING_APPROVAL"):
                                 target_who = _vc_item_pending_with(active_pw) or (
                                     "ASTE/DSTE" if active_pw_stage == "PENDING_ASTE" else "Dy.CSTE/Sr.DSTE"
                                 )
-                                st.info(
-                                    f"This sheet has already been forwarded and is currently **{vc_format_stage_label(active_pw_stage)}** with **`{target_who}`**."
+                                rev_tag = str((active_pw or {}).get("target_rev", "") or cur_stamp.get("rev", ""))
+                                hash_tag = str((active_pw or {}).get("draft_short_hash", "") or cur_stamp.get("short_hash", ""))
+                                st.success(
+                                    f"Forwarded **{rev_tag}** (`{hash_tag}`) to **`{target_who}`** ({vc_format_stage_label(active_pw_stage)}). "
+                                    "Please download the clean watermark-free A3 signing copy below, sign in ink, and send it physically to ASTE/DSTE."
                                 )
+                                if lazy_dl_vc:
+                                    st.download_button(
+                                        f"Download Clean A3 PDF for Signing ({rev_tag} · {hash_tag})",
+                                        data=lambda: _build_clean_signing_pdf_bytes()[0],
+                                        file_name=f"{_vc_safe_slug(live_meta_vc.get('STATION', 'CTR')).upper()}_SH{_vc_safe_slug(live_meta_vc.get('SHEET', '001'))}_{rev_tag}_FOR_SIGNING.pdf",
+                                        mime="application/pdf",
+                                        type="primary",
+                                        width="stretch",
+                                        key=f"vc_dl_clean_sign_{cur_stamp['drg_key']}_{rev_tag}",
+                                    )
+                                else:
+                                    c_pdf, c_fname = _build_clean_signing_pdf_bytes()
+                                    st.download_button(
+                                        f"Download Clean A3 PDF for Signing ({rev_tag} · {hash_tag})",
+                                        data=c_pdf,
+                                        file_name=c_fname,
+                                        mime="application/pdf",
+                                        type="primary",
+                                        width="stretch",
+                                        key=f"vc_dl_clean_sign_{cur_stamp['drg_key']}_{rev_tag}",
+                                    )
                             else:
                                 if active_pw and active_pw_stage == "RETURNED":
                                     st.error(
                                         f"**Returned by {vc_format_role_label(active_pw.get('returned_role', ''))} (`{active_pw.get('returned_by')}`):** "
                                         f"{active_pw.get('return_remarks', '')}"
                                     )
-                                st.caption("Please check the drawing, sign the printed A3 hard copy and send it physically to ASTE/DSTE, then forward it online below.")
+                                st.caption(
+                                    "Step 1: Forward online below to lock this revision and remove the DRAFT watermark. "
+                                    "Step 2: Print the clean A3 signing copy, sign in ink, and send it physically to ASTE/DSTE."
+                                )
                                 f1, f2 = st.columns(2)
                                 aste_pref = str((active_pw or {}).get("forwarded_to_aste", "") or live_meta_vc.get("CHECKED_2", "") or "ASTE/C/BBS")
                                 fwd_aste = _pick_designation(f1, "Forward Hard Copy & Online To (ASTE/DSTE)", "ASTE", aste_pref, f"vc_fwd_aste_{ver}_{selected_idx}")
@@ -11357,7 +11497,7 @@ def main():
                                 f3, f4, f5 = st.columns([1.4, 1.15, 0.85], vertical_alignment="bottom")
                                 sse_rem = f3.text_input(
                                     "Checking / Dispatch Remarks (Optional)",
-                                    placeholder="e.g., Signed hard copy sent to ASTE/DSTE",
+                                    placeholder="e.g., Checked & clean hard copy sent to ASTE/DSTE",
                                     key="vc_sse_rem",
                                 )
                                 pub_sig_mode = f4.selectbox("Final Signed Copy Mode", options=SIGNATURE_MODE_OPTIONS, index=0, key="vc_pub_sig_mode")
@@ -11383,11 +11523,18 @@ def main():
                                         forward_to_aste=fwd_aste,
                                     )
                                     if ok_s:
+                                        last_fwd = st.session_state.get("_vc_last_sse_forward") or {}
+                                        if isinstance(last_fwd.get("alterations"), list):
+                                            alt_df_locked = normalize_alterations_df(last_fwd["alterations"])
+                                            st.session_state["base_alterations"] = alt_df_locked.copy()
+                                            st.session_state["alterations"] = alt_df_locked.copy()
+                                            st.session_state["data_version"] += 1
+                                            _refresh_undo_checkpoint()
                                         st.session_state["_vc_workflow_context_active"] = True
-                                        st.session_state["_vc_show_action_workspace"] = False
-                                        st.session_state["_vc_inbox_expanded"] = True
-                                        st.success(msg_s)
-                                        st.toast(f"Forwarded to {fwd_aste or 'ASTE/DSTE'}.", icon="✅")
+                                        # Keep action workspace open so SSE immediately sees the Download Clean A3 PDF button
+                                        st.session_state["_vc_show_action_workspace"] = True
+                                        st.session_state["_vc_inbox_expanded"] = False
+                                        st.toast(f"Forwarded to {fwd_aste or 'ASTE/DSTE'} — clean A3 PDF ready for printing.", icon="✅")
                                         st.rerun()
                                     else:
                                         st.error(msg_s)
@@ -11454,6 +11601,15 @@ def main():
                                         st.rerun()
                                     else:
                                         st.error(msg_r)
+                                if lazy_dl_vc:
+                                    st.download_button(
+                                        f"Reprint Clean A3 Signing PDF ({active_pw.get('target_rev', '')})",
+                                        data=lambda: _build_clean_signing_pdf_bytes()[0],
+                                        file_name=f"{_vc_safe_slug(live_meta_vc.get('STATION', 'CTR')).upper()}_SH{_vc_safe_slug(live_meta_vc.get('SHEET', '001'))}_{active_pw.get('target_rev', 'R00')}_FOR_SIGNING.pdf",
+                                        mime="application/pdf",
+                                        width="stretch",
+                                        key=f"vc_dl_aste_reprint_{cur_stamp['drg_key']}",
+                                    )
 
                         # CASE 3: DY.CSTE/SR.DSTE — LEVEL 3 APPROVE OR UPLOAD SIGNED HARD COPY PDF TO DRIVE
                         elif my_role == "APPROVER":
