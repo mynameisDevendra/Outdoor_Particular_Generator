@@ -2509,6 +2509,7 @@ def vc_sign_out_user() -> None:
     st.session_state["_vc_show_action_workspace"] = False
     st.session_state["_vc_active_tool_drawer"] = ""
     st.session_state["_vc_inbox_expanded"] = True
+    st.session_state["_vc_workflow_context_active"] = False
 
 
 def vc_get_personal_pending_items(
@@ -3064,6 +3065,7 @@ def vc_get_sheet_stamp(
     registry: Optional[Dict] = None,
     show_stamp: bool = True,
     show_draft_watermark: bool = True,
+    include_pending: bool = True,
 ) -> Dict:
     """Resolve current live sheet's approval status, QR payload, and short hash against the registry."""
     if registry is None:
@@ -3120,7 +3122,7 @@ def vc_get_sheet_stamp(
         approved_at = str(latest_approved.get("approved_at", ""))
         approved_by = str(latest_approved.get("approved_by", ""))
         sig_mode = str(latest_approved.get("signature_mode", ""))
-    elif matched_pending and pending_wf is not None:
+    elif include_pending and matched_pending and pending_wf is not None:
         status = str(pending_wf.get("stage", "PENDING_ASTE")).upper()
         rev_label = str(pending_wf.get("target_rev", _next_revision_code(revs)))
         approved_at = ""
@@ -7782,6 +7784,7 @@ def _init_session_state():
         "_vc_look_after_mode": False,
         "_vc_show_action_workspace": False,
         "_vc_active_tool_drawer": "",
+        "_vc_workflow_context_active": False,
         "_undo_stack": {},
         "_global_undo_stack": [],
         "_last_committed_state": None,
@@ -7811,6 +7814,7 @@ def _load_sheets_into_state(
     st.session_state["selected_sheet_idx"] = 0
     st.session_state["prev_sheet_idx"] = 0
     st.session_state["_undo_stack"] = {}
+    st.session_state["_vc_workflow_context_active"] = False
     if not record_undo:
         st.session_state["_global_undo_stack"] = []
     _refresh_undo_checkpoint()
@@ -7870,6 +7874,7 @@ def _add_new_sheet():
     st.session_state["prev_sheet_idx"] = new_idx
     st.session_state.setdefault("_undo_stack", {})[new_idx] = []
     st.session_state["data_version"] += 1
+    st.session_state["_vc_workflow_context_active"] = False
     _refresh_undo_checkpoint()
 
 
@@ -7896,6 +7901,7 @@ def _duplicate_current_sheet(idx: int):
     st.session_state["prev_sheet_idx"] = new_idx
     st.session_state.setdefault("_undo_stack", {})[new_idx] = []
     st.session_state["data_version"] += 1
+    st.session_state["_vc_workflow_context_active"] = False
     _refresh_undo_checkpoint()
 
 
@@ -9282,6 +9288,19 @@ def main():
             color: #FFFFFF !important;
         }
 
+        /* 2x2 Workspace View Radio Grid: aligns 04 · Version Control directly beneath 02 · Title Block */
+        .st-key-top_view_radio [role="radiogroup"] {
+            display: grid !important;
+            grid-template-columns: max-content max-content !important;
+            column-gap: 18px !important;
+            row-gap: 4px !important;
+            align-items: center !important;
+        }
+        .st-key-top_view_radio [role="radiogroup"] > label {
+            margin: 0 !important;
+            white-space: nowrap !important;
+        }
+
         /* Section Eyebrow Labels */
         .nav-eyebrow {
             font-family: 'IBM Plex Mono', monospace;
@@ -9358,6 +9377,8 @@ def main():
     sh = active_meta.get("SHEET", "001")
     drg = active_meta.get("DRG_NO", "")
 
+    auth_user = vc_get_current_user()
+    show_pending_on_wb = bool(auth_user and st.session_state.get("_vc_workflow_context_active", False))
     vc_registry, vc_registry_err = vc_load_registry(force_refresh=False, station=stn)
     header_stamp = None
     if has_sheets:
@@ -9374,6 +9395,7 @@ def main():
             registry=vc_registry,
             show_stamp=bool(st.session_state.get("vc_show_qr_stamp", True)),
             show_draft_watermark=bool(st.session_state.get("vc_show_draft_watermark", True)),
+            include_pending=show_pending_on_wb,
         )
     if header_stamp and header_stamp["status"] == "APPROVED":
         vc_pill_html = (
@@ -9414,7 +9436,6 @@ def main():
     else:
         vc_pill_html = ""
 
-    auth_user = vc_get_current_user()
     user_chip_html = (
         f'<span style="background:#E0F2FE;color:#0F3D4C;border:1px solid #BAE6FD;'
         f'padding:2px 7px;border-radius:4px;font-weight:600;margin-left:8px;">'
@@ -10330,6 +10351,7 @@ def main():
                             registry=vc_registry,
                             show_stamp=bool(st.session_state.get("vc_show_qr_stamp", True)),
                             show_draft_watermark=bool(st.session_state.get("vc_show_draft_watermark", True)),
+                            include_pending=show_pending_on_wb,
                         )
                         vc_stamp_fp = (
                             live_vc_stamp["status"],
@@ -10768,6 +10790,7 @@ def main():
                             snap_data, s_err = vc_load_snapshot(sel_rec.get("snapshot_path", ""), sel_rec.get("snapshot_file_id", ""))
                             if snap_data:
                                 _vc_restore_snapshot_into_workbench(selected_idx, snap_data)
+                                st.session_state["_vc_workflow_context_active"] = True
                                 st.toast(f"Loaded snapshot {picked_hist_rev} into workbench.", icon="📂")
                                 st.rerun()
                             else:
@@ -10974,9 +10997,13 @@ def main():
                         vc_load_registry(force_refresh=True, station=str(live_meta_vc.get("STATION", "")).strip())
                         st.toast("Refreshed.", icon="🔄")
                         st.rerun()
-                    if hb3.button("Site Cross-Check", width="stretch", key="vc_btn_guest_verify"):
-                        cur_dr = st.session_state.get("_vc_active_tool_drawer", "")
-                        st.session_state["_vc_active_tool_drawer"] = "" if cur_dr == "verify" else "verify"
+                    guest_verify_open = (st.session_state.get("_vc_active_tool_drawer", "") == "verify")
+                    if hb3.button(
+                        "← Back to Sign In" if guest_verify_open else "Site Cross-Check",
+                        width="stretch",
+                        key="vc_btn_guest_verify",
+                    ):
+                        st.session_state["_vc_active_tool_drawer"] = "" if guest_verify_open else "verify"
                         st.rerun()
                     with hb4:
                         if hasattr(st, "popover"):
@@ -10999,8 +11026,9 @@ def main():
 
             # ===============================================================
             # BRANCH A: GUEST / DRAFTER — CLEAN FOCUSED SIGN-IN CARD
+            # (Hidden while Site Cross-Check is open so screen stays clutter-free)
             # ===============================================================
-            if not auth_user:
+            if not auth_user and active_drawer != "verify":
                 sp_l, sp_mid, sp_r = st.columns([0.75, 2.2, 0.75])
                 with sp_mid:
                     with st.container(border=True):
@@ -11037,7 +11065,7 @@ def main():
             # ===============================================================
             # BRANCH B: SIGNED-IN PERSONAL DESK (INBOX-FIRST, DETAILS-ON-CLICK)
             # ===============================================================
-            else:
+            elif auth_user:
                 my_role = auth_user["role"]          # SSE | ASTE | APPROVER
                 my_role_lbl = auth_user["role_label"]  # SSE | ASTE/DSTE | Dy.CSTE/Sr.DSTE
                 my_desig = auth_user["designation"]
@@ -11145,6 +11173,7 @@ def main():
                             snap_p, err_p = vc_load_snapshot(chosen.get("snapshot_path", ""), chosen.get("snapshot_file_id", ""))
                             if snap_p:
                                 _vc_restore_snapshot_into_workbench(selected_idx, snap_p)
+                                st.session_state["_vc_workflow_context_active"] = True
                                 st.session_state["_vc_inbox_expanded"] = False
                                 st.session_state["_vc_show_action_workspace"] = True
                                 st.toast(f"Opened {chosen.get('station', '')} / SH-{chosen.get('sheet', '')} ({chosen.get('target_rev', '')}).", icon="📂")
@@ -11190,6 +11219,7 @@ def main():
                                     upd_m["DRG_NO"] = s_item["drg_no"]
                                 _commit_df_mutation(selected_idx, upd_m, cur_d)
                                 vc_load_registry(force_refresh=False, station=upd_m["STATION"])
+                            st.session_state["_vc_workflow_context_active"] = True
                             st.session_state["_vc_inbox_expanded"] = False
                             st.session_state["_vc_show_action_workspace"] = True
                             st.toast(f"Opened {s_item.get('station', '')} / SH-{s_item.get('sheet', '')} for Drive upload.", icon="✍️")
@@ -11353,6 +11383,7 @@ def main():
                                         forward_to_aste=fwd_aste,
                                     )
                                     if ok_s:
+                                        st.session_state["_vc_workflow_context_active"] = True
                                         st.session_state["_vc_show_action_workspace"] = False
                                         st.session_state["_vc_inbox_expanded"] = True
                                         st.success(msg_s)
@@ -11579,6 +11610,7 @@ def main():
                 registry=vc_registry,
                 show_stamp=vc_show_qr,
                 show_draft_watermark=vc_show_wm,
+                include_pending=show_pending_on_wb,
             )
         )
         for s_i, (sm, sdf) in enumerate(st.session_state["sheets"])
