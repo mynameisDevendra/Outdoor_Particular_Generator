@@ -2,6 +2,7 @@ import base64
 import datetime
 import hashlib
 import hmac
+import importlib.util
 import inspect
 import io
 import json
@@ -58,22 +59,60 @@ except ImportError:
     HAS_PYPDFIUM2 = False
 
 try:
-    import ezdxf
-    from ezdxf.enums import TextEntityAlignment
-    from ezdxf.addons import odafc
-    HAS_EZDXF = True
+    import numpy as np
+    HAS_NUMPY = True
 except ImportError:
-    ezdxf = None
-    TextEntityAlignment = None
-    odafc = None
-    HAS_EZDXF = False
+    np = None
+    HAS_NUMPY = False
 
 try:
-    import ezdwg
-    HAS_EZDWG = True
+    import requests as _requests
+    HAS_REQUESTS = True
 except ImportError:
-    ezdwg = None
-    HAS_EZDWG = False
+    _requests = None
+    HAS_REQUESTS = False
+
+# Lazy-load heavy CAD modules on first DXF/DWG export to speed up cold boot & page refreshes
+ezdxf = None
+TextEntityAlignment = None
+odafc = None
+ezdwg = None
+HAS_EZDXF = importlib.util.find_spec("ezdxf") is not None
+HAS_EZDWG = importlib.util.find_spec("ezdwg") is not None
+
+
+def _ensure_ezdxf_loaded() -> bool:
+    global ezdxf, TextEntityAlignment, odafc, HAS_EZDXF
+    if ezdxf is not None:
+        return True
+    if not HAS_EZDXF:
+        return False
+    try:
+        import ezdxf as _ezdxf_mod
+        from ezdxf.enums import TextEntityAlignment as _tea
+        from ezdxf.addons import odafc as _odafc
+        ezdxf = _ezdxf_mod
+        TextEntityAlignment = _tea
+        odafc = _odafc
+        return True
+    except ImportError:
+        HAS_EZDXF = False
+        return False
+
+
+def _ensure_ezdwg_loaded() -> bool:
+    global ezdwg, HAS_EZDWG
+    if ezdwg is not None:
+        return True
+    if not HAS_EZDWG:
+        return False
+    try:
+        import ezdwg as _ezdwg_mod
+        ezdwg = _ezdwg_mod
+        return True
+    except ImportError:
+        HAS_EZDWG = False
+        return False
 
 # ---------------------------------------------------------------------------
 # Configuration & Constants
@@ -476,11 +515,26 @@ def _trim_symbol_image(img: Image.Image, pad_px: int = 2) -> Image.Image:
         return rgba
 
     # 2. Also detect non-white ink pixels so white-background PNGs are cropped tightly too
-    #    (interior white fills inside boxes stay untouched — only the outer bounding box is trimmed)
-    r_ch, g_ch, b_ch = rgba.split()[:3]
-    # Build ink mask: pixel is ink if alpha >= 16 AND not near-white (min(R,G,B) < 244)
-    px = rgba.load()
+    #    (vectorized NumPy fast path — 20-50x faster than Python pixel loops)
     x0, y0, x1, y1 = alpha_bbox
+    if HAS_NUMPY:
+        sub_arr = np.asarray(rgba.crop(alpha_bbox))
+        ink_bool = (sub_arr[:, :, 3] >= 16) & (
+            (sub_arr[:, :, 0] < 244) | (sub_arr[:, :, 1] < 244) | (sub_arr[:, :, 2] < 244)
+        )
+        ys, xs = np.nonzero(ink_bool)
+        if ys.size == 0:
+            crop_box = alpha_bbox
+        else:
+            crop_box = (
+                max(0, x0 + int(xs.min()) - pad_px),
+                max(0, y0 + int(ys.min()) - pad_px),
+                min(w, x0 + int(xs.max()) + 1 + pad_px),
+                min(h, y0 + int(ys.max()) + 1 + pad_px),
+            )
+        return rgba.crop(crop_box)
+
+    px = rgba.load()
     min_x, min_y = x1, y1
     max_x, max_y = x0 - 1, y0 - 1
     for y in range(y0, y1):
@@ -497,7 +551,6 @@ def _trim_symbol_image(img: Image.Image, pad_px: int = 2) -> Image.Image:
                     max_y = y
 
     if max_x < min_x or max_y < min_y:
-        # Fallback to alpha bbox if image is purely white/light
         crop_box = alpha_bbox
     else:
         crop_box = (
@@ -509,23 +562,10 @@ def _trim_symbol_image(img: Image.Image, pad_px: int = 2) -> Image.Image:
     return rgba.crop(crop_box)
 
 
-def load_permanent_symbols(symbols_dir: Optional[str] = None) -> Dict[str, Image.Image]:
-    """Load all PNG/JPG/WEBP/BMP symbols from Symbol_Library (or any symbols folder) recursively."""
-    if symbols_dir:
-        resolved_dirs = [symbols_dir] if os.path.isdir(symbols_dir) else []
-    else:
-        resolved_dirs = find_permanent_symbols_dirs(SYMBOLS_DIR)
-    if not resolved_dirs:
-        return {}
-
-    dir_sig = tuple((d, _symbols_dir_signature(d)) for d in resolved_dirs)
-    cache = st.session_state.setdefault("_perm_symbols_cache", {})
-    if cache.get("sig") == dir_sig and "data" in cache:
-        return cache["data"]
-
+@st.cache_resource(show_spinner=False)
+def _load_permanent_symbols_cached(resolved_dirs_tuple: Tuple[str, ...], dir_sig: Tuple) -> Dict[str, Image.Image]:
     loaded: Dict[str, Image.Image] = {}
-    # Load secondary dirs first so primary (e.g. Symbol_Library) wins on filename collisions
-    for dpath in reversed(resolved_dirs):
+    for dpath in reversed(resolved_dirs_tuple):
         for dirpath, dirnames, filenames in os.walk(dpath):
             dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
             for fname in sorted(filenames):
@@ -540,10 +580,19 @@ def load_permanent_symbols(symbols_dir: Optional[str] = None) -> Dict[str, Image
                         loaded[stem.strip().upper()] = _trim_symbol_image(img)
                 except Exception:
                     continue
-    loaded = dict(sorted(loaded.items()))
-    cache["sig"] = dir_sig
-    cache["data"] = loaded
-    return loaded
+    return dict(sorted(loaded.items()))
+
+
+def load_permanent_symbols(symbols_dir: Optional[str] = None) -> Dict[str, Image.Image]:
+    """Load all PNG/JPG/WEBP/BMP symbols from Symbol_Library (or any symbols folder) shared across sessions."""
+    if symbols_dir:
+        resolved_dirs = [symbols_dir] if os.path.isdir(symbols_dir) else []
+    else:
+        resolved_dirs = find_permanent_symbols_dirs(SYMBOLS_DIR)
+    if not resolved_dirs:
+        return {}
+    dir_sig = tuple((d, _symbols_dir_signature(d)) for d in resolved_dirs)
+    return _load_permanent_symbols_cached(tuple(resolved_dirs), dir_sig)
 
 
 def load_permanent_dxf_symbols(symbols_dir: Optional[str] = None) -> Dict[str, str]:
@@ -610,12 +659,6 @@ def _enhance_symbol_ink(img: Image.Image, mode: str = "dark_crisp") -> Image.Ima
     pw, ph = padded.size
 
     # Extract monochrome ink strength (0..255) handling white-bg, transparent-bg, gray, & colored CAD lines
-    r_ch, g_ch, b_ch, a_ch = padded.split()
-    r_bytes = r_ch.tobytes()
-    g_bytes = g_ch.tobytes()
-    b_bytes = b_ch.tobytes()
-    a_bytes = a_ch.tobytes()
-
     noise_floor = 16
     sat_cut = 115 if mode == "dark_crisp" else 95
     gamma = 0.42 if mode == "dark_crisp" else 0.35
@@ -631,24 +674,41 @@ def _enhance_symbol_ink(img: Image.Image, mode: str = "dark_crisp") -> Image.Ima
             t = (v - noise_floor) / span
             boost_lut[v] = min(255, int(round(255.0 * (t ** gamma))))
 
-    ink_arr = bytearray(pw * ph)
-    for i in range(pw * ph):
-        a = a_bytes[i]
-        if a < 14:
-            continue
-        r = r_bytes[i]
-        g = g_bytes[i]
-        b = b_bytes[i]
-        lum = (77 * r + 150 * g + 29 * b) >> 8
+    if HAS_NUMPY:
+        arr = np.asarray(padded, dtype=np.int32)
+        r_a, g_a, b_a, a_a = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2], arr[:, :, 3]
+        lum = (77 * r_a + 150 * g_a + 29 * b_a) >> 8
         lum_ink = 255 - lum
-        min_rgb = r if (r <= g and r <= b) else (g if g <= b else b)
-        col_ink = int((255 - min_rgb) * 0.85)
-        raw_ink = lum_ink if lum_ink >= col_ink else col_ink
-        if a < 255:
-            raw_ink = (raw_ink * a) // 255
-        ink_arr[i] = boost_lut[raw_ink]
-
-    ink_mask = Image.frombytes("L", (pw, ph), bytes(ink_arr))
+        min_rgb = np.minimum(np.minimum(r_a, g_a), b_a)
+        col_ink = ((255 - min_rgb) * 85) // 100
+        raw_ink = np.maximum(lum_ink, col_ink)
+        raw_ink = np.where(a_a < 255, (raw_ink * a_a) // 255, raw_ink)
+        raw_ink = np.where(a_a < 14, 0, np.clip(raw_ink, 0, 255))
+        lut_np = np.array(boost_lut, dtype=np.uint8)
+        ink_mask = Image.fromarray(lut_np[raw_ink], mode="L")
+    else:
+        r_ch, g_ch, b_ch, a_ch = padded.split()
+        r_bytes = r_ch.tobytes()
+        g_bytes = g_ch.tobytes()
+        b_bytes = b_ch.tobytes()
+        a_bytes = a_ch.tobytes()
+        ink_arr = bytearray(pw * ph)
+        for i in range(pw * ph):
+            a = a_bytes[i]
+            if a < 14:
+                continue
+            r = r_bytes[i]
+            g = g_bytes[i]
+            b = b_bytes[i]
+            lum = (77 * r + 150 * g + 29 * b) >> 8
+            lum_ink = 255 - lum
+            min_rgb = r if (r <= g and r <= b) else (g if g <= b else b)
+            col_ink = int((255 - min_rgb) * 0.85)
+            raw_ink = lum_ink if lum_ink >= col_ink else col_ink
+            if a < 255:
+                raw_ink = (raw_ink * a) // 255
+            ink_arr[i] = boost_lut[raw_ink]
+        ink_mask = Image.frombytes("L", (pw, ph), bytes(ink_arr))
 
     # Measure existing stroke thickness via 3x3 erosion survival ratio so bold symbols are not over-thickened
     ink_hist = ink_mask.histogram()
@@ -709,18 +769,44 @@ def _enhance_symbol_ink(img: Image.Image, mode: str = "dark_crisp") -> Image.Ima
     return Image.merge("RGBA", (black, black, black, ink_mask))
 
 
+@st.cache_resource(show_spinner=False)
+def _enhance_permanent_symbols_cached(
+    resolved_dirs_tuple: Tuple[str, ...],
+    dir_sig: Tuple,
+    ink_mode: str,
+) -> Dict[str, Image.Image]:
+    base = _load_permanent_symbols_cached(resolved_dirs_tuple, dir_sig)
+    if ink_mode == "original":
+        return base
+    return {k: _enhance_symbol_ink(img, mode=ink_mode) for k, img in base.items()}
+
+
 def prepare_symbols_for_render(
     symbol_library: Dict[str, Image.Image],
     ink_mode: str = "dark_crisp",
 ) -> Dict[str, Image.Image]:
-    """Return ink-enhanced symbol dict (cached in session_state per source fingerprint & mode)."""
+    """Return ink-enhanced symbol dict (shared server-side cache for permanent symbols + session cache for uploads)."""
     if not symbol_library or ink_mode == "original":
         return symbol_library
     sig = (_symbols_fingerprint(symbol_library), ink_mode)
     cache = st.session_state.setdefault("_enhanced_symbols_cache", {})
     if cache.get("sig") == sig and "data" in cache:
         return cache["data"]
-    enhanced = {k: _enhance_symbol_ink(img, mode=ink_mode) for k, img in symbol_library.items()}
+
+    resolved_dirs = find_permanent_symbols_dirs(SYMBOLS_DIR)
+    perm_enhanced: Dict[str, Image.Image] = {}
+    perm_raw: Dict[str, Image.Image] = {}
+    if resolved_dirs:
+        d_sig = tuple((d, _symbols_dir_signature(d)) for d in resolved_dirs)
+        perm_raw = _load_permanent_symbols_cached(tuple(resolved_dirs), d_sig)
+        perm_enhanced = _enhance_permanent_symbols_cached(tuple(resolved_dirs), d_sig, ink_mode)
+
+    enhanced: Dict[str, Image.Image] = {}
+    for k, img in symbol_library.items():
+        if k in perm_enhanced and k in perm_raw and perm_raw[k] is img:
+            enhanced[k] = perm_enhanced[k]
+        else:
+            enhanced[k] = _enhance_symbol_ink(img, mode=ink_mode)
     cache["sig"] = sig
     cache["data"] = enhanced
     return enhanced
@@ -1055,10 +1141,16 @@ def build_excel_workbook_bytes(
     return buf.getvalue()
 
 
-def create_excel_template(symbol_keys: Optional[List[str]] = None) -> bytes:
-    """Generate the default pre-filled MRDL CTR-3 Excel template."""
+@st.cache_data(show_spinner=False)
+def _create_excel_template_cached(symbol_keys_tuple: Tuple[str, ...]) -> bytes:
     meta, df, alts = get_sample_mrdl_data()
-    return build_excel_workbook_bytes([(meta, df)], alterations=alts, symbol_keys=symbol_keys)
+    return build_excel_workbook_bytes([(meta, df)], alterations=alts, symbol_keys=list(symbol_keys_tuple))
+
+
+def create_excel_template(symbol_keys: Optional[List[str]] = None) -> bytes:
+    """Generate the default pre-filled MRDL CTR-3 Excel template (server-cached)."""
+    clean_keys = tuple(sorted({str(k).strip().upper() for k in (symbol_keys or []) if str(k).strip()}))
+    return _create_excel_template_cached(clean_keys)
 
 
 # ---------------------------------------------------------------------------
@@ -1605,51 +1697,87 @@ def _gas_is_configured() -> bool:
     return bool(url and secret and url.lower().startswith("http"))
 
 
-def _gas_post(action: str, payload: Optional[Dict] = None, timeout: int = 45) -> Tuple[Optional[Dict], str]:
-    """Send an authenticated JSON POST to the Google Apps Script Web App (/exec).
+@st.cache_resource(show_spinner=False)
+def _get_http_session():
+    """Shared HTTP Keep-Alive session pool (eliminates repeated TLS handshakes to Google Apps Script)."""
+    if not HAS_REQUESTS:
+        return None
+    sess = _requests.Session()
+    sess.headers.update({
+        "Content-Type": "application/json; charset=UTF-8",
+        "Accept": "application/json",
+        "User-Agent": "CTR-Studio-AppsScript/1.0",
+    })
+    return sess
 
-    Google Apps Script doPost() responds with HTTP 302 redirecting to script.googleusercontent.com;
-    Python's urllib.request automatically converts 302 on POST into GET to fetch the JSON output.
-    """
-    url, secret, root_name = _gas_config()
-    if not (url and secret):
-        return None, "APPS_SCRIPT_URL / APPS_SCRIPT_SECRET are not configured."
 
+def _gas_post_raw(url: str, secret: str, root_name: str, action: str, payload: Optional[Dict] = None, timeout: int = 45) -> Tuple[Optional[Dict], str]:
     body_dict = dict(payload or {})
     body_dict["action"] = action
     body_dict["secret"] = secret
     body_dict.setdefault("root_folder_name", root_name)
     data_bytes = json.dumps(body_dict, ensure_ascii=False).encode("utf-8")
 
-    req = urllib.request.Request(url, data=data_bytes, method="POST")
-    req.add_header("Content-Type", "application/json; charset=UTF-8")
-    req.add_header("Accept", "application/json")
-    req.add_header("User-Agent", "CTR-Studio-AppsScript/1.0")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw_txt = resp.read().decode("utf-8", errors="replace").strip()
-        if not raw_txt:
-            return None, "Apps Script returned an empty response."
-        if raw_txt.startswith("<"):
-            return None, (
-                "Apps Script returned an HTML page instead of JSON. "
-                "Verify the URL ends with `/exec` and deployment access is set to **Execute as: Me** and **Who has access: Anyone**."
-            )
-        parsed = json.loads(raw_txt)
-        if not isinstance(parsed, dict):
-            return None, "Apps Script returned non-object JSON."
-        if not parsed.get("ok"):
-            return None, str(parsed.get("error") or "Apps Script reported an error.")
-        return parsed, ""
-    except urllib.error.HTTPError as e:
-        err_txt = ""
+    sess = _get_http_session()
+    if sess is not None:
         try:
-            err_txt = e.read().decode("utf-8", errors="replace")
-        except Exception:
-            pass
-        return None, f"Apps Script HTTP {e.code}: {err_txt[:220]}"
+            resp = sess.post(url, data=data_bytes, timeout=timeout, allow_redirects=True)
+            if resp.status_code >= 400:
+                return None, f"Apps Script HTTP {resp.status_code}: {resp.text[:220]}"
+            raw_txt = (resp.text or "").strip()
+        except Exception as exc:
+            return None, f"Apps Script connection error: {exc}"
+    else:
+        req = urllib.request.Request(url, data=data_bytes, method="POST")
+        req.add_header("Content-Type", "application/json; charset=UTF-8")
+        req.add_header("Accept", "application/json")
+        req.add_header("User-Agent", "CTR-Studio-AppsScript/1.0")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_txt = resp.read().decode("utf-8", errors="replace").strip()
+        except urllib.error.HTTPError as e:
+            err_txt = ""
+            try:
+                err_txt = e.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            return None, f"Apps Script HTTP {e.code}: {err_txt[:220]}"
+        except Exception as exc:
+            return None, f"Apps Script connection error: {exc}"
+
+    if not raw_txt:
+        return None, "Apps Script returned an empty response."
+    if raw_txt.startswith("<"):
+        return None, (
+            "Apps Script returned an HTML page instead of JSON. "
+            "Verify the URL ends with `/exec` and deployment access is set to **Execute as: Me** and **Who has access: Anyone**."
+        )
+    try:
+        parsed = json.loads(raw_txt)
     except Exception as exc:
-        return None, f"Apps Script connection error: {exc}"
+        return None, f"Apps Script returned invalid JSON: {exc}"
+    if not isinstance(parsed, dict):
+        return None, "Apps Script returned non-object JSON."
+    if not parsed.get("ok"):
+        return None, str(parsed.get("error") or "Apps Script reported an error.")
+    return parsed, ""
+
+
+def _gas_post(action: str, payload: Optional[Dict] = None, timeout: int = 45) -> Tuple[Optional[Dict], str]:
+    """Send an authenticated JSON POST to the Google Apps Script Web App (/exec) with HTTP Keep-Alive."""
+    url, secret, root_name = _gas_config()
+    if not (url and secret):
+        return None, "APPS_SCRIPT_URL / APPS_SCRIPT_SECRET are not configured."
+    return _gas_post_raw(url, secret, root_name, action, payload=payload, timeout=timeout)
+
+
+@st.cache_data(ttl=45, show_spinner=False)
+def _gas_cached_get_registry(url: str, root_name: str, stn_slug: str, full: bool) -> Tuple[Optional[Dict], str]:
+    """Short-TTL shared cache for read-only get_registry calls (busted immediately on Refresh or any write)."""
+    _, secret, _ = _gas_config()
+    req_payload: Dict = {"full": True} if full else ({"station": stn_slug} if stn_slug else {})
+    res, err = _gas_post_raw(url, secret, root_name, "get_registry", req_payload, timeout=35 if full else 25)
+    return res, err
 
 
 def _gas_test_connection() -> Tuple[bool, str, Dict]:
@@ -2256,6 +2384,17 @@ def vc_verify_role_or_personal_pin(
     if not pin_clean:
         return False, f"Please enter your {role_lbl} PIN.", desig_clean
 
+    # Fast path: reuse already-verified session credentials from Sign-In (saves 1 full Apps Script round-trip!)
+    cur_auth = st.session_state.get("_vc_auth")
+    if (
+        isinstance(cur_auth, dict)
+        and cur_auth.get("authenticated")
+        and cur_auth.get("role") == role_u
+        and str(cur_auth.get("designation", "")).strip().upper() == desig_clean.upper()
+        and hmac.compare_digest(pin_clean, str(cur_auth.get("pin", "")))
+    ):
+        return True, "Session PIN verified.", str(cur_auth.get("designation", desig_clean)).strip()
+
     if _gas_is_configured() and desig_clean:
         v_res, v_err = _gas_post(
             "verify_user_pin",
@@ -2451,6 +2590,37 @@ def compute_sheet_content_hash(
         for k, v in sorted((meta or {}).items())
         if str(k).upper() != "FILENAME"
     }
+    clean_alts = [
+        {col: str(a.get(col, "")).strip() for col in ALT_COLUMNS}
+        for a in (alterations or [])
+        if any(str(a.get(col, "")).strip() for col in ALT_COLUMNS)
+    ]
+    sheet_adjs = []
+    for k, v in sorted((symbol_adjustments or {}).items()):
+        if len(k) == 4 and int(k[0]) == int(sheet_id):
+            sheet_adjs.append((
+                str(k[1]).strip(),
+                int(k[2]),
+                int(k[3]),
+                round(float(v.get("scale", symbol_scale)), 3),
+                round(float(v.get("dx", 0.0)), 2),
+                round(float(v.get("dy", 0.0)), 2),
+                round(float(v.get("func_dy", 0.0)), 2),
+            ))
+    df_csv_sig = df.to_csv(index=False) if (df is not None and not df.empty) else ""
+    memo_key = (
+        tuple(clean_meta.items()),
+        hashlib.md5(df_csv_sig.encode("utf-8")).hexdigest(),
+        tuple(tuple(a.items()) for a in clean_alts),
+        str(symbol_placement),
+        str(group_style),
+        round(float(symbol_scale), 3),
+        bool(show_symbol_pin_nums),
+        tuple(sheet_adjs),
+    )
+    hcache = st.session_state.setdefault("_vc_hash_memo", {})
+    if memo_key in hcache:
+        return hcache[memo_key]
     clean_df = sanitize_for_render(df)
     rows_payload = []
     if not clean_df.empty:
@@ -2467,25 +2637,6 @@ def compute_sheet_content_hash(
                 "Symbol": str(r.get("Symbol", "")).upper(),
             })
 
-    clean_alts = [
-        {col: str(a.get(col, "")).strip() for col in ALT_COLUMNS}
-        for a in (alterations or [])
-        if any(str(a.get(col, "")).strip() for col in ALT_COLUMNS)
-    ]
-
-    sheet_adjs = []
-    for k, v in sorted((symbol_adjustments or {}).items()):
-        if len(k) == 4 and int(k[0]) == int(sheet_id):
-            sheet_adjs.append([
-                str(k[1]).strip(),
-                int(k[2]),
-                int(k[3]),
-                round(float(v.get("scale", symbol_scale)), 3),
-                round(float(v.get("dx", 0.0)), 2),
-                round(float(v.get("dy", 0.0)), 2),
-                round(float(v.get("func_dy", 0.0)), 2),
-            ])
-
     canonical = {
         "schema": "CTR_VC_V1",
         "meta": clean_meta,
@@ -2496,12 +2647,16 @@ def compute_sheet_content_hash(
             "group_style": str(group_style),
             "symbol_scale": round(float(symbol_scale), 3),
             "show_symbol_pin_nums": bool(show_symbol_pin_nums),
-            "symbol_adjustments": sheet_adjs,
+            "symbol_adjustments": [list(x) for x in sheet_adjs],
         },
     }
     raw = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     full_hex = hashlib.sha256(raw).hexdigest().upper()
-    return full_hex, full_hex[:8]
+    res_pair = (full_hex, full_hex[:8])
+    if len(hcache) >= 32:
+        hcache.pop(next(iter(hcache)))
+    hcache[memo_key] = res_pair
+    return res_pair
 
 
 def _gh_api_request(
@@ -2691,13 +2846,23 @@ def vc_load_registry(force_refresh: bool = False, station: str = "", full: bool 
             if not full and not stn_slug and loaded_stns:
                 return cache, st.session_state.get("_vc_registry_err", "")
 
-        req_payload: Dict = {}
-        if full:
-            req_payload["full"] = True
-        elif stn_slug:
-            req_payload["station"] = stn_slug
-
-        res, err = _gas_post("get_registry", req_payload, timeout=35 if full else 25)
+        gas_url, _, gas_root = _gas_config()
+        if force_refresh:
+            try:
+                _gas_cached_get_registry.clear()
+            except Exception:
+                pass
+            req_payload: Dict = {"full": True} if full else ({"station": stn_slug} if stn_slug else {})
+            res, err = _gas_post("get_registry", req_payload, timeout=35 if full else 25)
+        else:
+            res, err = _gas_cached_get_registry(gas_url, gas_root, stn_slug, bool(full))
+            if err:
+                try:
+                    _gas_cached_get_registry.clear()
+                except Exception:
+                    pass
+        if isinstance(res, dict) and res.get("supports_bundled_save"):
+            st.session_state["_gas_supports_bundled_save"] = True
         if err or not res:
             reg = cache if cache is not None else _empty_registry()
             st.session_state["_vc_registry_err"] = err or "Unable to fetch registry from Apps Script."
@@ -2783,26 +2948,52 @@ def vc_load_registry(force_refresh: bool = False, station: str = "", full: bool 
     return reg, err
 
 
+def _gas_can_bundle_save() -> bool:
+    return bool(_gas_is_configured() and st.session_state.get("_gas_supports_bundled_save", False))
+
+
 def vc_save_registry(
     registry: Dict,
     commit_message: str,
     changed_dkey: str = "",
     changed_entry: Optional[Dict] = None,
+    snapshot_file: Optional[Dict] = None,
+    upload_pdf: Optional[Dict] = None,
 ) -> Tuple[bool, str]:
     registry["updated_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if _gas_is_configured():
+        try:
+            _gas_cached_get_registry.clear()
+        except Exception:
+            pass
         if changed_dkey and isinstance(changed_entry, dict):
+            save_payload: Dict = {
+                "dkey": changed_dkey,
+                "entry": changed_entry,
+                "updated_at": registry["updated_at"],
+            }
+            if snapshot_file:
+                save_payload["snapshot_file"] = snapshot_file
+            if upload_pdf:
+                save_payload["upload_pdf"] = upload_pdf
             res, err = _gas_post(
                 "save_station_drawing",
-                {
-                    "dkey": changed_dkey,
-                    "entry": changed_entry,
-                    "updated_at": registry["updated_at"],
-                },
-                timeout=40,
+                save_payload,
+                timeout=60 if upload_pdf else 40,
             )
             if not res:
                 return False, err or "Apps Script failed to save station drawing."
+            if res.get("supports_bundled_save"):
+                st.session_state["_gas_supports_bundled_save"] = True
+            st.session_state["_gas_last_save_meta"] = {
+                "bundled_saved": bool(res.get("bundled_saved")),
+                "snapshot_info": res.get("snapshot_info"),
+                "pdf_info": res.get("pdf_info"),
+            }
+            if isinstance(res.get("entry"), dict):
+                changed_entry.clear()
+                changed_entry.update(res["entry"])
+                registry.setdefault("drawings", {})[changed_dkey] = changed_entry
             st.session_state["_vc_registry_cache"] = registry
             st.session_state["_vc_registry_err"] = ""
             stn_slug = str(res.get("station_slug") or _vc_safe_slug(changed_entry.get("station", "GENERAL"))).upper()
@@ -3011,6 +3202,7 @@ def vc_publish_revision(
     archive_approved_pdf: bool = True,
     workflow_meta: Optional[Dict] = None,
     skip_pin_check: bool = False,
+    preloaded_registry: Optional[Dict] = None,
 ) -> Tuple[bool, str, Optional[Dict], List[Dict[str, str]]]:
     """Officer PIN gated approval & hybrid publication (Google Sheets/Drive or GitHub registry)."""
     if not skip_pin_check:
@@ -3026,9 +3218,12 @@ def vc_publish_revision(
     if not stn_name or not loc_name:
         return False, "Please fill both **Station Name** and **Rack / Location ID** in Tab 02 before publishing.", None, alterations
 
-    reg, err = vc_load_registry(force_refresh=True, station=stn_name)
-    if err and (_gas_is_configured() or _vc_is_github_configured()):
-        return False, f"Could not reach central registry before publishing: {err}", None, alterations
+    if preloaded_registry is not None:
+        reg, err = preloaded_registry, ""
+    else:
+        reg, err = vc_load_registry(force_refresh=False, station=stn_name)
+        if err and (_gas_is_configured() or _vc_is_github_configured()):
+            return False, f"Could not reach central registry before publishing: {err}", None, alterations
 
     stn_slug = _vc_safe_slug(stn_name).upper()
     loc_slug = _vc_safe_slug(loc_name).upper()
@@ -3093,10 +3288,12 @@ def vc_publish_revision(
     drive_signed_id = ""
     drive_signed_url = ""
     use_gas = _gas_is_configured()
+    bundle_gas = _gas_can_bundle_save()
     use_gdrive = use_gas or _gdrive_is_configured()
     drive_folders = _gdrive_drawing_folder_parts(meta)
+    bundled_pdf_payload = None
 
-    # 1. Build & upload clean watermark-free Approved A3 PDF (skipped if Signed PDF is already supplied now -> 1 PDF only)
+    # 1. Build & upload clean watermark-free Approved A3 PDF (bundled into save_station_drawing when supported!)
     if archive_approved_pdf and not signed_pdf_bytes:
         _, _, _, public_url = _vc_github_config()
         if public_url:
@@ -3143,7 +3340,17 @@ def vc_publish_revision(
             sheet_ids=[sheet_id],
             vc_stamps=[approved_stamp],
         )
-        if use_gdrive:
+        if bundle_gas:
+            bundled_pdf_payload = {
+                "kind": "approved",
+                "rev_code": next_rev,
+                "filename": approved_pdf_name,
+                "mime_type": "application/pdf",
+                "folder_parts": drive_folders,
+                "replace_existing": True,
+                "content_b64": base64.b64encode(approved_pdf_bytes).decode("ascii"),
+            }
+        elif use_gdrive:
             if use_gas:
                 g_res, g_err = _gas_upload_binary(
                     approved_pdf_name, approved_pdf_bytes, "application/pdf", drive_folders, replace_existing=True
@@ -3166,9 +3373,19 @@ def vc_publish_revision(
             if not ok_apdf:
                 return False, f"Failed to archive Approved PDF: {msg_apdf}", None, alterations
 
-    # 2. Optionally upload DSC-signed or wet-signed scanned PDF (to 5 TB Google Drive when configured)
+    # 2. Optionally upload DSC-signed or wet-signed scanned PDF (bundled into save_station_drawing when supported!)
     if signed_pdf_bytes:
-        if use_gdrive:
+        if bundle_gas:
+            bundled_pdf_payload = {
+                "kind": "signed",
+                "rev_code": next_rev,
+                "filename": signed_pdf_name,
+                "mime_type": "application/pdf",
+                "folder_parts": drive_folders,
+                "replace_existing": True,
+                "content_b64": base64.b64encode(signed_pdf_bytes).decode("ascii"),
+            }
+        elif use_gdrive:
             if use_gas:
                 gs_res, gs_err = _gas_upload_binary(
                     signed_pdf_name, signed_pdf_bytes, "application/pdf", drive_folders, replace_existing=True
@@ -3244,21 +3461,32 @@ def vc_publish_revision(
             "symbol_adjustments": sheet_adjs_out,
         },
     }
-    ok_snap, msg_snap = _vc_write_file_bytes(
-        snap_rel,
-        json.dumps(snapshot_obj, indent=2, ensure_ascii=False).encode("utf-8"),
-        f"CTR Publish {drg_no} SH-{sh_no} {next_rev} ({short_hash}) snapshot",
-    )
-    if not ok_snap:
-        return False, f"Failed to write snapshot: {msg_snap}", None, alterations
+    snap_bytes = json.dumps(snapshot_obj, ensure_ascii=False).encode("utf-8")
+    bundled_snap_payload = None
+    if bundle_gas:
+        bundled_snap_payload = {
+            "rel_path": snap_rel,
+            "target": "revision",
+            "content_b64": base64.b64encode(snap_bytes).decode("ascii"),
+        }
+    else:
+        ok_snap, msg_snap = _vc_write_file_bytes(
+            snap_rel,
+            snap_bytes,
+            f"CTR Publish {drg_no} SH-{sh_no} {next_rev} ({short_hash}) snapshot",
+        )
+        if not ok_snap:
+            return False, f"Failed to write snapshot: {msg_snap}", None, alterations
 
-    # 4. Mark prior active revisions as SUPERSEDED and commit updated central registry
+    # 4. Mark prior active revisions as SUPERSEDED and commit updated central registry (1 bundled call on Apps Script!)
     for r in revs:
         if str(r.get("status", "")).upper() == "APPROVED":
             r["status"] = "SUPERSEDED"
             r["superseded_by"] = next_rev
             r["superseded_at"] = ts_str
 
+    will_have_approved = bool(approved_rel or drive_approved_id or (bundled_pdf_payload and bundled_pdf_payload["kind"] == "approved"))
+    will_have_signed = bool(signed_rel or drive_signed_id or (bundled_pdf_payload and bundled_pdf_payload["kind"] == "signed"))
     new_rec = {
         "rev": next_rev,
         "status": "APPROVED",
@@ -3278,17 +3506,17 @@ def vc_publish_revision(
         "particulars": part_clean,
         "signature_mode": signature_mode,
         "snapshot_path": snap_rel,
-        "snapshot_file_id": (st.session_state.get("_gas_last_written_file") or {}).get("id", "") if use_gas else "",
-        "snapshot_url": (st.session_state.get("_gas_last_written_file") or {}).get("url", "") if use_gas else "",
+        "snapshot_file_id": (st.session_state.get("_gas_last_written_file") or {}).get("id", "") if (use_gas and not bundle_gas) else "",
+        "snapshot_url": (st.session_state.get("_gas_last_written_file") or {}).get("url", "") if (use_gas and not bundle_gas) else "",
         "approved_pdf_path": approved_rel,
-        "approved_pdf_name": approved_pdf_name if (approved_rel or drive_approved_id) else "",
+        "approved_pdf_name": approved_pdf_name if will_have_approved else "",
         "drive_approved_file_id": drive_approved_id,
         "drive_approved_url": drive_approved_url,
         "signed_pdf_path": signed_rel,
-        "signed_pdf_name": signed_pdf_name if (signed_rel or drive_signed_id) else "",
+        "signed_pdf_name": signed_pdf_name if will_have_signed else "",
         "drive_signed_file_id": drive_signed_id,
         "drive_signed_url": drive_signed_url,
-        "signed_pdf_uploaded_at": ts_str if (signed_rel or drive_signed_id) else "",
+        "signed_pdf_uploaded_at": ts_str if will_have_signed else "",
     }
     revs.append(new_rec)
     d_entry["railway"] = str(meta.get("RAILWAY", "E.Co.R.")).strip()
@@ -3304,7 +3532,11 @@ def vc_publish_revision(
         f"CTR Approve {drg_no} SH-{sh_no} {next_rev} ({short_hash})",
         changed_dkey=dkey,
         changed_entry=d_entry,
+        snapshot_file=bundled_snap_payload,
+        upload_pdf=bundled_pdf_payload,
     )
+    if ok_reg and isinstance(d_entry.get("revisions"), list) and d_entry["revisions"]:
+        new_rec = d_entry["revisions"][-1]
     if not ok_reg:
         return False, f"Failed to update central registry: {msg_reg}", None, alterations
 
@@ -3416,7 +3648,7 @@ def vc_sse_submit_for_checking(
     if not stn_name or not loc_name:
         return False, "Please fill both **Station Name** and **Rack / Location ID** in Tab 02 before forwarding.", None
 
-    reg, err = vc_load_registry(force_refresh=True, station=stn_name)
+    reg, err = vc_load_registry(force_refresh=False, station=stn_name)
     if err and (_gas_is_configured() or _vc_is_github_configured()):
         return False, f"Could not reach central registry: {err}", None
 
@@ -3480,15 +3712,25 @@ def vc_sse_submit_for_checking(
         symbol_adjustments=symbol_adjustments,
         sheet_id=sheet_id,
     )
-    ok_snap, msg_snap = _vc_write_file_bytes(
-        snap_rel,
-        json.dumps(snap_obj, indent=2, ensure_ascii=False).encode("utf-8"),
-        f"CTR SSE Forward {dkey} {next_rev} ({short_hash})",
-    )
-    if not ok_snap:
-        return False, f"Failed to save pending snapshot: {msg_snap}", None
-
     use_gas = _gas_is_configured()
+    bundle_gas = _gas_can_bundle_save()
+    snap_bytes = json.dumps(snap_obj, ensure_ascii=False).encode("utf-8")
+    bundled_snap = None
+    if bundle_gas:
+        bundled_snap = {
+            "rel_path": snap_rel,
+            "target": "pending",
+            "content_b64": base64.b64encode(snap_bytes).decode("ascii"),
+        }
+    else:
+        ok_snap, msg_snap = _vc_write_file_bytes(
+            snap_rel,
+            snap_bytes,
+            f"CTR SSE Forward {dkey} {next_rev} ({short_hash})",
+        )
+        if not ok_snap:
+            return False, f"Failed to save pending snapshot: {msg_snap}", None
+
     prev_pw = d_entry.get("pending_workflow") if isinstance(d_entry.get("pending_workflow"), dict) else {}
     audit_trail = list(prev_pw.get("audit_trail") or [])
     audit_trail.append({
@@ -3510,8 +3752,8 @@ def vc_sse_submit_for_checking(
         "signature_mode": signature_mode,
         "auto_append_alt": bool(auto_append_alt),
         "snapshot_path": snap_rel,
-        "snapshot_file_id": (st.session_state.get("_gas_last_written_file") or {}).get("id", "") if use_gas else "",
-        "snapshot_url": (st.session_state.get("_gas_last_written_file") or {}).get("url", "") if use_gas else "",
+        "snapshot_file_id": (st.session_state.get("_gas_last_written_file") or {}).get("id", "") if (use_gas and not bundle_gas) else "",
+        "snapshot_url": (st.session_state.get("_gas_last_written_file") or {}).get("url", "") if (use_gas and not bundle_gas) else "",
         "sse_checked_by": sse_clean,
         "sse_checked_at": ts_str,
         "sse_remarks": rem_clean,
@@ -3541,7 +3783,10 @@ def vc_sse_submit_for_checking(
         f"CTR SSE Checked {dkey} {next_rev} ({short_hash})",
         changed_dkey=dkey,
         changed_entry=d_entry,
+        snapshot_file=bundled_snap,
     )
+    if ok_reg and isinstance(d_entry.get("pending_workflow"), dict):
+        pw_rec = d_entry["pending_workflow"]
     if not ok_reg:
         return False, f"Failed to update central registry: {msg_reg}", None
 
@@ -3571,12 +3816,14 @@ def vc_aste_verify_and_forward(
     stn_clean = str(station or "").strip()
     loc_clean = str(location or "").strip()
     sh_clean = str(sheet_no or "").strip() or "001"
-    reg, err = vc_load_registry(force_refresh=True, station=stn_clean)
-    if err and (_gas_is_configured() or _vc_is_github_configured()):
-        return False, f"Could not reach central registry: {err}", None
-
     dkey = _vc_drawing_key(stn_clean, loc_clean, sh_clean)
+    reg, err = vc_load_registry(force_refresh=False, station=stn_clean)
     d_entry = (reg.get("drawings") or {}).get(dkey)
+    if not d_entry:
+        reg, err = vc_load_registry(force_refresh=True, station=stn_clean)
+        if err and (_gas_is_configured() or _vc_is_github_configured()):
+            return False, f"Could not reach central registry: {err}", None
+        d_entry = (reg.get("drawings") or {}).get(dkey)
     pw = (d_entry or {}).get("pending_workflow") if isinstance((d_entry or {}).get("pending_workflow"), dict) else None
     if not d_entry or not pw:
         return False, f"No pending SSE submission found for `{dkey}`.", None
@@ -3649,12 +3896,14 @@ def vc_workflow_return(
     stn_clean = str(station or "").strip()
     loc_clean = str(location or "").strip()
     sh_clean = str(sheet_no or "").strip() or "001"
-    reg, err = vc_load_registry(force_refresh=True, station=stn_clean)
-    if err and (_gas_is_configured() or _vc_is_github_configured()):
-        return False, f"Could not reach central registry: {err}", None
-
     dkey = _vc_drawing_key(stn_clean, loc_clean, sh_clean)
+    reg, err = vc_load_registry(force_refresh=False, station=stn_clean)
     d_entry = (reg.get("drawings") or {}).get(dkey)
+    if not d_entry:
+        reg, err = vc_load_registry(force_refresh=True, station=stn_clean)
+        if err and (_gas_is_configured() or _vc_is_github_configured()):
+            return False, f"Could not reach central registry: {err}", None
+        d_entry = (reg.get("drawings") or {}).get(dkey)
     pw = (d_entry or {}).get("pending_workflow") if isinstance((d_entry or {}).get("pending_workflow"), dict) else None
     if not d_entry or not pw:
         return False, f"No pending submission found for `{dkey}`.", None
@@ -3722,12 +3971,14 @@ def vc_officer_approve_pending(
     stn_clean = str(station or "").strip()
     loc_clean = str(location or "").strip()
     sh_clean = str(sheet_no or "").strip() or "001"
-    reg, err = vc_load_registry(force_refresh=True, station=stn_clean)
-    if err and (_gas_is_configured() or _vc_is_github_configured()):
-        return False, f"Could not reach central registry: {err}", None, None
-
     dkey = _vc_drawing_key(stn_clean, loc_clean, sh_clean)
+    reg, err = vc_load_registry(force_refresh=False, station=stn_clean)
     d_entry = (reg.get("drawings") or {}).get(dkey)
+    if not d_entry:
+        reg, err = vc_load_registry(force_refresh=True, station=stn_clean)
+        if err and (_gas_is_configured() or _vc_is_github_configured()):
+            return False, f"Could not reach central registry: {err}", None, None
+        d_entry = (reg.get("drawings") or {}).get(dkey)
     pw = (d_entry or {}).get("pending_workflow") if isinstance((d_entry or {}).get("pending_workflow"), dict) else None
     if not d_entry or not pw:
         return False, f"No pending submission found for `{dkey}`.", None, None
@@ -3801,6 +4052,7 @@ def vc_officer_approve_pending(
         archive_approved_pdf=True,
         workflow_meta=wf_meta,
         skip_pin_check=True,
+        preloaded_registry=reg,
     )
     if not ok_p:
         return False, msg_p, None, None
@@ -3836,12 +4088,14 @@ def vc_attach_signed_pdf(
 
     stn_name = str(station or (meta or {}).get("STATION", "")).strip() or "GENERAL"
     loc_name = str(location or (meta or {}).get("LOCATION", "")).strip() or "GENERAL"
-    reg, err = vc_load_registry(force_refresh=True, station=stn_name)
-    if err and (_gas_is_configured() or _vc_is_github_configured()):
-        return False, f"Could not load central registry: {err}"
-
     dkey = _vc_drawing_key(stn_name, loc_name, sheet_no)
+    reg, err = vc_load_registry(force_refresh=False, station=stn_name)
     d_entry = (reg.get("drawings") or {}).get(dkey)
+    if not d_entry:
+        reg, err = vc_load_registry(force_refresh=True, station=stn_name)
+        if err and (_gas_is_configured() or _vc_is_github_configured()):
+            return False, f"Could not load central registry: {err}"
+        d_entry = (reg.get("drawings") or {}).get(dkey)
     if not d_entry and _gas_is_configured():
         l_res, _ = _gas_post(
             "lookup_drawing",
@@ -3888,41 +4142,60 @@ def vc_attach_signed_pdf(
     trash_names = [n for n in {old_approved_name, f"{slug}_APPROVED.pdf"} if n]
     replaced_unsigned = False
 
+    bundled_sig_pdf = None
     if _gas_is_configured() or _gdrive_is_configured():
-        if _gas_is_configured():
-            gs_res, gs_err = _gas_upload_binary(
-                signed_pdf_name,
-                signed_pdf_bytes,
-                "application/pdf",
-                _gdrive_drawing_folder_parts(folder_meta),
-                replace_existing=True,
-                trash_file_ids=[old_approved_id] if old_approved_id else [],
-                trash_filenames=trash_names,
-            )
-            if gs_res and (gs_res.get("trashed_count", 0) > 0 or old_approved_id):
-                replaced_unsigned = True
+        if _gas_can_bundle_save():
+            bundled_sig_pdf = {
+                "kind": "signed",
+                "rev_code": target_rev["rev"],
+                "filename": signed_pdf_name,
+                "mime_type": "application/pdf",
+                "folder_parts": _gdrive_drawing_folder_parts(folder_meta),
+                "replace_existing": True,
+                "trash_file_ids": [old_approved_id] if old_approved_id else [],
+                "trash_filenames": trash_names,
+                "content_b64": base64.b64encode(signed_pdf_bytes).decode("ascii"),
+            }
+            target_rev["signed_pdf_name"] = signed_pdf_name
+            target_rev["drive_approved_file_id"] = ""
+            target_rev["drive_approved_url"] = ""
+            target_rev["approved_pdf_path"] = ""
+            target_rev["approved_pdf_name"] = ""
+            dest_lbl = "5 TB Google Drive (Apps Script)"
         else:
-            gs_res, gs_err = _gdrive_upload_binary(
-                signed_pdf_name,
-                signed_pdf_bytes,
-                "application/pdf",
-                _gdrive_drawing_folder_parts(folder_meta),
-                replace_existing=True,
-            )
-            if gs_res and old_approved_id:
-                ok_tr, _ = _gdrive_trash_file(old_approved_id)
-                replaced_unsigned = bool(ok_tr)
-        if not gs_res:
-            return False, f"Google Drive upload failed: {gs_err}"
-        target_rev["drive_signed_file_id"] = str(gs_res["id"])
-        target_rev["drive_signed_url"] = str(gs_res.get("webViewLink", ""))
-        target_rev["signed_pdf_name"] = signed_pdf_name
-        # Clear unsigned pointers so only ONE official PDF exists per revision (Option 2)
-        target_rev["drive_approved_file_id"] = ""
-        target_rev["drive_approved_url"] = ""
-        target_rev["approved_pdf_path"] = ""
-        target_rev["approved_pdf_name"] = ""
-        dest_lbl = "5 TB Google Drive (Apps Script)" if _gas_is_configured() else "Google Drive"
+            if _gas_is_configured():
+                gs_res, gs_err = _gas_upload_binary(
+                    signed_pdf_name,
+                    signed_pdf_bytes,
+                    "application/pdf",
+                    _gdrive_drawing_folder_parts(folder_meta),
+                    replace_existing=True,
+                    trash_file_ids=[old_approved_id] if old_approved_id else [],
+                    trash_filenames=trash_names,
+                )
+                if gs_res and (gs_res.get("trashed_count", 0) > 0 or old_approved_id):
+                    replaced_unsigned = True
+            else:
+                gs_res, gs_err = _gdrive_upload_binary(
+                    signed_pdf_name,
+                    signed_pdf_bytes,
+                    "application/pdf",
+                    _gdrive_drawing_folder_parts(folder_meta),
+                    replace_existing=True,
+                )
+                if gs_res and old_approved_id:
+                    ok_tr, _ = _gdrive_trash_file(old_approved_id)
+                    replaced_unsigned = bool(ok_tr)
+            if not gs_res:
+                return False, f"Google Drive upload failed: {gs_err}"
+            target_rev["drive_signed_file_id"] = str(gs_res["id"])
+            target_rev["drive_signed_url"] = str(gs_res.get("webViewLink", ""))
+            target_rev["signed_pdf_name"] = signed_pdf_name
+            target_rev["drive_approved_file_id"] = ""
+            target_rev["drive_approved_url"] = ""
+            target_rev["approved_pdf_path"] = ""
+            target_rev["approved_pdf_name"] = ""
+            dest_lbl = "5 TB Google Drive (Apps Script)" if _gas_is_configured() else "Google Drive"
     else:
         signed_rel = f"registry/signed_pdfs/{stn_slug}/{signed_pdf_name}"
         ok_pdf, msg_pdf = _vc_write_file_bytes(
@@ -3955,7 +4228,12 @@ def vc_attach_signed_pdf(
         f"CTR Link Signed PDF {drg_no} SH-{sheet_no} {target_rev['rev']}",
         changed_dkey=dkey,
         changed_entry=d_entry,
+        upload_pdf=bundled_sig_pdf,
     )
+    if ok_reg and bundled_sig_pdf:
+        pdf_m = (st.session_state.get("_gas_last_save_meta") or {}).get("pdf_info") or {}
+        if pdf_m.get("trashed_count", 0) > 0 or old_approved_id:
+            replaced_unsigned = True
     if not ok_reg:
         return False, f"Signed PDF uploaded, but registry update failed: {msg_reg}"
 
@@ -6068,6 +6346,21 @@ def render_pdf_preview_images(pdf_bytes: bytes, scale: float = 1.35) -> List[Ima
     return images
 
 
+def render_pdf_preview_bytes(pdf_bytes: bytes, scale: float = 1.35) -> List[bytes]:
+    """Render PDF pages to compact pre-encoded WebP (or PNG fallback) bytes so st.image never re-encodes on reruns."""
+    pil_imgs = render_pdf_preview_images(pdf_bytes, scale=scale)
+    out: List[bytes] = []
+    for im in pil_imgs:
+        buf = io.BytesIO()
+        try:
+            im.save(buf, format="WEBP", quality=92, method=4)
+        except Exception:
+            buf = io.BytesIO()
+            im.save(buf, format="PNG", optimize=False)
+        out.append(buf.getvalue())
+    return out
+
+
 # ---------------------------------------------------------------------------
 # AutoCAD / LibreCAD Vector Engine (.DXF + Optional .DWG via ODAFC / LibreDWG)
 # ---------------------------------------------------------------------------
@@ -6609,7 +6902,7 @@ def build_ctr_dxf_document(
     sheet_ids: Optional[List[int]] = None,
     vc_stamps: Optional[List[Optional[Dict]]] = None,
 ):
-    if not HAS_EZDXF:
+    if not _ensure_ezdxf_loaded():
         raise RuntimeError("ezdxf is not installed. Add `ezdxf>=1.3.0` to requirements.txt.")
 
     doc = ezdxf.new(dxfversion=dxf_version, setup=True)
@@ -6827,6 +7120,8 @@ def _ezdwg_add_arc_safe(
 
 def _export_dxf_doc_via_ezdwg(doc, dwg_path: str, dwg_version: str = "R2000") -> str:
     """Translate our ezdxf CTR document into a monochrome binary AutoCAD .DWG via native ezdwg."""
+    if not _ensure_ezdwg_loaded():
+        raise RuntimeError("ezdwg is not installed.")
     ver_map = {
         "R2000": "AC1015",
         "AC1015": "AC1015",
@@ -6989,32 +7284,36 @@ def _export_dxf_doc_via_ezdwg(doc, dwg_path: str, dwg_version: str = "R2000") ->
     return target_code
 
 
-def detect_dwg_backend(custom_odafc_path: str = "") -> Tuple[Optional[str], str]:
-    """Detect available binary .DWG writer (ODA File Converter -> LibreDWG -> native ezdwg)."""
+@st.cache_resource(show_spinner=False)
+def _detect_dwg_backend_cached(custom_clean: str) -> Tuple[Optional[str], str]:
     if not HAS_EZDXF:
         return None, "Python package `ezdxf` is not installed."
 
-    custom_clean = (custom_odafc_path or "").strip().strip('"')
     if custom_clean and os.path.isfile(custom_clean):
-        if os.name == "nt":
-            odafc.win_exec_path = custom_clean
-        else:
-            odafc.unix_exec_path = custom_clean
+        if _ensure_ezdxf_loaded():
+            if os.name == "nt":
+                odafc.win_exec_path = custom_clean
+            else:
+                odafc.unix_exec_path = custom_clean
         return "odafc", f"ODA File Converter ({custom_clean})"
 
     env_path = os.environ.get("ODAFC_PATH", "").strip().strip('"')
     if env_path and os.path.isfile(env_path):
-        if os.name == "nt":
-            odafc.win_exec_path = env_path
-        else:
-            odafc.unix_exec_path = env_path
+        if _ensure_ezdxf_loaded():
+            if os.name == "nt":
+                odafc.win_exec_path = env_path
+            else:
+                odafc.unix_exec_path = env_path
         return "odafc", f"ODA File Converter ({env_path})"
 
-    try:
-        if odafc.is_installed():
-            return "odafc", "ODA File Converter (auto-detected)"
-    except Exception:
-        pass
+    # Check common ODA binary in PATH before importing ezdxf.addons.odafc
+    if shutil.which("ODAFileConverter"):
+        if _ensure_ezdxf_loaded():
+            try:
+                if odafc.is_installed():
+                    return "odafc", "ODA File Converter (auto-detected)"
+            except Exception:
+                pass
 
     dxf2dwg_bin = shutil.which("dxf2dwg")
     if dxf2dwg_bin:
@@ -7024,6 +7323,11 @@ def detect_dwg_backend(custom_odafc_path: str = "") -> Tuple[Optional[str], str]
         return "ezdwg", "Native Python/Rust DWG Writer (`ezdwg` — cloud-ready)"
 
     return None, "No DWG writer found. Add `ezdwg` to requirements.txt (or install ODA File Converter locally)."
+
+
+def detect_dwg_backend(custom_odafc_path: str = "") -> Tuple[Optional[str], str]:
+    """Detect available binary .DWG writer (cached across sessions; avoids importing heavy CAD libs at boot)."""
+    return _detect_dwg_backend_cached((custom_odafc_path or "").strip().strip('"'))
 
 
 def generate_ctr_dwg_bytes(
@@ -8708,7 +9012,7 @@ def _vc_build_inline_preview_images(
             sheet_ids=[sheet_id],
             vc_stamps=[vc_stamp],
         )
-        return render_pdf_preview_images(pdf_raw, scale=1.25)
+        return render_pdf_preview_bytes(pdf_raw, scale=1.25)
 
     return _get_cached_artifact("tab04_inline_preview", fp, _build)
 
@@ -10076,7 +10380,7 @@ def main():
                                 preview_images = _get_cached_artifact(
                                     "single_pdf_imgs",
                                     f"{preview_key}|{preview_scale}",
-                                    lambda: render_pdf_preview_images(preview_pdf_bytes, scale=preview_scale),
+                                    lambda: render_pdf_preview_bytes(preview_pdf_bytes, scale=preview_scale),
                                 )
                                 if not preview_images:
                                     st.info("No preview pages rendered for this sheet.")
@@ -11284,55 +11588,47 @@ def main():
         for stmp in all_vc_stamps
     )
 
-    xlsx_key = _sheets_fingerprint(
-        st.session_state["sheets"],
-        alterations=final_alt_records,
-        extra_parts=(tuple(all_symbol_keys),),
+    # Compute sheets+alterations fingerprint ONCE per rerun and derive all 4 export keys in O(1)
+    base_sheets_fp = _sheets_fingerprint(st.session_state["sheets"], alterations=final_alt_records)
+    def _derive_fp(*parts) -> str:
+        return hashlib.sha256(repr((base_sheets_fp,) + parts).encode("utf-8")).hexdigest()
+
+    xlsx_key = _derive_fp("xlsx", tuple(all_symbol_keys))
+    common_key = _derive_fp(
+        "dxf",
+        tuple(all_symbol_keys),
+        tuple(custom_symbol_keys),
+        st.session_state["symbol_placement"],
+        st.session_state["group_style"],
+        round(final_sym_scale, 3),
+        final_show_pins,
+        final_adj_fp,
+        all_vc_fp,
     )
-    common_key = _sheets_fingerprint(
-        st.session_state["sheets"],
-        alterations=final_alt_records,
-        extra_parts=(
-            tuple(all_symbol_keys),
-            tuple(custom_symbol_keys),
-            st.session_state["symbol_placement"],
-            st.session_state["group_style"],
-            round(final_sym_scale, 3),
-            final_show_pins,
-            final_adj_fp,
-            all_vc_fp,
-        ),
+    pdf_key = _derive_fp(
+        "pdf",
+        _symbols_fingerprint(all_symbols),
+        final_ink_mode,
+        tuple(custom_symbol_keys),
+        st.session_state["symbol_placement"],
+        st.session_state["group_style"],
+        round(final_sym_scale, 3),
+        final_show_pins,
+        final_adj_fp,
+        all_vc_fp,
     )
-    pdf_key = _sheets_fingerprint(
-        st.session_state["sheets"],
-        alterations=final_alt_records,
-        extra_parts=(
-            _symbols_fingerprint(all_symbols),
-            final_ink_mode,
-            tuple(custom_symbol_keys),
-            st.session_state["symbol_placement"],
-            st.session_state["group_style"],
-            round(final_sym_scale, 3),
-            final_show_pins,
-            final_adj_fp,
-            all_vc_fp,
-        ),
-    )
-    dwg_key = _sheets_fingerprint(
-        st.session_state["sheets"],
-        alterations=final_alt_records,
-        extra_parts=(
-            tuple(all_symbol_keys),
-            tuple(custom_symbol_keys),
-            st.session_state["symbol_placement"],
-            st.session_state["group_style"],
-            round(final_sym_scale, 3),
-            final_show_pins,
-            final_adj_fp,
-            st.session_state["dwg_version"],
-            st.session_state["odafc_path"],
-            all_vc_fp,
-        ),
+    dwg_key = _derive_fp(
+        "dwg",
+        tuple(all_symbol_keys),
+        tuple(custom_symbol_keys),
+        st.session_state["symbol_placement"],
+        st.session_state["group_style"],
+        round(final_sym_scale, 3),
+        final_show_pins,
+        final_adj_fp,
+        st.session_state["dwg_version"],
+        st.session_state["odafc_path"],
+        all_vc_fp,
     )
 
     # Pure local snapshots for zero-session-state deferred export callables on Streamlit >= 1.52
