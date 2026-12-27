@@ -1711,14 +1711,30 @@ def _get_http_session():
     return sess
 
 
-def _gas_post_raw(url: str, secret: str, root_name: str, action: str, payload: Optional[Dict] = None, timeout: int = 45) -> Tuple[Optional[Dict], str]:
+def _gas_post_raw(
+    url: str,
+    secret: str,
+    root_name: str,
+    action: str,
+    payload: Optional[Dict] = None,
+    timeout: int = 45,
+    http_sess=None,
+) -> Tuple[Optional[Dict], str]:
     body_dict = dict(payload or {})
     body_dict["action"] = action
     body_dict["secret"] = secret
     body_dict.setdefault("root_folder_name", root_name)
     data_bytes = json.dumps(body_dict, ensure_ascii=False).encode("utf-8")
 
-    sess = _get_http_session()
+    if http_sess is False:
+        sess = None
+    elif http_sess is not None:
+        sess = http_sess
+    else:
+        try:
+            sess = _get_http_session()
+        except Exception:
+            sess = None
     if sess is not None:
         try:
             resp = sess.post(url, data=data_bytes, timeout=timeout, allow_redirects=True)
@@ -2161,6 +2177,54 @@ def _gdrive_drawing_folder_parts(meta: Dict[str, str]) -> List[str]:
     stn = _vc_safe_slug(meta.get("STATION", "GENERAL")).upper()
     loc = _vc_safe_slug(meta.get("LOCATION", "GENERAL")).upper()
     return [root_name, f"{rly}_{div}", stn, loc]
+
+
+def _vc_fetch_revision_pdf_direct(
+    rev_rec: Optional[Dict],
+    prefer: str = "signed",
+    gas_cfg: Tuple[str, str, str] = ("", "", ""),
+    http_sess=False,
+) -> bytes:
+    """Thread-safe PDF fetcher for deferred st.download_button callables (zero st.session_state / st.secrets calls)."""
+    if not rev_rec:
+        return b""
+    gas_url, gas_secret, gas_root = gas_cfg
+    gas_ok = bool(gas_url and gas_secret and gas_url.lower().startswith("http"))
+    order = (
+        ["signed", "approved"] if prefer == "signed"
+        else (["approved"] if prefer == "approved" else ["signed"])
+    )
+    for kind in order:
+        gid = str(rev_rec.get("drive_signed_file_id" if kind == "signed" else "drive_approved_file_id", "")).strip()
+        if gid and gas_ok:
+            res, _ = _gas_post_raw(
+                gas_url, gas_secret, gas_root, "download_file", {"file_id": gid}, timeout=45, http_sess=http_sess
+            )
+            if res and res.get("content_b64"):
+                try:
+                    return base64.b64decode(res["content_b64"])
+                except Exception:
+                    pass
+        rel = str(rev_rec.get("signed_pdf_path" if kind == "signed" else "approved_pdf_path", "")).strip().replace("\\", "/").lstrip("/")
+        if rel:
+            if gas_ok:
+                res, _ = _gas_post_raw(
+                    gas_url, gas_secret, gas_root, "read_registry_file", {"rel_path": rel}, timeout=35, http_sess=http_sess
+                )
+                if res and res.get("found") and res.get("content_b64"):
+                    try:
+                        return base64.b64decode(res["content_b64"])
+                    except Exception:
+                        pass
+            else:
+                local_full = os.path.join(BASE_DIR, rel)
+                if os.path.isfile(local_full):
+                    try:
+                        with open(local_full, "rb") as f:
+                            return f.read()
+                    except Exception:
+                        pass
+    return b""
 
 
 def _vc_fetch_revision_pdf(rev_rec: Optional[Dict], prefer: str = "signed") -> Tuple[Optional[bytes], str, str]:
@@ -7408,8 +7472,9 @@ def generate_ctr_dwg_bytes(
     symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]] = None,
     sheet_ids: Optional[List[int]] = None,
     vc_stamps: Optional[List[Optional[Dict]]] = None,
+    pre_detected_backend: Optional[Tuple[Optional[str], str]] = None,
 ) -> Tuple[Optional[bytes], str]:
-    backend, info = detect_dwg_backend(custom_odafc_path)
+    backend, info = pre_detected_backend if pre_detected_backend is not None else detect_dwg_backend(custom_odafc_path)
     if backend is None:
         return None, info
 
@@ -10868,11 +10933,15 @@ def main():
                                 if has_spdf
                                 else str(sel_rec.get("approved_pdf_name", "")).strip() or f"CTR_{picked_hist_rev}_APPROVED.pdf"
                             )
-                            if lazy_dl_vc:
+                            if lazy_dl_vc and (gas_active or not (gh_active or gd_active)):
                                 sel_rec_snap = dict(sel_rec)
+                                _gas_cfg_snap = _gas_config() if gas_active else ("", "", "")
+                                _http_sess_snap = _get_http_session() if gas_active else False
                                 st.download_button(
                                     dl_lbl,
-                                    data=lambda _rec=sel_rec_snap: (_vc_fetch_revision_pdf_cached(_rec, prefer="signed")[0] or b""),
+                                    data=lambda _rec=sel_rec_snap, _gc=_gas_cfg_snap, _hs=_http_sess_snap: _vc_fetch_revision_pdf_direct(
+                                        _rec, prefer="signed", gas_cfg=_gc, http_sess=_hs
+                                    ),
                                     file_name=fallback_fname,
                                     mime="application/pdf",
                                     width="stretch",
@@ -10973,13 +11042,38 @@ def main():
                     if not any_lnk:
                         st.caption("Please click **↻** once to load live Drive links.")
 
+                _stn_links_snap = {
+                    k: dict(v) for k, v in (st.session_state.get("_vc_station_sheet_links") or {}).items()
+                }
                 if lazy_dl_vc and gas_active:
-                    def _build_full_div_xlsx():
-                        full_r, _ = vc_load_registry(force_refresh=True, full=True)
-                        return vc_build_master_register_xlsx(full_r)
+                    _g_url_s, _g_sec_s, _g_root_s = _gas_config()
+                    _http_s_reg = _get_http_session()
+                    _fallback_reg_s = dict(vc_registry or {})
+
+                    def _build_full_div_xlsx(
+                        _u=_g_url_s,
+                        _sec=_g_sec_s,
+                        _rt=_g_root_s,
+                        _hs=_http_s_reg,
+                        _sl=_stn_links_snap,
+                        _fb=_fallback_reg_s,
+                    ):
+                        res_f, _ = _gas_post_raw(_u, _sec, _rt, "get_registry", {"full": True}, timeout=35, http_sess=_hs)
+                        full_r = (res_f.get("registry") if isinstance(res_f, dict) else None) or _fb
+                        links_u = dict(_sl)
+                        if isinstance(res_f, dict) and isinstance(res_f.get("station_sheets"), dict):
+                            for sl_k, info_v in res_f["station_sheets"].items():
+                                if info_v.get("station_sheet_url"):
+                                    links_u[sl_k] = {
+                                        "station": info_v.get("station", sl_k),
+                                        "sheet_url": info_v.get("station_sheet_url", ""),
+                                        "folder_url": info_v.get("station_folder_url", ""),
+                                    }
+                        return vc_build_master_register_xlsx(full_r, station_links=links_u)
+
                     reg_xlsx_payload = _build_full_div_xlsx
                 else:
-                    reg_xlsx_payload = vc_build_master_register_xlsx(vc_registry)
+                    reg_xlsx_payload = vc_build_master_register_xlsx(vc_registry, station_links=_stn_links_snap)
                 st.download_button(
                     "Export Master Register (.xlsx)",
                     data=reg_xlsx_payload,
@@ -11391,7 +11485,7 @@ def main():
                         st.markdown('<div style="border-top:1px solid #E2E8F0;margin:8px 0 10px 0;"></div>', unsafe_allow_html=True)
 
                         # ---- ROLE-MATCHED SINGLE ACTION FORM (ZERO REPETITIVE PIN ENTRY) ----
-                        # Helper: build watermark-free clean A3 PDF for wet-ink signing (SSE -> ASTE/DSTE -> Dy.CSTE/Sr.DSTE)
+                        # Helper: build & session-cache watermark-free clean A3 PDF on the main thread (direct bytes -> zero deferred-thread failures)
                         def _build_clean_signing_pdf_bytes() -> Tuple[bytes, str]:
                             s_meta, s_df, s_alts = live_meta_vc, live_df_vc, cur_alts_vc
                             s_place = st.session_state["symbol_placement"]
@@ -11429,18 +11523,43 @@ def main():
                                 registry=vc_registry, show_stamp=True,
                                 show_draft_watermark=False, include_pending=True,
                             )
-                            s_syms = prepare_symbols_for_render(all_symbols, st.session_state.get("symbol_ink_mode", "dark_crisp"))
-                            pdf_b = generate_ctr_pdf(
-                                [(s_meta, s_df)], s_syms, alterations=s_alts,
-                                symbol_placement=s_place, group_style=s_grp,
-                                auto_match_keys=custom_symbol_keys, symbol_scale=s_scale,
-                                show_symbol_pin_nums=s_pins, symbol_adjustments=s_adjs,
-                                sheet_ids=[s_sid], vc_stamps=[sign_stamp],
-                            )
+                            s_ink = st.session_state.get("symbol_ink_mode", "dark_crisp")
+                            s_syms = prepare_symbols_for_render(all_symbols, s_ink)
                             rev_c = str((active_pw or {}).get("target_rev", "") or sign_stamp.get("rev", "R00"))
                             stn_sl = _vc_safe_slug(s_meta.get("STATION", "CTR")).upper()
                             sh_sl = _vc_safe_slug(s_meta.get("SHEET", "001"))
-                            return pdf_b, f"{stn_sl}_SH{sh_sl}_{rev_c}_FOR_SIGNING.pdf"
+                            fname_out = f"{stn_sl}_SH{sh_sl}_{rev_c}_FOR_SIGNING.pdf"
+                            sign_fp = _sheets_fingerprint(
+                                [(s_meta, s_df)],
+                                alterations=s_alts,
+                                extra_parts=(
+                                    "vc_clean_signing_pdf",
+                                    _symbols_fingerprint(all_symbols),
+                                    s_ink,
+                                    s_place,
+                                    s_grp,
+                                    round(s_scale, 3),
+                                    s_pins,
+                                    _adjustments_fingerprint(s_adjs),
+                                    s_sid,
+                                    sign_stamp.get("status", ""),
+                                    sign_stamp.get("rev", ""),
+                                    sign_stamp.get("short_hash", ""),
+                                    sign_stamp.get("qr_payload", ""),
+                                ),
+                            )
+                            pdf_b = _get_cached_artifact(
+                                "vc_clean_signing_pdf",
+                                sign_fp,
+                                lambda: generate_ctr_pdf(
+                                    [(s_meta, s_df)], s_syms, alterations=s_alts,
+                                    symbol_placement=s_place, group_style=s_grp,
+                                    auto_match_keys=custom_symbol_keys, symbol_scale=s_scale,
+                                    show_symbol_pin_nums=s_pins, symbol_adjustments=s_adjs,
+                                    sheet_ids=[s_sid], vc_stamps=[sign_stamp],
+                                ),
+                            )
+                            return pdf_b, fname_out
 
                         # CASE 1: SSE — LEVEL 1 CHECK, HARD COPY SIGNING & FORWARD TO ASTE/DSTE
                         if my_role == "SSE":
@@ -11454,27 +11573,16 @@ def main():
                                     f"Forwarded **{rev_tag}** (`{hash_tag}`) to **`{target_who}`** ({vc_format_stage_label(active_pw_stage)}). "
                                     "Please download the clean watermark-free A3 signing copy below, sign in ink, and send it physically to ASTE/DSTE."
                                 )
-                                if lazy_dl_vc:
-                                    st.download_button(
-                                        f"Download Clean A3 PDF for Signing ({rev_tag} · {hash_tag})",
-                                        data=lambda: _build_clean_signing_pdf_bytes()[0],
-                                        file_name=f"{_vc_safe_slug(live_meta_vc.get('STATION', 'CTR')).upper()}_SH{_vc_safe_slug(live_meta_vc.get('SHEET', '001'))}_{rev_tag}_FOR_SIGNING.pdf",
-                                        mime="application/pdf",
-                                        type="primary",
-                                        width="stretch",
-                                        key=f"vc_dl_clean_sign_{cur_stamp['drg_key']}_{rev_tag}",
-                                    )
-                                else:
-                                    c_pdf, c_fname = _build_clean_signing_pdf_bytes()
-                                    st.download_button(
-                                        f"Download Clean A3 PDF for Signing ({rev_tag} · {hash_tag})",
-                                        data=c_pdf,
-                                        file_name=c_fname,
-                                        mime="application/pdf",
-                                        type="primary",
-                                        width="stretch",
-                                        key=f"vc_dl_clean_sign_{cur_stamp['drg_key']}_{rev_tag}",
-                                    )
+                                c_pdf, c_fname = _build_clean_signing_pdf_bytes()
+                                st.download_button(
+                                    f"Download Clean A3 PDF for Signing ({rev_tag} · {hash_tag})",
+                                    data=c_pdf,
+                                    file_name=c_fname,
+                                    mime="application/pdf",
+                                    type="primary",
+                                    width="stretch",
+                                    key=f"vc_dl_clean_sign_{cur_stamp['drg_key']}_{rev_tag}",
+                                )
                             else:
                                 if active_pw and active_pw_stage == "RETURNED":
                                     st.error(
@@ -11601,15 +11709,15 @@ def main():
                                         st.rerun()
                                     else:
                                         st.error(msg_r)
-                                if lazy_dl_vc:
-                                    st.download_button(
-                                        f"Reprint Clean A3 Signing PDF ({active_pw.get('target_rev', '')})",
-                                        data=lambda: _build_clean_signing_pdf_bytes()[0],
-                                        file_name=f"{_vc_safe_slug(live_meta_vc.get('STATION', 'CTR')).upper()}_SH{_vc_safe_slug(live_meta_vc.get('SHEET', '001'))}_{active_pw.get('target_rev', 'R00')}_FOR_SIGNING.pdf",
-                                        mime="application/pdf",
-                                        width="stretch",
-                                        key=f"vc_dl_aste_reprint_{cur_stamp['drg_key']}",
-                                    )
+                                c_pdf_a, c_fname_a = _build_clean_signing_pdf_bytes()
+                                st.download_button(
+                                    f"Reprint Clean A3 Signing PDF ({active_pw.get('target_rev', '')})",
+                                    data=c_pdf_a,
+                                    file_name=c_fname_a,
+                                    mime="application/pdf",
+                                    width="stretch",
+                                    key=f"vc_dl_aste_reprint_{cur_stamp['drg_key']}",
+                                )
 
                         # CASE 3: DY.CSTE/SR.DSTE — LEVEL 3 APPROVE OR UPLOAD SIGNED HARD COPY PDF TO DRIVE
                         elif my_role == "APPROVER":
@@ -11953,6 +12061,7 @@ def main():
                                 symbol_adjustments=snap_adjs,
                                 sheet_ids=all_sheet_ids,
                                 vc_stamps=snap_vc_stamps,
+                                pre_detected_backend=(backend_dwg, dwg_info),
                             )[0]
                             or b""
                         ),
