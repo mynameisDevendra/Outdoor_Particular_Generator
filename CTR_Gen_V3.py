@@ -6583,16 +6583,18 @@ def vc_validate_pdf_package(
         revs = d_entry.get("revisions", []) or []
         latest_app = next((r for r in reversed(revs) if str(r.get("status", "")).upper() == "APPROVED"), None)
 
-        # Duplicate sheet check within same PDF
-        if resolved_dk in seen_dkeys:
-            prob_txt = f"{p_lbl} ({disp_found}): Duplicate sheet inside the same PDF."
+        # Duplicate check: same drawing + same revision/hash is a duplicate;
+        # same drawing + different revision (e.g. R00 vs R01) proceeds to Drive stage/hash check.
+        dup_key = (resolved_dk, p_rev or "", p_hash or "")
+        if dup_key in seen_dkeys:
+            prob_txt = f"{p_lbl} ({disp_found} · {p_rev or '—'} | {p_hash}): Duplicate sheet inside the same PDF."
             problems.append({"page_label": p_lbl, "drawing": disp_found, "reason": prob_txt})
             table_rows.append({
                 "Pages": p_lbl, "Drawing": disp_found, "PDF Rev / Hash": f"{p_rev or '—'} | {p_hash}",
                 "Drive Current": "Duplicate", "Status": "Blocked", "Problem": "Duplicate sheet in PDF",
             })
             continue
-        seen_dkeys.add(resolved_dk)
+        seen_dkeys.add(dup_key)
 
         # Resolve expected Drive state for this role_stage
         pw_stage = str((pw or {}).get("stage", "")).upper()
