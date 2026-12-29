@@ -4101,14 +4101,109 @@ def vc_save_registry(
     return ok, msg
 
 
-def _next_revision_code(revisions: List[Dict]) -> str:
+def _next_revision_code(
+    revisions: List[Dict],
+    alterations: Optional[List[Dict[str, str]]] = None,
+) -> str:
+    """Compute next Rxx code synced with both central registry history and existing ALTERATION entries."""
     nums = []
     for r in revisions or []:
         m = re.search(r"(\d+)", str(r.get("rev", "")))
         if m:
             nums.append(int(m.group(1)))
+    for a in alterations or []:
+        alt_no = str((a or {}).get("AltNo", "")).strip().upper()
+        if not alt_no or alt_no == "DRAFT":
+            continue
+        m_a = re.fullmatch(r"(?:R|REV|ALT)?[\s\-._#]*0*(\d{1,3})", alt_no)
+        if m_a:
+            nums.append(int(m_a.group(1)))
     nxt = (max(nums) + 1) if nums else 0
     return f"R{nxt:02d}"
+
+
+def _upsert_alteration_entry(
+    alterations: Optional[List[Dict[str, str]]],
+    rev_code: str,
+    date_str: str,
+    particulars: str,
+) -> List[Dict[str, str]]:
+    """Insert or update the upper ALTERATION column entry (Rev # + Date + Particulars, no redundant Sign)."""
+    out = [dict(a) for a in (alterations or [])]
+    rev_u = str(rev_code or "").strip().upper()
+    entry = {
+        "AltNo": rev_u,
+        "Date": str(date_str or "").strip(),
+        "Particulars": str(particulars or "").strip(),
+        "Sign": "",
+    }
+    for idx in range(len(out) - 1, -1, -1):
+        if str(out[idx].get("AltNo", "")).strip().upper() == rev_u:
+            out[idx] = entry
+            return out
+    out.append(entry)
+    return out
+
+
+def _prepare_alteration_blocks(
+    alterations: Optional[List[Dict[str, str]]],
+    start_y: float,
+    floor_y: float,
+    max_chars: int = 18,
+) -> Tuple[int, List[Dict]]:
+    """Wrap alteration rows and select all entries that fit, keeping newest revisions visible if overflowing."""
+    blocks: List[Dict] = []
+    for alt in alterations or []:
+        alt_no = str((alt or {}).get("AltNo", "")).strip()
+        alt_dt = str((alt or {}).get("Date", "")).strip()
+        alt_part = str((alt or {}).get("Particulars", "")).strip()
+        alt_sign = str((alt or {}).get("Sign", "")).strip()
+        if not (alt_no or alt_dt or alt_part or alt_sign):
+            continue
+        header_line = f"{alt_no}  {alt_dt}".strip() if (alt_no and alt_dt) else (alt_no or alt_dt)
+        wrapped_lines: List[str] = []
+        cur_ln = ""
+        for w in alt_part.split():
+            if len(cur_ln) + len(w) + (1 if cur_ln else 0) <= max_chars:
+                cur_ln = f"{cur_ln} {w}".strip()
+            else:
+                if cur_ln:
+                    wrapped_lines.append(cur_ln)
+                cur_ln = w
+        if cur_ln:
+            wrapped_lines.append(cur_ln)
+
+        h = 0.0
+        if header_line:
+            h += 9.0
+        h += 8.5 * len(wrapped_lines)
+        if alt_sign:
+            h += 9.0
+        h += 7.0
+        blocks.append({
+            "header": header_line[:20],
+            "lines": wrapped_lines,
+            "sign": alt_sign[:12],
+            "height": h,
+        })
+
+    avail_h = max(0.0, start_y - floor_y)
+    total_h = sum(b["height"] for b in blocks)
+    if total_h <= avail_h or not blocks:
+        return 0, blocks
+
+    # Reserve 12pt at top for compact "... N earlier rev(s)" notice and keep latest revisions
+    usable_h = max(0.0, avail_h - 12.0)
+    kept_rev: List[Dict] = []
+    used_h = 0.0
+    for b in reversed(blocks):
+        if kept_rev and (used_h + b["height"] > usable_h):
+            break
+        kept_rev.append(b)
+        used_h += b["height"]
+    kept = list(reversed(kept_rev))
+    skipped = len(blocks) - len(kept)
+    return skipped, kept
 
 
 def vc_get_sheet_stamp(
@@ -4290,6 +4385,7 @@ def vc_publish_revision(
     workflow_meta: Optional[Dict] = None,
     skip_pin_check: bool = False,
     preloaded_registry: Optional[Dict] = None,
+    forced_rev: str = "",
 ) -> Tuple[bool, str, Optional[Dict], List[Dict[str, str]]]:
     """Officer PIN gated approval & hybrid publication (Google Sheets/Drive or GitHub registry)."""
     if not skip_pin_check:
@@ -4332,21 +4428,21 @@ def vc_publish_revision(
     )
 
     revs = d_entry.setdefault("revisions", [])
-    next_rev = _next_revision_code(revs)
+    existing_rev_codes = {str(r.get("rev", "")).strip().upper() for r in revs}
+    forced_u = str(forced_rev or "").strip().upper()
+    if forced_u and forced_u not in existing_rev_codes:
+        next_rev = forced_u
+    else:
+        next_rev = _next_revision_code(revs, alterations=(alterations if auto_append_alt else None))
     now_dt = datetime.datetime.now()
     date_str = now_dt.strftime("%d-%m-%Y")
     ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
     pub_clean = str(publisher_name or "").strip() or str(meta.get("APPROVED_BY", "")).strip() or "CENTRAL PUBLISHER"
-    part_clean = str(particulars or "").strip() or ("Initial Approved Issue" if next_rev == "R00" else f"Approved Revision {next_rev}")
+    part_clean = str(particulars or "").strip() or ("Initial Issue" if next_rev == "R00" else f"Revision {next_rev}")
 
     final_alts = [dict(a) for a in (alterations or [])]
     if auto_append_alt:
-        final_alts.append({
-            "AltNo": next_rev,
-            "Date": date_str,
-            "Particulars": part_clean,
-            "Sign": pub_clean[:16],
-        })
+        final_alts = _upsert_alteration_entry(final_alts, next_rev, date_str, part_clean)
 
     full_hash, short_hash = compute_sheet_content_hash(
         meta=meta,
@@ -4782,7 +4878,16 @@ def vc_sse_submit_for_checking(
     )
 
     revs = d_entry.setdefault("revisions", [])
-    next_rev = _next_revision_code(revs)
+    prev_pw_existing = d_entry.get("pending_workflow") if isinstance(d_entry.get("pending_workflow"), dict) else {}
+    existing_rev_codes = {str(r.get("rev", "")).strip().upper() for r in revs}
+    if (
+        str(prev_pw_existing.get("stage", "")).upper() == "RETURNED"
+        and str(prev_pw_existing.get("target_rev", "")).strip()
+        and str(prev_pw_existing.get("target_rev", "")).strip().upper() not in existing_rev_codes
+    ):
+        next_rev = str(prev_pw_existing["target_rev"]).strip().upper()
+    else:
+        next_rev = _next_revision_code(revs, alterations=alterations)
     now_dt = datetime.datetime.now()
     date_str = now_dt.strftime("%d-%m-%Y")
     ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -4795,7 +4900,7 @@ def vc_sse_submit_for_checking(
         else f"Checked, signed hard copy & forwarded to {aste_target}"
     )
 
-    # Check if raw drawing already matches latest approved revision before appending alt row
+    # Check if raw drawing already matches latest approved revision before logging revision row
     raw_full_hash, raw_short_hash = compute_sheet_content_hash(
         meta=meta,
         df=df,
@@ -4811,22 +4916,10 @@ def vc_sse_submit_for_checking(
         if str(r.get("status", "")).upper() == "APPROVED" and str(r.get("full_hash", "")).upper() == raw_full_hash:
             return False, f"This exact sheet is already published as latest approved revision **{r.get('rev')}** (`{raw_short_hash}`).", None
 
-    # Append/update the Alteration row right at SSE forward time so the printed hard copy
-    # already shows the revision entry AND its QR hash stays identical after final approval.
-    locked_alts = [dict(a) for a in (alterations or [])]
-    alt_appended_now = False
-    if auto_append_alt:
-        alt_entry = {
-            "AltNo": next_rev,
-            "Date": date_str,
-            "Particulars": part_clean,
-            "Sign": sse_clean[:16],
-        }
-        if locked_alts and str(locked_alts[-1].get("AltNo", "")).strip().upper() == next_rev.upper():
-            locked_alts[-1] = alt_entry
-        else:
-            locked_alts.append(alt_entry)
-        alt_appended_now = True
+    # Always log/update the Revision # + Date entry in the upper ALTERATION column before hashing
+    # so the printed signing PDF shows the exact Rxx + Date and keeps the identical hash after approval.
+    locked_alts = _upsert_alteration_entry(alterations, next_rev, date_str, part_clean)
+    alt_appended_now = True
 
     full_hash, short_hash = compute_sheet_content_hash(
         meta=meta,
@@ -5350,6 +5443,7 @@ def vc_officer_approve_pending(
         workflow_meta=wf_meta,
         skip_pin_check=True,
         preloaded_registry=reg,
+        forced_rev=str(pw.get("target_rev", "")).strip().upper(),
     )
     if not ok_p:
         return False, msg_p, None, None
@@ -7073,38 +7167,30 @@ def draw_mrdl_frame(
     has_vc_box = bool(vc_stamp and vc_stamp.get("show_stamp", True))
     alt_floor_y = footer_top + (48.0 if has_vc_box else 14.0)
     alt_y = PAGE_HEIGHT - MARGIN - 46
-    for alt in alterations:
+    skipped_alts, vis_blocks = _prepare_alteration_blocks(alterations, alt_y, alt_floor_y, max_chars=18)
+    if skipped_alts > 0:
+        c.setFont("Helvetica-Oblique", 5.6)
+        c.drawCentredString(inner_x + ALT_COL_W / 2.0, alt_y + 2, f"... {skipped_alts} earlier rev(s) in History")
+        alt_y -= 11.0
+    for blk in vis_blocks:
         if alt_y < alt_floor_y:
             break
-        alt_no = str(alt.get("AltNo", "")).strip()
-        alt_dt = str(alt.get("Date", "")).strip()
-        alt_part = str(alt.get("Particulars", "")).strip()
-        alt_sign = str(alt.get("Sign", "")).strip()
-        header_line = f"{alt_no} {alt_dt}".strip()
-        if header_line:
+        if blk["header"]:
             c.setFont("Helvetica-Bold", 6.8)
-            c.drawString(inner_x + 4, alt_y, header_line[:18])
-            alt_y -= 9
+            c.drawString(inner_x + 4, alt_y, blk["header"])
+            alt_y -= 9.0
         c.setFont("Helvetica", 6.5)
-        cur_ln = ""
-        for w in alt_part.split():
-            if len(cur_ln) + len(w) + 1 <= 18:
-                cur_ln = f"{cur_ln} {w}".strip()
-            else:
-                if alt_y > alt_floor_y - 4:
-                    c.drawString(inner_x + 4, alt_y, cur_ln)
-                    alt_y -= 8.5
-                cur_ln = w
-        if cur_ln and alt_y > alt_floor_y - 4:
-            c.drawString(inner_x + 4, alt_y, cur_ln)
-            alt_y -= 8.5
-        if alt_sign and alt_y > alt_floor_y - 4:
+        for ln in blk["lines"]:
+            if alt_y > alt_floor_y - 4:
+                c.drawString(inner_x + 4, alt_y, ln)
+                alt_y -= 8.5
+        if blk["sign"] and alt_y > alt_floor_y - 4:
             c.setFont("Helvetica-Oblique", 6.2)
-            c.drawString(inner_x + 4, alt_y, f"Sign: {alt_sign[:12]}")
-            alt_y -= 9
+            c.drawString(inner_x + 4, alt_y, f"Sign: {blk['sign']}")
+            alt_y -= 9.0
         c.setLineWidth(0.4)
         c.line(inner_x + 3, alt_y + 3, draw_left - 3, alt_y + 3)
-        alt_y -= 7
+        alt_y -= 7.0
 
     # 2b. Compact Hash-Only Version & Verification Box at bottom of ALTERATION column (no QR code)
     if has_vc_box:
@@ -8234,45 +8320,41 @@ def _draw_mrdl_frame_dxf(
         max_width_pt=ALT_COL_W - 10.0,
     )
 
+    has_vc_box_dxf = bool(vc_stamp and vc_stamp.get("show_stamp", True))
+    alt_floor_dxf = footer_top + (54.0 if has_vc_box_dxf else 14.0)
     alt_max_w = ALT_COL_W - 8.0
     alt_y = PAGE_HEIGHT - MARGIN - 44
-    for alt in alterations:
-        if alt_y < footer_top + 14:
+    skipped_dxf, vis_blocks_dxf = _prepare_alteration_blocks(alterations, alt_y, alt_floor_dxf, max_chars=18)
+    if skipped_dxf > 0:
+        _dxf_add_text(
+            msp, f"... {skipped_dxf} earlier rev(s)", inner_x + ALT_COL_W / 2.0, alt_y + 2, 5.2, "ALTERATION",
+            TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=alt_max_w,
+        )
+        alt_y -= 11.0
+    for blk in vis_blocks_dxf:
+        if alt_y < alt_floor_dxf:
             break
-        header_line = f"{str(alt.get('AltNo', '')).strip()} {str(alt.get('Date', '')).strip()}".strip()
-        if header_line:
+        if blk["header"]:
             _dxf_add_text(
-                msp, header_line[:18], inner_x + 4, alt_y, 6.2, "ALTERATION",
+                msp, blk["header"], inner_x + 4, alt_y, 6.2, "ALTERATION",
                 TextEntityAlignment.LEFT, 0.0, x_off_mm, max_width_pt=alt_max_w,
             )
-            alt_y -= 9
-        cur_ln = ""
-        for w in str(alt.get("Particulars", "")).strip().split():
-            if len(cur_ln) + len(w) + 1 <= 18:
-                cur_ln = f"{cur_ln} {w}".strip()
-            else:
-                if alt_y > footer_top + 10:
-                    _dxf_add_text(
-                        msp, cur_ln, inner_x + 4, alt_y, 6.0, "ALTERATION",
-                        TextEntityAlignment.LEFT, 0.0, x_off_mm, max_width_pt=alt_max_w,
-                    )
-                    alt_y -= 8.5
-                cur_ln = w
-        if cur_ln and alt_y > footer_top + 10:
+            alt_y -= 9.0
+        for ln in blk["lines"]:
+            if alt_y > alt_floor_dxf - 4:
+                _dxf_add_text(
+                    msp, ln, inner_x + 4, alt_y, 6.0, "ALTERATION",
+                    TextEntityAlignment.LEFT, 0.0, x_off_mm, max_width_pt=alt_max_w,
+                )
+                alt_y -= 8.5
+        if blk["sign"] and alt_y > alt_floor_dxf - 4:
             _dxf_add_text(
-                msp, cur_ln, inner_x + 4, alt_y, 6.0, "ALTERATION",
+                msp, f"Sign: {blk['sign']}", inner_x + 4, alt_y, 5.8, "ALTERATION",
                 TextEntityAlignment.LEFT, 0.0, x_off_mm, max_width_pt=alt_max_w,
             )
-            alt_y -= 8.5
-        alt_sign = str(alt.get("Sign", "")).strip()
-        if alt_sign and alt_y > footer_top + 10:
-            _dxf_add_text(
-                msp, f"Sign: {alt_sign[:12]}", inner_x + 4, alt_y, 5.8, "ALTERATION",
-                TextEntityAlignment.LEFT, 0.0, x_off_mm, max_width_pt=alt_max_w,
-            )
-            alt_y -= 9
+            alt_y -= 9.0
         _dxf_line(msp, inner_x + 3, alt_y + 3, draw_left - 3, alt_y + 3, "ALTERATION", x_off_mm)
-        alt_y -= 7
+        alt_y -= 7.0
 
     if vc_stamp and vc_stamp.get("show_stamp", True):
         box_top = footer_top + 48.0
@@ -13236,14 +13318,22 @@ def main():
                                         placeholder="e.g., Initial Issue or Updated Row B 13–16",
                                         key="vc_pub_part",
                                     )
-                                    f3, f4, f5 = st.columns([1.4, 1.15, 0.85], vertical_alignment="bottom")
+                                    f3, f4 = st.columns([1.6, 1.15], vertical_alignment="bottom")
                                     sse_rem = f3.text_input(
                                         "Checking / Dispatch Remarks (Optional)",
                                         placeholder="e.g., Checked & signed copy forwarded to ASTE/DSTE",
                                         key="vc_sse_rem",
                                     )
                                     pub_sig_mode = f4.selectbox("Signing Mode", options=SIGNATURE_MODE_OPTIONS, index=0, key="vc_pub_sig_mode")
-                                    pub_append_alt = f5.checkbox("Auto-append Alt row", value=True, key="vc_pub_append_alt")
+                                    preview_next_rev = (
+                                        str(active_pw.get("target_rev", "")).strip().upper()
+                                        if (active_pw_stage == "RETURNED" and active_pw and active_pw.get("target_rev"))
+                                        else _next_revision_code(revs_cur, alterations=cur_alts_vc)
+                                    )
+                                    st.caption(
+                                        f"Revision **`{preview_next_rev}`** ({datetime.datetime.now().strftime('%d-%m-%Y')}) "
+                                        "will be logged automatically in the upper **ALTERATION** column."
+                                    )
 
                                     if st.button(f"Lock & Forward to {fwd_aste or 'ASTE/DSTE'}", type="primary", width="stretch", key="vc_btn_sse_fwd"):
                                         ok_s, msg_s, _ = vc_sse_submit_for_checking(
@@ -13255,7 +13345,7 @@ def main():
                                             particulars=pub_part,
                                             sse_remarks=sse_rem,
                                             signature_mode=pub_sig_mode,
-                                            auto_append_alt=bool(pub_append_alt),
+                                            auto_append_alt=True,
                                             symbol_placement=st.session_state["symbol_placement"],
                                             group_style=st.session_state["group_style"],
                                             symbol_scale=float(st.session_state["symbol_scale"]),
