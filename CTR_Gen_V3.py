@@ -1612,6 +1612,209 @@ def resolve_symbol(
     return None, None
 
 
+
+# ---------------------------------------------------------------------------
+# Split-Cable Cross-Row Continuity Detection & Vector Star Rendering
+# ---------------------------------------------------------------------------
+CABLE_CONTINUITY_MODES = [
+    "star_ref",   # Vector ★ / ★★ on bracket end + (CONT. IN ROW B) / (CONT. FROM ROW A)
+    "star_only",  # Vector ★ / ★★ on bracket end + compact ★ tag only
+    "off",        # Disabled
+]
+
+
+def _parse_cable_continuity_key(raw_text: str) -> Tuple[str, str]:
+    """Return (clean_display_text, continuity_match_key) for a cable label.
+
+    - Supports explicit continuity tags like `[*]`, `[**]`, `[★1]`, `[CONT:1]`.
+    - Also strips trailing `(CONT.)`, `(CONT)`, `CONT...` when matching so identical cables
+      split across two or more rows link automatically even with `(CONT.)` written on Row B.
+    """
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return "", ""
+    m_tag = re.search(r"\s*\[(\*{1,4}|★\d*|CONT[:\- ]?[A-Z0-9]+)\]\s*$", txt, re.IGNORECASE)
+    if m_tag:
+        tag_key = "TAG::" + re.sub(r"\s+", "", m_tag.group(1).upper())
+        disp = txt[: m_tag.start()].strip()
+        return disp or txt, tag_key
+
+    norm = re.sub(r"\s+", " ", txt.replace("\n", " ").strip().upper())
+    norm = re.sub(r"\s*[\(\[]?\s*CONT(?:\.|D\.?|INUED)?\.{0,3}\s*[\)\]]?\s*$", "", norm).strip()
+    if len(norm) < 2:
+        return txt, ""
+    return txt, "CABLE::" + norm
+
+
+def _compute_sheet_cable_continuity(
+    row_groups: List[Tuple[str, pd.DataFrame]],
+    continuity_mode: str = "star_ref",
+) -> Dict[Tuple[int, str, int, int], Dict]:
+    """Detect cables distributed across 2+ rows on the same sheet and assign matched star markers."""
+    if str(continuity_mode or "star_ref").lower() == "off":
+        return {}
+
+    result: Dict[Tuple[int, str, int, int], Dict] = {}
+    for field in ("CableDetail", "TopCable"):
+        buckets: Dict[str, List[Tuple[int, str, int, int, str]]] = {}
+        key_order: List[str] = []
+        for r_idx, (rid, gdf) in enumerate(row_groups):
+            rid_str = str(rid or "").strip()
+            if _is_blank_row_id(rid_str) and (gdf["Start"] <= 0).all():
+                continue
+            spans = compute_contiguous_spans(gdf.sort_values("Start"), field)
+            for raw_txt, s_p, e_p in spans:
+                clean_disp, ckey = _parse_cable_continuity_key(raw_txt)
+                if not ckey:
+                    continue
+                if ckey not in buckets:
+                    buckets[ckey] = []
+                    key_order.append(ckey)
+                buckets[ckey].append((r_idx, rid_str, int(s_p), int(e_p), clean_disp))
+
+        star_idx = 0
+        for ckey in key_order:
+            occ = buckets[ckey]
+            distinct_rows = {item[0] for item in occ}
+            if len(distinct_rows) < 2 and not ckey.startswith("TAG::"):
+                continue
+            if len(occ) < 2:
+                continue
+            star_idx += 1
+            star_ascii = ("*" * star_idx) if star_idx <= 3 else f"*{star_idx}"
+            for k, (r_idx, rid_str, s_p, e_p, clean_disp) in enumerate(occ):
+                has_prev = k > 0
+                has_next = k < (len(occ) - 1)
+                prev_row = occ[k - 1][1] if has_prev else ""
+                next_row = occ[k + 1][1] if has_next else ""
+                result[(r_idx, field, s_p, e_p)] = {
+                    "clean_text": clean_disp,
+                    "star_count": star_idx,
+                    "star_ascii": star_ascii,
+                    "has_prev": has_prev,
+                    "prev_row": prev_row,
+                    "has_next": has_next,
+                    "next_row": next_row,
+                    "mode": str(continuity_mode or "star_ref").lower(),
+                }
+    return result
+
+
+def _format_split_cable_lines(base_lines: List[str], cont_info: Optional[Dict]) -> List[str]:
+    """Annotate split-cable label lines cleanly with star marker and optional (CONT. ROW X) reference."""
+    if not cont_info or not base_lines:
+        return base_lines
+    clean_disp = str(cont_info.get("clean_text", "")).strip()
+    lines = [ln.strip() for ln in clean_disp.split("\n") if ln.strip()] or list(base_lines)
+    star_s = cont_info.get("star_ascii", "*")
+    mode = cont_info.get("mode", "star_ref")
+    has_prev = bool(cont_info.get("has_prev"))
+    has_next = bool(cont_info.get("has_next"))
+    prev_r = str(cont_info.get("prev_row", "")).strip()
+    next_r = str(cont_info.get("next_row", "")).strip()
+
+    if mode == "star_only":
+        if has_prev and has_next:
+            lines[0] = f"[{star_s}] {lines[0]} [{star_s}]"
+        elif has_next:
+            lines[-1] = f"{lines[-1]} [{star_s}]"
+        elif has_prev:
+            lines[0] = f"[{star_s}] {lines[0]}"
+        return lines
+
+    if has_prev and has_next:
+        lines[-1] = f"{lines[-1]}  [{star_s} FROM ROW {prev_r} / CONT. ROW {next_r}]"
+    elif has_next:
+        lines[-1] = f"{lines[-1]}  [{star_s} CONT. IN ROW {next_r}]"
+    elif has_prev:
+        lines[-1] = f"{lines[-1]}  [{star_s} CONT. FROM ROW {prev_r}]"
+    return lines
+
+
+def _star_polygon_points(cx: float, cy: float, r_outer: float = 3.1, r_inner: float = 1.35) -> List[Tuple[float, float]]:
+    """Return 10 vertices of a crisp 5-point star centered at (cx, cy)."""
+    pts = []
+    for i in range(10):
+        ang = math.radians(90.0 + i * 36.0)
+        rad = r_outer if (i % 2 == 0) else r_inner
+        pts.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
+    return pts
+
+
+def _draw_cable_continuity_marker_pdf(
+    c: canvas.Canvas,
+    x_edge: float,
+    y_line: float,
+    side: str,
+    star_count: int,
+):
+    """Draw a dashed continuation stub + crisp filled 5-point vector star(s) at a split-cable bracket end."""
+    direction = 1.0 if side == "right" else -1.0
+    c.saveState()
+    c.setStrokeColor(colors.black)
+    c.setFillColor(colors.black)
+    c.setLineWidth(0.75)
+    c.setDash([2.0, 1.5])
+    stub_len = 5.5
+    c.line(x_edge, y_line, x_edge + direction * stub_len, y_line)
+    c.setDash([])
+
+    stars_to_draw = min(3, max(1, int(star_count)))
+    r_out = 2.9 if stars_to_draw == 1 else (2.4 if stars_to_draw == 2 else 2.1)
+    r_in = r_out * 0.44
+    step = r_out * 2.05
+    start_cx = x_edge + direction * (stub_len + r_out + 1.2)
+    for idx_s in range(stars_to_draw):
+        scx = start_cx + direction * (idx_s * step)
+        pts = _star_polygon_points(scx, y_line, r_outer=r_out, r_inner=r_in)
+        p = c.beginPath()
+        p.moveTo(pts[0][0], pts[0][1])
+        for px, py in pts[1:]:
+            p.lineTo(px, py)
+        p.close()
+        c.drawPath(p, stroke=0, fill=1)
+    if star_count > 3:
+        lbl_x = start_cx + direction * (r_out + 4.5)
+        c.setFont("Helvetica-Bold", 5.5)
+        c.drawCentredString(lbl_x, y_line - 1.8, str(star_count))
+    c.restoreState()
+
+
+def _draw_cable_continuity_marker_dxf(
+    msp,
+    x_edge_pt: float,
+    y_line_pt: float,
+    side: str,
+    star_count: int,
+    x_off_mm: float = 0.0,
+):
+    """Draw continuation stub + vector 5-point star polyline(s) in DXF/DWG on BRACKETS layer."""
+    direction = 1.0 if side == "right" else -1.0
+    stub_len = 5.5
+    _dxf_line(msp, x_edge_pt, y_line_pt, x_edge_pt + direction * 2.2, y_line_pt, "BRACKETS", x_off_mm)
+    _dxf_line(msp, x_edge_pt + direction * 3.4, y_line_pt, x_edge_pt + direction * stub_len, y_line_pt, "BRACKETS", x_off_mm)
+
+    stars_to_draw = min(3, max(1, int(star_count)))
+    r_out = 2.9 if stars_to_draw == 1 else (2.4 if stars_to_draw == 2 else 2.1)
+    r_in = r_out * 0.44
+    step = r_out * 2.05
+    start_cx = x_edge_pt + direction * (stub_len + r_out + 1.2)
+    for idx_s in range(stars_to_draw):
+        scx = start_cx + direction * (idx_s * step)
+        pts_pt = _star_polygon_points(scx, y_line_pt, r_outer=r_out, r_inner=r_in)
+        pts_mm = [(x_off_mm + px * PT_TO_MM, py * PT_TO_MM) for px, py in pts_pt]
+        msp.add_lwpolyline(
+            pts_mm,
+            close=True,
+            dxfattribs={"layer": "BRACKETS", "color": CAD_MONOCHROME_ACI},
+        )
+    if star_count > 3:
+        _dxf_add_text(
+            msp, str(star_count), start_cx + direction * (r_out + 4.5), y_line_pt,
+            5.2, "TEXT_CABLE", TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm,
+        )
+
+
 def compute_contiguous_spans(sorted_df: pd.DataFrame, field: str) -> List[Tuple[str, int, int]]:
     """Merge contiguous rows in a RowID that share the exact same non-empty string field."""
     spans: List[Tuple[str, int, int]] = []
@@ -2729,6 +2932,228 @@ def _render_signature_draw_pad_html(default_filename: str = "my_signature.png") 
         """,
         height=225,
     )
+
+
+
+
+def vc_save_workflow_pdf(
+    meta: Dict[str, str],
+    dkey: str,
+    target_rev: str,
+    stage_tag: str,
+    pdf_bytes: bytes,
+    orig_filename: str = "",
+) -> Tuple[str, str, str, str]:
+    """Save an intermediate DSC/manually-signed PDF carried forward from SSE or ASTE/DSTE.
+    Returns (rel_path, drive_file_id, clean_filename, error_msg)."""
+    if not pdf_bytes:
+        return "", "", "", "Empty PDF file."
+    stn_slug = _vc_safe_slug(meta.get("STATION", "GENERAL")).upper()
+    loc_slug = _vc_safe_slug(meta.get("LOCATION", "GENERAL")).upper()
+    sh_slug = _vc_safe_slug(meta.get("SHEET", "001"))
+    rev_clean = _vc_safe_slug(target_rev or "R00").upper()
+    st_clean = _vc_safe_slug(stage_tag or "STAGE").upper()
+    fname = f"{stn_slug}_{loc_slug}_SH{sh_slug}_{rev_clean}_{st_clean}_SIGNED.pdf"
+    rel_path = f"registry/pending_pdfs/{stn_slug}/{fname}"
+    ok_w, msg_w = _vc_write_file_bytes(rel_path, pdf_bytes, f"CTR Workflow PDF {dkey} {rev_clean} ({st_clean})")
+    if not ok_w:
+        return "", "", "", msg_w
+    fid = ""
+    if _gas_is_configured():
+        last_w = st.session_state.get("_gas_last_written_file") or {}
+        if last_w.get("rel_path", "").endswith(fname):
+            fid = str(last_w.get("id", "")).strip()
+    return rel_path, fid, (orig_filename.strip() or fname), ""
+
+
+def vc_fetch_workflow_pdf(pw_rec: Optional[Dict]) -> Tuple[Optional[bytes], str, str]:
+    """Fetch the carried DSC/manually-signed PDF attached to a pending_workflow record."""
+    if not isinstance(pw_rec, dict):
+        return None, "", "No pending workflow record."
+    fid = str(pw_rec.get("workflow_pdf_file_id", "") or "").strip()
+    rel = str(pw_rec.get("workflow_pdf_path", "") or "").strip()
+    fname = str(pw_rec.get("workflow_pdf_name", "") or "").strip() or (os.path.basename(rel) if rel else "CTR_WORKFLOW_SIGNED.pdf")
+    if not (fid or rel):
+        return None, "", ""
+    ck = f"wfpdf|{fid}|{rel}|{pw_rec.get('workflow_pdf_at', '')}"
+    pcache = st.session_state.setdefault("_vc_rev_pdf_cache", {})
+    if ck in pcache:
+        return pcache[ck][0], pcache[ck][1], ""
+    raw = None
+    err = ""
+    if fid and _gas_is_configured():
+        raw, err = _gas_download_file(fid)
+    if not raw and rel:
+        raw, _, err = _vc_read_file_bytes(rel)
+    if raw:
+        if len(pcache) >= 6:
+            pcache.pop(next(iter(pcache)))
+        pcache[ck] = (raw, fname)
+        return raw, fname, ""
+    return None, "", err or "Unable to fetch carried workflow PDF."
+
+
+def vc_attach_workflow_pdf(
+    role: str,
+    entered_pin: str,
+    station: str,
+    location: str,
+    sheet_no: str,
+    signer_name: str,
+    pdf_bytes: bytes,
+    orig_filename: str = "",
+) -> Tuple[bool, str, Optional[Dict]]:
+    """Attach a USB-DSC or manually signed PDF to an active pending workflow (e.g., SSE right after downloading)."""
+    role_u = vc_normalize_role(role)
+    if role_u not in ("SSE", "ASTE"):
+        return False, "Only SSE or ASTE/DSTE can attach an intermediate signed workflow PDF.", None
+    ok_pin, msg_pin, canon = vc_verify_role_or_personal_pin(role_u, signer_name, entered_pin)
+    if not ok_pin:
+        return False, msg_pin, None
+    if not pdf_bytes:
+        return False, "Please select a signed PDF file to attach.", None
+
+    stn_clean = str(station or "").strip()
+    loc_clean = str(location or "").strip()
+    sh_clean = str(sheet_no or "").strip() or "001"
+    dkey = _vc_drawing_key(stn_clean, loc_clean, sh_clean)
+    reg, err = vc_load_registry(force_refresh=False, station=stn_clean)
+    d_entry = (reg.get("drawings") or {}).get(dkey)
+    if not d_entry:
+        reg, err = vc_load_registry(force_refresh=True, station=stn_clean)
+        if err and (_gas_is_configured() or _vc_is_github_configured()):
+            return False, f"Could not reach central registry: {err}", None
+        d_entry = (reg.get("drawings") or {}).get(dkey)
+    pw = (d_entry or {}).get("pending_workflow") if isinstance((d_entry or {}).get("pending_workflow"), dict) else None
+    if not d_entry or not pw:
+        return False, f"No active pending submission found for `{dkey}`.", None
+
+    meta_stub = {"STATION": stn_clean, "LOCATION": loc_clean, "SHEET": sh_clean}
+    w_rel, w_fid, w_fname, w_err = vc_save_workflow_pdf(
+        meta_stub, dkey, str(pw.get("target_rev", "R00")), role_u, pdf_bytes, orig_filename=orig_filename
+    )
+    if w_err:
+        return False, f"Could not save signed PDF: {w_err}", None
+
+    ts_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    by_clean = canon or signer_name
+    pw["workflow_pdf_path"] = w_rel
+    pw["workflow_pdf_file_id"] = w_fid
+    pw["workflow_pdf_name"] = w_fname
+    pw["workflow_pdf_by"] = by_clean
+    pw["workflow_pdf_at"] = ts_str
+    pw["workflow_pdf_stage"] = role_u
+    pw.setdefault("audit_trail", []).append({
+        "stage": f"{role_u}_PDF_UPLOADED",
+        "role": role_u,
+        "by": by_clean,
+        "to": str(pw.get("pending_with_user", "")),
+        "at": ts_str,
+        "remarks": f"Attached signed PDF ({w_fname}) for next authority",
+        "hash": pw.get("draft_short_hash", ""),
+    })
+    ok_reg, msg_reg = vc_save_registry(
+        reg,
+        f"CTR {role_u} Attached Signed PDF {dkey} {pw.get('target_rev', '')}",
+        changed_dkey=dkey,
+        changed_entry=d_entry,
+    )
+    if not ok_reg:
+        return False, f"Failed to update registry: {msg_reg}", None
+    st.session_state.pop("_vc_rev_pdf_cache", None)
+    return True, f"Attached signed PDF **`{w_fname}`** — next authority will download this exact file directly. {msg_reg}", pw
+
+
+def _embed_dsc_signature_fields(
+    pdf_bytes: bytes,
+    page_signed_slots: Optional[List[set]] = None,
+) -> bytes:
+    """Add standards-compliant clickable AcroForm /FT /Sig digital signature fields inside
+    CHECKED (Left -> Sig_SSE), CHECKED (Right -> Sig_ASTE), and APPROVED (Sig_APPROVER)
+    on every A3 page, skipping any box already stamped with an in-app e-Signature."""
+    if not HAS_PYPDF or not pdf_bytes:
+        return pdf_bytes
+    try:
+        from pypdf.generic import (
+            ArrayObject, DictionaryObject, FloatObject, NameObject, NumberObject, TextStringObject
+        )
+        reader = _pypdf.PdfReader(io.BytesIO(pdf_bytes))
+        if not reader.pages:
+            return pdf_bytes
+        writer = _pypdf.PdfWriter()
+        writer.append(reader)
+        if reader.metadata:
+            clean_md = {str(k): str(v) for k, v in reader.metadata.items() if v is not None}
+            if clean_md:
+                writer.add_metadata(clean_md)
+
+        inner_x = MARGIN
+        inner_y = MARGIN
+        inner_w = PAGE_WIDTH - 2 * MARGIN
+        footer_top = inner_y + FOOTER_H
+        hdr_y = footer_top - 16.0
+        desig_y = inner_y + 15.0
+        ratios = [0.165, 0.105, 0.050, 0.185, 0.150, 0.125, 0.140, 0.080]
+        xs = [inner_x]
+        for r in ratios:
+            xs.append(xs[-1] + inner_w * r)
+        xs[-1] = PAGE_WIDTH - MARGIN
+        mid_chk = xs[3] + (xs[4] - xs[3]) * 0.44
+
+        slot_specs = [
+            ("sse", "Sig_SSE", (xs[3] + 2.0, desig_y + 1.5, mid_chk - 2.0, hdr_y - 1.5), "Level 1 — SSE Digital Signature (CHECKED Left)"),
+            ("aste", "Sig_ASTE", (mid_chk + 2.0, desig_y + 1.5, xs[4] - 2.0, hdr_y - 1.5), "Level 2 — ASTE/DSTE Digital Signature (CHECKED Right)"),
+            ("approver", "Sig_APPROVER", (xs[4] + 2.0, desig_y + 1.5, xs[5] - 2.0, hdr_y - 1.5), "Level 3 — Dy.CSTE/Sr.DSTE Digital Signature (APPROVED)"),
+        ]
+
+        all_fields = ArrayObject()
+        total_pages = len(writer.pages)
+        for p_idx, page in enumerate(writer.pages):
+            skip_set = (
+                page_signed_slots[p_idx]
+                if (page_signed_slots and p_idx < len(page_signed_slots))
+                else set()
+            )
+            annots = page.get("/Annots")
+            if annots is None:
+                annots = ArrayObject()
+                page[NameObject("/Annots")] = annots
+            else:
+                annots = annots.get_object()
+            for slot_key, base_name, rect, tooltip in slot_specs:
+                if slot_key in skip_set:
+                    continue
+                fname = base_name if total_pages == 1 else f"{base_name}_P{p_idx + 1}"
+                widget = DictionaryObject({
+                    NameObject("/Type"): NameObject("/Annot"),
+                    NameObject("/Subtype"): NameObject("/Widget"),
+                    NameObject("/FT"): NameObject("/Sig"),
+                    NameObject("/T"): TextStringObject(fname),
+                    NameObject("/TU"): TextStringObject(tooltip),
+                    NameObject("/Rect"): ArrayObject([FloatObject(v) for v in rect]),
+                    NameObject("/F"): NumberObject(4),
+                    NameObject("/P"): page.indirect_reference,
+                    NameObject("/BS"): DictionaryObject({
+                        NameObject("/W"): NumberObject(0),
+                        NameObject("/S"): NameObject("/S"),
+                    }),
+                })
+                w_ref = writer._add_object(widget)
+                annots.append(w_ref)
+                all_fields.append(w_ref)
+
+        if len(all_fields) > 0:
+            acro = DictionaryObject({
+                NameObject("/Fields"): all_fields,
+                NameObject("/SigFlags"): NumberObject(0),
+            })
+            writer._root_object[NameObject("/AcroForm")] = writer._add_object(acro)
+
+        out_buf = io.BytesIO()
+        writer.write(out_buf)
+        return out_buf.getvalue()
+    except Exception:
+        return pdf_bytes
 
 
 def _vc_publisher_pin() -> Tuple[str, bool]:
@@ -4195,6 +4620,8 @@ def vc_sse_submit_for_checking(
     sheet_id: int = 0,
     forward_to_aste: str = "",
     sse_sig_b64: Optional[str] = None,
+    workflow_pdf_bytes: Optional[bytes] = None,
+    workflow_pdf_name: str = "",
 ) -> Tuple[bool, str, Optional[Dict]]:
     """Level 1 (SSE): Lock draft snapshot & forward to a specific ASTE for Level 2 verification."""
     sse_cand = str(sse_name or "").strip() or str(meta.get("CHECKED_1", "")).strip() or "SSE/SIGNAL"
@@ -4376,8 +4803,26 @@ def vc_sse_submit_for_checking(
         "returned_at": "",
         "return_remarks": "",
         "signatures": init_signatures,
+        "workflow_pdf_path": "",
+        "workflow_pdf_file_id": "",
+        "workflow_pdf_name": "",
+        "workflow_pdf_by": "",
+        "workflow_pdf_at": "",
+        "workflow_pdf_stage": "",
         "audit_trail": audit_trail,
     }
+    if workflow_pdf_bytes:
+        w_rel, w_fid, w_fname, w_err = vc_save_workflow_pdf(
+            meta, dkey, next_rev, "SSE", workflow_pdf_bytes, orig_filename=workflow_pdf_name
+        )
+        if w_err:
+            return False, f"Failed to upload SSE signed PDF: {w_err}", None
+        pw_rec["workflow_pdf_path"] = w_rel
+        pw_rec["workflow_pdf_file_id"] = w_fid
+        pw_rec["workflow_pdf_name"] = w_fname
+        pw_rec["workflow_pdf_by"] = sse_clean
+        pw_rec["workflow_pdf_at"] = ts_str
+        pw_rec["workflow_pdf_stage"] = "SSE"
     d_entry["railway"] = str(meta.get("RAILWAY", "E.Co.R.")).strip()
     d_entry["division"] = str(meta.get("DIVISION", "DIV-KUR")).strip()
     d_entry["station"] = stn_name
@@ -4423,6 +4868,8 @@ def vc_aste_verify_and_forward(
     aste_remarks: str = "",
     forward_to_officer: str = "",
     aste_sig_b64: Optional[str] = None,
+    workflow_pdf_bytes: Optional[bytes] = None,
+    workflow_pdf_name: str = "",
 ) -> Tuple[bool, str, Optional[Dict]]:
     """Level 2 (ASTE/DSTE): Check & sign hard copy and forward to Dy.CSTE/Sr.DSTE for approval."""
     aste_cand = str(aste_name or "").strip() or "ASTE/DSTE"
@@ -4472,7 +4919,7 @@ def vc_aste_verify_and_forward(
     pw["forwarded_to_officer"] = off_target
     pw["pending_with_role"] = "APPROVER"
     pw["pending_with_user"] = off_target
-    if is_esign_mode:
+    if is_esign_mode and not workflow_pdf_bytes:
         sigs_cur = dict(pw.get("signatures") or {})
         sigs_cur["aste"] = {
             "by": aste_clean,
@@ -4482,6 +4929,20 @@ def vc_aste_verify_and_forward(
             "sig_b64": str(aste_sig_b64 or "").strip(),
         }
         pw["signatures"] = sigs_cur
+    if workflow_pdf_bytes:
+        meta_stub_a = {"STATION": stn_clean, "LOCATION": loc_clean, "SHEET": sh_clean}
+        w_rel, w_fid, w_fname, w_err = vc_save_workflow_pdf(
+            meta_stub_a, dkey, str(pw.get("target_rev", "R00")), "ASTE", workflow_pdf_bytes, orig_filename=workflow_pdf_name
+        )
+        if w_err:
+            return False, f"Failed to save ASTE/DSTE signed PDF: {w_err}", None
+        pw["workflow_pdf_path"] = w_rel
+        pw["workflow_pdf_file_id"] = w_fid
+        pw["workflow_pdf_name"] = w_fname
+        pw["workflow_pdf_by"] = aste_clean
+        pw["workflow_pdf_at"] = ts_str
+        pw["workflow_pdf_stage"] = "ASTE"
+        st.session_state.pop("_vc_rev_pdf_cache", None)
     pw.setdefault("audit_trail", []).append({
         "stage": "ASTE_VERIFIED",
         "role": "ASTE",
@@ -6431,6 +6892,8 @@ def _compute_ctr_row_layout(
     symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]] = None,
     sheet_id: int = 0,
     is_dxf: bool = False,
+    row_idx: int = 0,
+    cable_continuity_map: Optional[Dict[Tuple[int, str, int, int], Dict]] = None,
 ) -> Dict:
     """Compute exact per-element relative Y positions and X-interval top/bottom skylines for one CTR row.
 
@@ -6672,12 +7135,16 @@ def _compute_ctr_row_layout(
     for tc_text, ts, te in compute_contiguous_spans(sorted_df, "TopCable"):
         x1, x2 = pin_x(ts) - pad_top, pin_x(te) + pad_top
         x_mid = (x1 + x2) / 2.0
-        lines = [ln.strip() for ln in tc_text.split("\n") if ln.strip()]
-        if not lines:
+        base_lines = [ln.strip() for ln in tc_text.split("\n") if ln.strip()]
+        if not base_lines:
             continue
+        cont_tc = (cable_continuity_map or {}).get((row_idx, "TopCable", int(ts), int(te)))
+        lines = _format_split_cable_lines(base_lines, cont_tc)
         max_lw = max((_measure_pdf_text_width_pt(ln, 6.8) for ln in lines), default=0.0)
-        col_l = min(x1, x_mid - max_lw / 2.0) - 2.0
-        col_r = max(x2, x_mid + max_lw / 2.0) + 2.0
+        extra_l = 14.0 if (cont_tc and cont_tc.get("has_prev")) else 0.0
+        extra_r = 14.0 if (cont_tc and cont_tc.get("has_next")) else 0.0
+        col_l = min(x1 - extra_l, x_mid - max_lw / 2.0) - 2.0
+        col_r = max(x2 + extra_r, x_mid + max_lw / 2.0) + 2.0
         local_max = max(
             (ty for bl, br, ty in top_boxes if _intervals_overlap(col_l, col_r, bl, br, pad=2.0)),
             default=pin_top + 2.6,
@@ -6701,6 +7168,7 @@ def _compute_ctr_row_layout(
             "base_y": top_base_y,
             "txt_base_y": txt_base_y,
             "line_step": line_step,
+            "continuity": cont_tc,
         })
 
     # Place bottom CableDetail brackets & labels cleanly below overlapping pins / symbols
@@ -6709,12 +7177,16 @@ def _compute_ctr_row_layout(
     for cd_text, cs, ce in compute_contiguous_spans(sorted_df, "CableDetail"):
         x1, x2 = pin_x(cs) - pad_cx, pin_x(ce) + pad_cx
         x_mid = (x1 + x2) / 2.0
-        lines = [ln.strip() for ln in cd_text.split("\n") if ln.strip()]
-        if not lines:
+        base_lines = [ln.strip() for ln in cd_text.split("\n") if ln.strip()]
+        if not base_lines:
             continue
+        cont_cd = (cable_continuity_map or {}).get((row_idx, "CableDetail", int(cs), int(ce)))
+        lines = _format_split_cable_lines(base_lines, cont_cd)
         max_lw = max((_measure_pdf_text_width_pt(ln, 7.2) for ln in lines), default=0.0)
-        col_l = min(x1, x_mid - max_lw / 2.0) - 2.0
-        col_r = max(x2, x_mid + max_lw / 2.0) + 2.0
+        extra_l = 14.0 if (cont_cd and cont_cd.get("has_prev")) else 0.0
+        extra_r = 14.0 if (cont_cd and cont_cd.get("has_next")) else 0.0
+        col_l = min(x1 - extra_l, x_mid - max_lw / 2.0) - 2.0
+        col_r = max(x2 + extra_r, x_mid + max_lw / 2.0) + 2.0
         local_min = min(
             (by for bl, br, by in bot_boxes if _intervals_overlap(col_l, col_r, bl, br, pad=2.0)),
             default=-2.6,
@@ -6739,6 +7211,7 @@ def _compute_ctr_row_layout(
             "bus_y": bus_y,
             "txt_top_base": txt_top_base,
             "line_step": line_step,
+            "continuity": cont_cd,
         })
 
     return {
@@ -6929,15 +7402,23 @@ def draw_ctr_row(
     for tc in layout["top_cables"]:
         x1, x2 = tc["x1"], tc["x2"]
         top_base_y = row_y + tc["base_y"]
+        cont_tc = tc.get("continuity")
         c.setStrokeColor(colors.black)
         c.setLineWidth(0.75)
         if group_style == "horizontal_bar":
             c.line(x1, top_base_y, x2, top_base_y)
         else:
             tick_bot = row_y + tc["tick_bot"]
-            c.line(x1, tick_bot, x1, top_base_y)
+            if not (cont_tc and cont_tc.get("has_prev")):
+                c.line(x1, tick_bot, x1, top_base_y)
             c.line(x1, top_base_y, x2, top_base_y)
-            c.line(x2, top_base_y, x2, tick_bot)
+            if not (cont_tc and cont_tc.get("has_next")):
+                c.line(x2, top_base_y, x2, tick_bot)
+        if cont_tc:
+            if cont_tc.get("has_prev"):
+                _draw_cable_continuity_marker_pdf(c, x1, top_base_y, "left", int(cont_tc.get("star_count", 1)))
+            if cont_tc.get("has_next"):
+                _draw_cable_continuity_marker_pdf(c, x2, top_base_y, "right", int(cont_tc.get("star_count", 1)))
         c.setFillColor(colors.black)
         c.setFont("Helvetica", 6.8)
         for idx_l, ln in enumerate(reversed(tc["lines"])):
@@ -6946,15 +7427,23 @@ def draw_ctr_row(
     for cd in layout["cable_details"]:
         x1, x2 = cd["x1"], cd["x2"]
         bus_y = row_y + cd["bus_y"]
+        cont_cd = cd.get("continuity")
         c.setStrokeColor(colors.black)
         c.setLineWidth(0.75)
         if group_style == "horizontal_bar":
             c.line(x1, bus_y, x2, bus_y)
         else:
             tick_top = row_y + cd["tick_top"]
-            c.line(x1, tick_top, x1, bus_y)
+            if not (cont_cd and cont_cd.get("has_prev")):
+                c.line(x1, tick_top, x1, bus_y)
             c.line(x1, bus_y, x2, bus_y)
-            c.line(x2, bus_y, x2, tick_top)
+            if not (cont_cd and cont_cd.get("has_next")):
+                c.line(x2, bus_y, x2, tick_top)
+        if cont_cd:
+            if cont_cd.get("has_prev"):
+                _draw_cable_continuity_marker_pdf(c, x1, bus_y, "left", int(cont_cd.get("star_count", 1)))
+            if cont_cd.get("has_next"):
+                _draw_cable_continuity_marker_pdf(c, x2, bus_y, "right", int(cont_cd.get("star_count", 1)))
         c.setFillColor(colors.black)
         c.setFont("Helvetica", 7.2)
         for idx_l, ln in enumerate(cd["lines"]):
@@ -6973,9 +7462,12 @@ def generate_ctr_pdf(
     symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]] = None,
     sheet_ids: Optional[List[int]] = None,
     vc_stamps: Optional[List[Optional[Dict]]] = None,
+    cable_continuity_mode: str = "star_ref",
+    add_dsc_fields: bool = False,
 ) -> bytes:
     """Render one or more CTR sheets into an A3 Landscape PDF with exact X-span dynamic row spacing."""
     buffer = io.BytesIO()
+    page_signed_slots: List[set] = []
     c = canvas.Canvas(buffer, pagesize=landscape(A3))
     if vc_stamps:
         tags = [str(stmp.get("verify_tag", "")) for stmp in vc_stamps if stmp and stmp.get("verify_tag")]
@@ -7003,9 +7495,15 @@ def generate_ctr_pdf(
         cur_sheet_id = sheet_ids[sheet_idx] if (sheet_ids and sheet_idx < len(sheet_ids)) else sheet_idx
         cur_vc_stamp = vc_stamps[sheet_idx] if (vc_stamps and sheet_idx < len(vc_stamps)) else None
 
+        cur_signed_slots = {
+            k for k, v in ((cur_vc_stamp or {}).get("signatures") or {}).items()
+            if isinstance(v, dict) and v and (str(v.get("mode", "")).lower() != "hard_copy" or bool(v.get("sig_b64")))
+        }
         draw_mrdl_frame(c, meta, alterations=alterations, vc_stamp=cur_vc_stamp)
+        page_signed_slots.append(set(cur_signed_slots))
 
         row_groups = list(df.groupby("RowID", sort=False))
+        cont_map = _compute_sheet_cable_continuity(row_groups, continuity_mode=cable_continuity_mode)
         row_layouts = [
             None if (_is_blank_row_id(str(rid)) and (gdf["Start"] <= 0).all())
             else _compute_ctr_row_layout(
@@ -7022,8 +7520,10 @@ def generate_ctr_pdf(
                 symbol_adjustments=symbol_adjustments,
                 sheet_id=cur_sheet_id,
                 is_dxf=False,
+                row_idx=r_i,
+                cable_continuity_map=cont_map,
             )
-            for rid, gdf in row_groups
+            for r_i, (rid, gdf) in enumerate(row_groups)
         ]
 
         current_y = None
@@ -7038,6 +7538,7 @@ def generate_ctr_pdf(
                     if current_y < footer_top_limit + 22.0:
                         c.showPage()
                         draw_mrdl_frame(c, meta, alterations=alterations, vc_stamp=cur_vc_stamp)
+                        page_signed_slots.append(set(cur_signed_slots))
                         current_y = None
                 continue
 
@@ -7058,6 +7559,7 @@ def generate_ctr_pdf(
             if current_y - cur_bot_need < footer_top_limit:
                 c.showPage()
                 draw_mrdl_frame(c, meta, alterations=alterations, vc_stamp=cur_vc_stamp)
+                page_signed_slots.append(set(cur_signed_slots))
                 first_top = _layout_max_top_pt(cur_layout)
                 current_y = min(PAGE_HEIGHT - MARGIN - 112.0, page_top_limit - first_top)
 
@@ -7080,7 +7582,10 @@ def generate_ctr_pdf(
             )
 
     c.save()
-    return buffer.getvalue()
+    pdf_out = buffer.getvalue()
+    if add_dsc_fields:
+        pdf_out = _embed_dsc_signature_fields(pdf_out, page_signed_slots=page_signed_slots)
+    return pdf_out
 
 
 def render_pdf_preview_images(pdf_bytes: bytes, scale: float = 1.35) -> List[Image.Image]:
@@ -7616,13 +8121,21 @@ def _draw_ctr_row_dxf(
     for tc in layout["top_cables"]:
         x1, x2 = tc["x1"], tc["x2"]
         top_base_y = row_y + tc["base_y"]
+        cont_tc = tc.get("continuity")
         if group_style == "horizontal_bar":
             _dxf_line(msp, x1, top_base_y, x2, top_base_y, "BRACKETS", x_off_mm)
         else:
             tick_bot = row_y + tc["tick_bot"]
-            _dxf_line(msp, x1, tick_bot, x1, top_base_y, "BRACKETS", x_off_mm)
+            if not (cont_tc and cont_tc.get("has_prev")):
+                _dxf_line(msp, x1, tick_bot, x1, top_base_y, "BRACKETS", x_off_mm)
             _dxf_line(msp, x1, top_base_y, x2, top_base_y, "BRACKETS", x_off_mm)
-            _dxf_line(msp, x2, top_base_y, x2, tick_bot, "BRACKETS", x_off_mm)
+            if not (cont_tc and cont_tc.get("has_next")):
+                _dxf_line(msp, x2, top_base_y, x2, tick_bot, "BRACKETS", x_off_mm)
+        if cont_tc:
+            if cont_tc.get("has_prev"):
+                _draw_cable_continuity_marker_dxf(msp, x1, top_base_y, "left", int(cont_tc.get("star_count", 1)), x_off_mm)
+            if cont_tc.get("has_next"):
+                _draw_cable_continuity_marker_dxf(msp, x2, top_base_y, "right", int(cont_tc.get("star_count", 1)), x_off_mm)
         span_avail_w = max((x2 - x1) - 6.0, 90.0)
         for idx_l, ln in enumerate(reversed(tc["lines"])):
             _dxf_add_text(
@@ -7633,13 +8146,21 @@ def _draw_ctr_row_dxf(
     for cd in layout["cable_details"]:
         x1, x2 = cd["x1"], cd["x2"]
         bus_y = row_y + cd["bus_y"]
+        cont_cd = cd.get("continuity")
         if group_style == "horizontal_bar":
             _dxf_line(msp, x1, bus_y, x2, bus_y, "BRACKETS", x_off_mm)
         else:
             tick_top = row_y + cd["tick_top"]
-            _dxf_line(msp, x1, tick_top, x1, bus_y, "BRACKETS", x_off_mm)
+            if not (cont_cd and cont_cd.get("has_prev")):
+                _dxf_line(msp, x1, tick_top, x1, bus_y, "BRACKETS", x_off_mm)
             _dxf_line(msp, x1, bus_y, x2, bus_y, "BRACKETS", x_off_mm)
-            _dxf_line(msp, x2, bus_y, x2, tick_top, "BRACKETS", x_off_mm)
+            if not (cont_cd and cont_cd.get("has_next")):
+                _dxf_line(msp, x2, bus_y, x2, tick_top, "BRACKETS", x_off_mm)
+        if cont_cd:
+            if cont_cd.get("has_prev"):
+                _draw_cable_continuity_marker_dxf(msp, x1, bus_y, "left", int(cont_cd.get("star_count", 1)), x_off_mm)
+            if cont_cd.get("has_next"):
+                _draw_cable_continuity_marker_dxf(msp, x2, bus_y, "right", int(cont_cd.get("star_count", 1)), x_off_mm)
         span_avail_w = max((x2 - x1) - 6.0, 90.0)
         for idx_l, ln in enumerate(cd["lines"]):
             _dxf_add_text(
@@ -7661,6 +8182,7 @@ def build_ctr_dxf_document(
     symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]] = None,
     sheet_ids: Optional[List[int]] = None,
     vc_stamps: Optional[List[Optional[Dict]]] = None,
+    cable_continuity_mode: str = "star_ref",
 ):
     if not _ensure_ezdxf_loaded():
         raise RuntimeError("ezdxf is not installed. Add `ezdxf>=1.3.0` to requirements.txt.")
@@ -7699,6 +8221,7 @@ def build_ctr_dxf_document(
         _draw_mrdl_frame_dxf(msp, meta, alterations=alterations, x_off_mm=x_off_mm, vc_stamp=cur_vc_stamp)
 
         row_groups_dxf = list(df.groupby("RowID", sort=False))
+        cont_map_dxf = _compute_sheet_cable_continuity(row_groups_dxf, continuity_mode=cable_continuity_mode)
         row_layouts_dxf = [
             None if (_is_blank_row_id(str(rid)) and (gdf["Start"] <= 0).all())
             else _compute_ctr_row_layout(
@@ -7715,8 +8238,10 @@ def build_ctr_dxf_document(
                 symbol_adjustments=symbol_adjustments,
                 sheet_id=cur_sheet_id,
                 is_dxf=True,
+                row_idx=r_i,
+                cable_continuity_map=cont_map_dxf,
             )
-            for rid, gdf in row_groups_dxf
+            for r_i, (rid, gdf) in enumerate(row_groups_dxf)
         ]
 
         current_y = None
@@ -7793,6 +8318,7 @@ def generate_ctr_dxf_bytes(
     symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]] = None,
     sheet_ids: Optional[List[int]] = None,
     vc_stamps: Optional[List[Optional[Dict]]] = None,
+    cable_continuity_mode: str = "star_ref",
 ) -> bytes:
     doc = build_ctr_dxf_document(
         sheets=sheets,
@@ -7807,6 +8333,7 @@ def generate_ctr_dxf_bytes(
         symbol_adjustments=symbol_adjustments,
         sheet_ids=sheet_ids,
         vc_stamps=vc_stamps,
+        cable_continuity_mode=cable_continuity_mode,
     )
     stream = io.StringIO()
     doc.write(stream)
@@ -8105,6 +8632,7 @@ def generate_ctr_dwg_bytes(
     sheet_ids: Optional[List[int]] = None,
     vc_stamps: Optional[List[Optional[Dict]]] = None,
     pre_detected_backend: Optional[Tuple[Optional[str], str]] = None,
+    cable_continuity_mode: str = "star_ref",
 ) -> Tuple[Optional[bytes], str]:
     backend, info = pre_detected_backend if pre_detected_backend is not None else detect_dwg_backend(custom_odafc_path)
     if backend is None:
@@ -8123,6 +8651,7 @@ def generate_ctr_dwg_bytes(
         symbol_adjustments=symbol_adjustments,
         sheet_ids=sheet_ids,
         vc_stamps=vc_stamps,
+        cable_continuity_mode=cable_continuity_mode,
     )
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -8487,6 +9016,30 @@ def inject_excel_drag_resizers() -> None:
                 }
             }, true);
 
+            // Smooth mouse grab-and-drag panning inside zoomed A3 preview viewports (>100%)
+            let panState = null;
+            doc.addEventListener('mousedown', (e) => {
+                if (e.button !== 0 || drag) return;
+                const vp = e.target && e.target.closest ? e.target.closest('.ctr-zoom-viewport') : null;
+                if (!vp) return;
+                panState = { vp, x: e.clientX, y: e.clientY, sl: vp.scrollLeft, st: vp.scrollTop };
+                vp.style.cursor = 'grabbing';
+                doc.body.style.userSelect = 'none';
+                e.preventDefault();
+            });
+            doc.addEventListener('mousemove', (e) => {
+                if (!panState) return;
+                panState.vp.scrollLeft = panState.sl - (e.clientX - panState.x);
+                panState.vp.scrollTop = panState.st - (e.clientY - panState.y);
+            });
+            doc.addEventListener('mouseup', () => {
+                if (panState) {
+                    panState.vp.style.cursor = 'grab';
+                    panState = null;
+                    doc.body.style.userSelect = '';
+                }
+            });
+
             let restoreTimer = null;
             const obs = new MutationObserver(() => {
                 if (drag) return;
@@ -8522,6 +9075,7 @@ def _init_session_state():
         "show_symbol_pin_nums": False,
         "symbol_adjustments": {},
         "group_style": "detached_bracket",
+        "cable_continuity_mode": "star_ref",
         "layout_mode": "Side-by-Side (Editor | Preview)",
         "show_preview": True,
         "preview_quality": "Standard (Fast)",
@@ -8771,6 +9325,24 @@ def _apply_common_cable_detail(
     if not chunks:
         return normalize_editor_df(pd.DataFrame(columns=TERMINAL_COLUMNS))
     return normalize_editor_df(pd.concat(chunks, ignore_index=True))
+
+
+def _apply_split_cable_across_rows(
+    df: pd.DataFrame,
+    row_1: str,
+    start_1: int,
+    end_1: int,
+    row_2: str,
+    start_2: int,
+    end_2: int,
+    cable_detail: str,
+    target_field: str = "CableDetail",
+) -> pd.DataFrame:
+    """Assign one split cable across two rows (e.g., Row A 21–30 and Row B 1–14) so ★ continuity markers appear automatically."""
+    cb_clean = str(cable_detail or "").strip()
+    cur = _apply_common_cable_detail(df, row_1, int(start_1), int(end_1), cb_clean, target_field=target_field)
+    cur = _apply_common_cable_detail(cur, row_2, int(start_2), int(end_2), cb_clean, target_field=target_field)
+    return cur
 
 
 def _apply_repeated_symbols(
@@ -9707,6 +10279,33 @@ def _compute_sheet_telemetry(df: pd.DataFrame) -> Tuple[int, int, int, Dict[str,
 # Streamlit UI (Corporate / Academic Research Workbench Architecture)
 # ---------------------------------------------------------------------------
 
+def _render_zoomable_preview_image(img_bytes: bytes, zoom_pct: int = 100, caption: str = "", max_vh: int = 74) -> None:
+    """Render an A3 preview image at 75%–250% zoom (scroll + mouse drag-to-pan when >100%)."""
+    z = max(50, min(300, int(zoom_pct)))
+    if z == 100:
+        st.image(img_bytes, caption=(caption or None), width="stretch")
+        return
+    if z < 100:
+        pad = max(0.03, (1.0 - z / 100.0) / 2.0)
+        _, mid_c, _ = st.columns([pad, 1.0 - 2 * pad, pad])
+        with mid_c:
+            st.image(img_bytes, caption=(caption or None), width="stretch")
+        return
+
+    mime = "image/webp" if (len(img_bytes) >= 12 and img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP") else "image/png"
+    b64 = base64.b64encode(img_bytes).decode("ascii")
+    cap_html = f'<div style="font-size:0.74rem;color:#475569;margin-top:4px;text-align:center;">{caption} · Zoom {z}% (drag or scroll to pan)</div>' if caption else f'<div style="font-size:0.72rem;color:#64748B;margin-top:3px;text-align:right;">Zoom {z}% — drag or scroll to inspect details</div>'
+    st.markdown(
+        f'<div class="ctr-zoom-viewport" style="width:100%;max-height:{max_vh}vh;overflow:auto;'
+        f'border:1px solid #CBD5E1;border-radius:5px;background:#E2E8F0;padding:10px;cursor:grab;">'
+        f'<img src="data:{mime};base64,{b64}" draggable="false" '
+        f'style="width:{z}%;max-width:none;height:auto;display:block;background:#FFFFFF;'
+        f'border:1px solid #94A3B8;box-shadow:0 4px 16px rgba(15,23,42,0.14);border-radius:2px;" />'
+        f'</div>{cap_html}',
+        unsafe_allow_html=True,
+    )
+
+
 def _vc_render_selectable_table(df_show: pd.DataFrame, key: str, height: int) -> int:
     """Render an interactive single-row-selectable dataframe; returns selected 0-based row index (default 0)."""
     if df_show is None or df_show.empty:
@@ -10587,6 +11186,20 @@ def main():
                     st.session_state["group_style"] = (
                         "detached_bracket" if chosen_g.startswith("Detached") else "horizontal_bar"
                     )
+                    cont_labels = {
+                        "star_ref": "Star (★) + Row Ref (CONT. IN ROW B)",
+                        "star_only": "Star Symbol Only (★ / ★★)",
+                        "off": "Off (No Split-Cable Markers)",
+                    }
+                    cur_cm = st.session_state.get("cable_continuity_mode", "star_ref")
+                    st.session_state["cable_continuity_mode"] = st.selectbox(
+                        "Split-Cable Continuity Markers",
+                        options=CABLE_CONTINUITY_MODES,
+                        index=CABLE_CONTINUITY_MODES.index(cur_cm) if cur_cm in CABLE_CONTINUITY_MODES else 0,
+                        format_func=lambda m: cont_labels[m],
+                        help="Automatically marks cables split across two or more rows (e.g. 24C split across Row A & Row B) with matched vector stars (★).",
+                        key=f"rail_cont_mode_sel_{u_ver}",
+                    )
                     st.session_state["vc_show_qr_stamp"] = st.checkbox(
                         "Stamp QR & Version Code on A3",
                         value=bool(st.session_state.get("vc_show_qr_stamp", True)),
@@ -10822,6 +11435,57 @@ def main():
                                     _commit_df_mutation(selected_idx, meta, updated)
                                     end_pin = int(q_s) + int(q_rep_cnt) - 1
                                     st.toast(f"Inserted {int(q_rep_cnt)} × {q_sym} on Row {r_clean} [{int(q_s)}–{end_pin}].", icon="✅")
+                                    st.rerun()
+
+                            st.markdown('<div style="border-top:1px solid #E2E8F0;margin:8px 0 6px 0;"></div>', unsafe_allow_html=True)
+                            st.caption("**Split Cable Across Two Rows (Auto ★ Continuity)** — e.g., 24C cable split across Row A [21–30] & Row B [1–14]")
+                            sc_top1, sc_top2 = st.columns([2.1, 1.1])
+                            sc_name = sc_top1.text_input(
+                                "Split Cable Name",
+                                placeholder='e.g., 1X24C TO LOC BOX-1',
+                                key="qa_split_cb_name",
+                            )
+                            sc_side = sc_top2.selectbox(
+                                "Cable Side",
+                                options=["Bottom Cable", "Top Cable"],
+                                index=0,
+                                key="qa_split_cb_side",
+                            )
+                            sp1, sp2, sp3 = st.columns([0.9, 0.9, 0.9])
+                            default_r2 = row_ids_present[1] if len(row_ids_present) > 1 else "B"
+                            sc_r1 = sp1.text_input("Row 1", value=default_row_for_add, key="qa_split_r1")
+                            sc_s1 = sp2.number_input("Row 1 Start", min_value=1, max_value=99, value=21, step=1, key="qa_split_s1")
+                            sc_e1 = sp3.number_input("Row 1 End", min_value=1, max_value=99, value=30, step=1, key="qa_split_e1")
+                            sp4, sp5, sp6 = st.columns([0.9, 0.9, 0.9])
+                            sc_r2 = sp4.text_input("Row 2", value=default_r2, key="qa_split_r2")
+                            sc_s2 = sp5.number_input("Row 2 Start", min_value=1, max_value=99, value=1, step=1, key="qa_split_s2")
+                            sc_e2 = sp6.number_input("Row 2 End", min_value=1, max_value=99, value=14, step=1, key="qa_split_e2")
+                            if st.button(
+                                "Apply Split Cable Across Both Rows (Auto ★)",
+                                width="stretch",
+                                key=f"qa_btn_split_cb_{ver}",
+                                help="Assigns the exact same cable name to both row ranges so matching ★ continuity markers are drawn automatically.",
+                            ):
+                                if not sc_name.strip():
+                                    st.warning("Please enter a Split Cable Name first.")
+                                else:
+                                    tgt_f = "TopCable" if sc_side.startswith("Top") else "CableDetail"
+                                    updated_sc = _apply_split_cable_across_rows(
+                                        current_live_df,
+                                        row_1=(sc_r1.strip() or "A"),
+                                        start_1=int(sc_s1),
+                                        end_1=int(sc_e1),
+                                        row_2=(sc_r2.strip() or "B"),
+                                        start_2=int(sc_s2),
+                                        end_2=int(sc_e2),
+                                        cable_detail=sc_name.strip(),
+                                        target_field=tgt_f,
+                                    )
+                                    _commit_df_mutation(selected_idx, meta, updated_sc)
+                                    st.toast(
+                                        f"Split cable linked across Row {sc_r1.strip() or 'A'} [{int(sc_s1)}–{int(sc_e1)}] ★ Row {sc_r2.strip() or 'B'} [{int(sc_s2)}–{int(sc_e2)}].",
+                                        icon="★",
+                                    )
                                     st.rerun()
 
                         # Mount Symbol Size & Position Tuner directly below Quick-Add (populated after matrix edits commit)
@@ -11154,6 +11818,7 @@ def main():
                                 adj_fp,
                                 selected_idx,
                                 vc_stamp_fp,
+                                st.session_state.get("cable_continuity_mode", "star_ref"),
                             ),
                         )
                         preview_pdf_bytes = _get_cached_artifact(
@@ -11171,9 +11836,21 @@ def main():
                                 symbol_adjustments=st.session_state["symbol_adjustments"],
                                 sheet_ids=[selected_idx],
                                 vc_stamps=[live_vc_stamp],
+                                cable_continuity_mode=st.session_state.get("cable_continuity_mode", "star_ref"),
                             ),
                         )
+                        ZOOM_OPTS = ["75%", "90%", "100%", "125%", "150%", "200%", "250%"]
+                        cur_zoom_lbl = st.session_state.get("canvas_zoom_lbl", "100%")
+                        if cur_zoom_lbl not in ZOOM_OPTS:
+                            cur_zoom_lbl = "100%"
+                            st.session_state["canvas_zoom_lbl"] = cur_zoom_lbl
+                        zoom_pct_now = int(cur_zoom_lbl.rstrip("%"))
+
                         preview_scale = 1.4 if st.session_state["preview_quality"].startswith("Standard") else 2.1
+                        if zoom_pct_now >= 200:
+                            preview_scale = max(preview_scale, 3.0)
+                        elif zoom_pct_now > 100:
+                            preview_scale = max(preview_scale, 2.2)
 
                         if HAS_PYPDFIUM2:
                             try:
@@ -11194,35 +11871,39 @@ def main():
                                             horizontal=True,
                                             key=f"stage_page_sel_{ver}_{selected_idx}",
                                         )
-
-                                    zoom_lbl = st.session_state["canvas_zoom_lbl"]
-                                    if zoom_lbl == "100%":
-                                        st.image(preview_images[page_to_show], width="stretch")
-                                    else:
-                                        pad = 0.14 if zoom_lbl == "75%" else 0.06
-                                        _, mid_c, _ = st.columns([pad, 1.0 - 2 * pad, pad])
-                                        with mid_c:
-                                            st.image(preview_images[page_to_show], width="stretch")
+                                    _render_zoomable_preview_image(preview_images[page_to_show], zoom_pct=zoom_pct_now)
                             except Exception as exc:
                                 st.error(f"Preview render error: {exc}")
                         else:
                             st.warning("Add `pypdfium2>=4.25.0` to `requirements.txt` for inline A3 preview.")
 
                         st.markdown('<div style="border-top:1px solid #E2E8F0;margin:8px 0 6px 0;"></div>', unsafe_allow_html=True)
-                        b1, b2, b3 = st.columns([2.4, 1.2, 1.2], vertical_alignment="center")
+                        b1, bz_m, b2, bz_p, b3 = st.columns([2.1, 0.34, 1.45, 0.34, 1.15], vertical_alignment="center")
                         with b1:
                             st.markdown(
                                 f'<div class="drafting-bar"><span>ISO A3 LANDSCAPE · 420×297 mm · SH {live_meta.get("SHEET", "")} · {live_meta.get("LOCATION", "")}</span></div>',
                                 unsafe_allow_html=True,
                             )
+                        cur_z_idx = ZOOM_OPTS.index(cur_zoom_lbl)
+                        with bz_m:
+                            if st.button("−", width="stretch", disabled=(cur_z_idx == 0), key="btn_zoom_out", help="Zoom out"):
+                                st.session_state["canvas_zoom_lbl"] = ZOOM_OPTS[max(0, cur_z_idx - 1)]
+                                st.rerun()
                         with b2:
-                            st.session_state["canvas_zoom_lbl"] = st.select_slider(
+                            new_z_lbl = st.select_slider(
                                 "Viewport Zoom",
-                                options=["75%", "90%", "100%"],
-                                value=st.session_state["canvas_zoom_lbl"],
+                                options=ZOOM_OPTS,
+                                value=cur_zoom_lbl,
                                 label_visibility="collapsed",
                                 key="bottom_zoom_slider",
                             )
+                            if new_z_lbl != cur_zoom_lbl:
+                                st.session_state["canvas_zoom_lbl"] = new_z_lbl
+                                st.rerun()
+                        with bz_p:
+                            if st.button("+", width="stretch", disabled=(cur_z_idx == len(ZOOM_OPTS) - 1), key="btn_zoom_in", help="Zoom in (up to 250%)"):
+                                st.session_state["canvas_zoom_lbl"] = ZOOM_OPTS[min(len(ZOOM_OPTS) - 1, cur_z_idx + 1)]
+                                st.rerun()
                         with b3:
                             safe_sh = re.sub(r"[^A-Za-z0-9_-]+", "_", str(live_meta.get("SHEET", "001"))).strip("_") or "001"
                             st.download_button(
@@ -11597,9 +12278,17 @@ def main():
                             if show_v_prev:
                                 prev_src = primary_pdf or secondary_pdf
                                 if prev_src and HAS_PYPDFIUM2:
-                                    v_prev_imgs = render_pdf_preview_bytes(prev_src, scale=1.2)
+                                    v_z = st.select_slider(
+                                        "Verified Page Zoom",
+                                        options=["100%", "150%", "200%", "250%"],
+                                        value="100%",
+                                        key=f"vc_verify_zoom_{last_vres.get('dkey', '')}",
+                                    )
+                                    vz_pct = int(v_z.rstrip("%"))
+                                    v_scale = 1.4 if vz_pct <= 100 else (2.2 if vz_pct <= 150 else 2.8)
+                                    v_prev_imgs = render_pdf_preview_bytes(prev_src, scale=v_scale)
                                     for vp_i, vp_img in enumerate(v_prev_imgs):
-                                        st.image(vp_img, caption=f"Verified Page {vp_i + 1}", width="stretch")
+                                        _render_zoomable_preview_image(vp_img, zoom_pct=vz_pct, caption=f"Verified Page {vp_i + 1}")
                                 else:
                                     st.caption("Preview image unavailable — please use the Download button above to inspect the PDF.")
 
@@ -12349,8 +13038,31 @@ def main():
                                 symbol_adjustments=prev_adjs, sheet_id=prev_sid, vc_stamp=cur_stamp,
                             )
                             if prev_imgs:
+                                ws_z = st.select_slider(
+                                    "Preview Zoom",
+                                    options=["100%", "150%", "200%", "250%"],
+                                    value="100%",
+                                    key="vc_ws_prev_zoom",
+                                )
+                                ws_z_pct = int(ws_z.rstrip("%"))
+                                if ws_z_pct > 100:
+                                    prev_imgs = _get_cached_artifact(
+                                        "tab04_inline_preview_hi",
+                                        f"{cur_stamp.get('short_hash', '')}|{ws_z_pct}|{st.session_state.get('cable_continuity_mode', 'star_ref')}",
+                                        lambda: render_pdf_preview_bytes(
+                                            generate_ctr_pdf(
+                                                [(prev_meta, prev_df)], prev_syms, alterations=prev_alts,
+                                                symbol_placement=prev_place, group_style=prev_grp,
+                                                auto_match_keys=custom_symbol_keys, symbol_scale=prev_scale,
+                                                show_symbol_pin_nums=prev_pins, symbol_adjustments=prev_adjs,
+                                                sheet_ids=[prev_sid], vc_stamps=[prev_stamp],
+                                                cable_continuity_mode=st.session_state.get("cable_continuity_mode", "star_ref"),
+                                            ),
+                                            scale=(2.2 if ws_z_pct <= 150 else 2.8),
+                                        ),
+                                    )
                                 for p_i, p_img in enumerate(prev_imgs, start=1):
-                                    st.image(p_img, caption=f"A3 Sheet — Page {p_i} of {len(prev_imgs)}", width="stretch")
+                                    _render_zoomable_preview_image(p_img, zoom_pct=ws_z_pct, caption=f"A3 Sheet — Page {p_i} of {len(prev_imgs)}")
                             else:
                                 st.info("Please use **Tab 01** or export A3 PDF from the top bar to view the drawing.")
 
@@ -12429,13 +13141,15 @@ def main():
                             )
                             pdf_b = _get_cached_artifact(
                                 "vc_clean_signing_pdf",
-                                sign_fp,
+                                f"{sign_fp}|dsc|{st.session_state.get('cable_continuity_mode', 'star_ref')}",
                                 lambda: generate_ctr_pdf(
                                     [(s_meta, s_df)], s_syms, alterations=s_alts,
                                     symbol_placement=s_place, group_style=s_grp,
                                     auto_match_keys=custom_symbol_keys, symbol_scale=s_scale,
                                     show_symbol_pin_nums=s_pins, symbol_adjustments=s_adjs,
                                     sheet_ids=[s_sid], vc_stamps=[sign_stamp],
+                                    cable_continuity_mode=st.session_state.get("cable_continuity_mode", "star_ref"),
+                                    add_dsc_fields=True,
                                 ),
                             )
                             return pdf_b, fname_out
@@ -12479,7 +13193,7 @@ def main():
                                     dl_btn_lbl = f"Download Clean A3 PDF for Signing ({rev_tag} · {hash_tag})"
                                 c_pdf, c_fname = _build_clean_signing_pdf_bytes()
                                 st.download_button(
-                                    dl_btn_lbl,
+                                    dl_btn_lbl + " (With Clickable DSC Boxes)",
                                     data=c_pdf,
                                     file_name=c_fname,
                                     mime="application/pdf",
@@ -12487,6 +13201,42 @@ def main():
                                     width="stretch",
                                     key=f"vc_dl_clean_sign_{cur_stamp['drg_key']}_{rev_tag}",
                                 )
+                                if active_pw_stage == "PENDING_ASTE":
+                                    has_wf_pdf_s = bool(active_pw.get("workflow_pdf_file_id") or active_pw.get("workflow_pdf_path"))
+                                    if has_wf_pdf_s:
+                                        st.info(
+                                            f"📎 Signed PDF attached by **`{active_pw.get('workflow_pdf_by', 'SSE')}`**: "
+                                            f"`{active_pw.get('workflow_pdf_name', '')}` ({str(active_pw.get('workflow_pdf_at', ''))[:16]}). "
+                                            "ASTE/DSTE will download this exact file."
+                                        )
+                                    with st.expander("Attach SSE Signed PDF (USB DSC / Scanned Manual Sign) for ASTE/DSTE", expanded=(not is_pw_esign and not has_wf_pdf_s)):
+                                        st.caption("Download the A3 PDF above, apply your USB DSC inside `Sig_SSE` (or print, sign in ink & scan), then upload it here so ASTE/DSTE receives your signed PDF directly.")
+                                        sp_u1, sp_u2 = st.columns([2.2, 1.0], vertical_alignment="bottom")
+                                        sse_signed_up = sp_u1.file_uploader(
+                                            "SSE Signed PDF (.pdf)",
+                                            type=["pdf"],
+                                            key=f"vc_sse_wf_pdf_{cur_stamp['drg_key']}_{rev_tag}",
+                                        )
+                                        if sp_u2.button("Attach Signed PDF", type="primary", width="stretch", key=f"vc_btn_sse_att_wf_{cur_stamp['drg_key']}"):
+                                            if sse_signed_up is None:
+                                                st.warning("Please select a signed PDF first.")
+                                            else:
+                                                ok_wf, msg_wf, _ = vc_attach_workflow_pdf(
+                                                    role="SSE",
+                                                    entered_pin=my_pin,
+                                                    station=cur_stamp.get("station", ""),
+                                                    location=cur_stamp.get("location", ""),
+                                                    sheet_no=cur_stamp.get("sheet", ""),
+                                                    signer_name=my_desig,
+                                                    pdf_bytes=sse_signed_up.getvalue(),
+                                                    orig_filename=sse_signed_up.name,
+                                                )
+                                                if ok_wf:
+                                                    st.success(msg_wf)
+                                                    st.toast("SSE signed PDF attached for ASTE/DSTE.", icon="📎")
+                                                    st.rerun()
+                                                else:
+                                                    st.error(msg_wf)
                             else:
                                 if active_pw and active_pw_stage == "RETURNED":
                                     st.error(
@@ -12580,19 +13330,58 @@ def main():
                                 else:
                                     st.caption("Please check the drawing, sign the physical hard copy received from SSE and send it to Dy.CSTE/Sr.DSTE, then forward it online below.")
 
+                                carried_pdf_a, carried_fname_a, _ = vc_fetch_workflow_pdf(active_pw)
+                                if carried_pdf_a:
+                                    st.info(
+                                        f"📎 **Signed PDF carried from {active_pw.get('workflow_pdf_by', 'SSE')}:** "
+                                        f"`{carried_fname_a}`. Download this exact PDF below to apply your USB DSC inside `Sig_ASTE` (preserving SSE's signature)."
+                                    )
+                                    st.download_button(
+                                        f"Download SSE Signed PDF for ASTE/DSTE Signing ({active_pw.get('target_rev', '')})",
+                                        data=carried_pdf_a,
+                                        file_name=carried_fname_a,
+                                        mime="application/pdf",
+                                        width="stretch",
+                                        key=f"vc_dl_aste_carried_{cur_stamp['drg_key']}",
+                                    )
+                                else:
+                                    c_pdf_a, c_fname_a = _build_clean_signing_pdf_bytes()
+                                    st.download_button(
+                                        f"Download A3 PDF with Clickable DSC Boxes ({active_pw.get('target_rev', '')})",
+                                        data=c_pdf_a,
+                                        file_name=c_fname_a,
+                                        mime="application/pdf",
+                                        width="stretch",
+                                        key=f"vc_dl_aste_reprint_{cur_stamp['drg_key']}",
+                                    )
+
                                 a1, a2 = st.columns(2)
                                 off_pref = str(live_meta_vc.get("APPROVED_BY", "") or "DY.CSTE/C/BBS")
                                 fwd_officer = _pick_designation(a1, "Forward Online To (Dy.CSTE/Sr.DSTE)", "APPROVER", off_pref, f"vc_fwd_off_{ver}_{selected_idx}")
                                 aste_rem = a2.text_input(
                                     "Remarks (Please enter remarks if returning to SSE)",
-                                    placeholder="e.g., Checked & e-Signed, forwarded to Dy.CSTE/Sr.DSTE",
+                                    placeholder="e.g., Checked & signed, forwarded to Dy.CSTE/Sr.DSTE",
                                     key="vc_aste_rem",
                                 )
+                                aste_signed_up = None
+                                with st.expander(
+                                    "Optional: Upload ASTE/DSTE Signed PDF (USB DSC / Scanned Manual Sign)",
+                                    expanded=(not is_pw_esign_a or bool(carried_pdf_a)),
+                                ):
+                                    aste_signed_up = st.file_uploader(
+                                        "Upload PDF after applying your USB DSC inside Sig_ASTE (or manual sign scan) to carry forward to Dy.CSTE/Sr.DSTE",
+                                        type=["pdf"],
+                                        key=f"vc_aste_wf_pdf_{cur_stamp['drg_key']}",
+                                    )
                                 ab1, ab2 = st.columns([1.6, 1.0])
                                 aste_btn_lbl = (
-                                    f"e-Sign & Forward Online to {fwd_officer or 'Dy.CSTE/Sr.DSTE'}"
-                                    if is_pw_esign_a
-                                    else f"ASTE/DSTE Check & Forward to {fwd_officer or 'Dy.CSTE/Sr.DSTE'}"
+                                    f"Upload Signed PDF & Forward to {fwd_officer or 'Dy.CSTE/Sr.DSTE'}"
+                                    if aste_signed_up is not None
+                                    else (
+                                        f"e-Sign & Forward Online to {fwd_officer or 'Dy.CSTE/Sr.DSTE'}"
+                                        if is_pw_esign_a
+                                        else f"ASTE/DSTE Check & Forward to {fwd_officer or 'Dy.CSTE/Sr.DSTE'}"
+                                    )
                                 )
                                 if ab1.button(aste_btn_lbl, type="primary", width="stretch", key="vc_btn_aste_fwd"):
                                     ok_v, msg_v, _ = vc_aste_verify_and_forward(
@@ -12604,12 +13393,14 @@ def main():
                                         aste_remarks=aste_rem,
                                         forward_to_officer=fwd_officer,
                                         aste_sig_b64=my_saved_sig_b64,
+                                        workflow_pdf_bytes=(aste_signed_up.getvalue() if aste_signed_up is not None else None),
+                                        workflow_pdf_name=(aste_signed_up.name if aste_signed_up is not None else ""),
                                     )
                                     if ok_v:
                                         st.session_state["_vc_show_action_workspace"] = False
                                         st.session_state["_vc_inbox_expanded"] = True
                                         st.success(msg_v)
-                                        st.toast(f"e-Signed & forwarded to {fwd_officer or 'Dy.CSTE/Sr.DSTE'}.", icon="✅")
+                                        st.toast(f"Forwarded to {fwd_officer or 'Dy.CSTE/Sr.DSTE'}.", icon="✅")
                                         st.rerun()
                                     else:
                                         st.error(msg_v)
@@ -12631,15 +13422,6 @@ def main():
                                         st.rerun()
                                     else:
                                         st.error(msg_r)
-                                c_pdf_a, c_fname_a = _build_clean_signing_pdf_bytes()
-                                st.download_button(
-                                    f"Download Current A3 Copy ({active_pw.get('target_rev', '')})",
-                                    data=c_pdf_a,
-                                    file_name=c_fname_a,
-                                    mime="application/pdf",
-                                    width="stretch",
-                                    key=f"vc_dl_aste_reprint_{cur_stamp['drg_key']}",
-                                )
 
                         # CASE 3: DY.CSTE/SR.DSTE — LEVEL 3 e-SIGN, APPROVE & AUTO-ARCHIVE SIGNED PDF
                         elif my_role == "APPROVER":
@@ -12652,18 +13434,46 @@ def main():
                                 )
                                 if tagged_off and tagged_off.upper() != my_desig.upper():
                                     st.caption(f"ℹ️ Look-after mode: `{my_desig}` acting on behalf of `{tagged_off}` (logged in audit trail).")
-                                if is_pw_esign_o:
+                                carried_pdf_o, carried_fname_o, _ = vc_fetch_workflow_pdf(active_pw)
+                                if carried_pdf_o:
+                                    st.info(
+                                        f"📎 **Signed PDF carried from {active_pw.get('workflow_pdf_by', 'ASTE/DSTE')}:** "
+                                        f"`{carried_fname_o}`. Download this exact PDF below, apply your final USB DSC inside `Sig_APPROVER`, and upload it to publish."
+                                    )
+                                    st.download_button(
+                                        f"Download Carried Signed PDF for Final DSC ({active_pw.get('target_rev', '')})",
+                                        data=carried_pdf_o,
+                                        file_name=carried_fname_o,
+                                        mime="application/pdf",
+                                        width="stretch",
+                                        key=f"vc_dl_off_carried_{cur_stamp['drg_key']}",
+                                    )
+                                else:
+                                    c_pdf_o, c_fname_o = _build_clean_signing_pdf_bytes()
+                                    st.download_button(
+                                        f"Download A3 PDF with Clickable DSC Boxes ({active_pw.get('target_rev', '')})",
+                                        data=c_pdf_o,
+                                        file_name=c_fname_o,
+                                        mime="application/pdf",
+                                        width="stretch",
+                                        key=f"vc_dl_off_dsc_{cur_stamp['drg_key']}",
+                                    )
+
+                                if is_pw_esign_o and not carried_pdf_o:
                                     _render_inline_esign_chip("approver")
                                 else:
-                                    st.caption("Sign in-app below (auto-generates & archives the 3-signature PDF directly to Drive), or attach a scanned wet-ink / USB-DSC PDF override.")
+                                    st.caption("Apply your final USB DSC (or wet-ink scan) onto the PDF above and upload below, or leave empty to stamp in-app e-Signature.")
 
                                 off_rem = st.text_input(
                                     "Remarks (Please enter remarks if returning to SSE)",
-                                    placeholder="e.g., e-Signed & approved for site execution",
+                                    placeholder="e.g., Signed & approved for site execution",
                                     key="vc_off_rem",
                                 )
                                 pub_signed_pdf = None
-                                with st.expander("Optional: Upload External Scanned Hard Copy / USB-DSC PDF Instead", expanded=(not is_pw_esign_o)):
+                                with st.expander(
+                                    "Upload Final Signed PDF (USB DSC / Scanned Hard Copy)",
+                                    expanded=(not is_pw_esign_o or bool(carried_pdf_o)),
+                                ):
                                     pub_signed_pdf = st.file_uploader(
                                         "Upload externally signed PDF (leave empty to auto-stamp all 3 in-app e-Signatures & archive directly)",
                                         type=["pdf"],
@@ -12825,6 +13635,7 @@ def main():
         return hashlib.sha256(repr((base_sheets_fp,) + parts).encode("utf-8")).hexdigest()
 
     xlsx_key = _derive_fp("xlsx", tuple(all_symbol_keys))
+    final_cont_mode = str(st.session_state.get("cable_continuity_mode", "star_ref"))
     common_key = _derive_fp(
         "dxf",
         tuple(all_symbol_keys),
@@ -12835,6 +13646,7 @@ def main():
         final_show_pins,
         final_adj_fp,
         all_vc_fp,
+        final_cont_mode,
     )
     pdf_key = _derive_fp(
         "pdf",
@@ -12847,6 +13659,7 @@ def main():
         final_show_pins,
         final_adj_fp,
         all_vc_fp,
+        final_cont_mode,
     )
     dwg_key = _derive_fp(
         "dwg",
@@ -12860,6 +13673,7 @@ def main():
         st.session_state["dwg_version"],
         st.session_state["odafc_path"],
         all_vc_fp,
+        final_cont_mode,
     )
 
     # Pure local snapshots for zero-session-state deferred export callables on Streamlit >= 1.52
@@ -12874,6 +13688,7 @@ def main():
     snap_dwg_ver = str(st.session_state["dwg_version"])
     snap_odafc = str(st.session_state["odafc_path"])
     snap_vc_stamps = [dict(stmp) for stmp in all_vc_stamps]
+    snap_cont_mode = str(st.session_state.get("cable_continuity_mode", "star_ref"))
 
     # Sync direct edits (Excel sheet cells, Tuner sliders, Title Block, Alterations, Drafting) into Global Undo
     _sync_global_undo_checkpoint()
@@ -12946,6 +13761,7 @@ def main():
                         symbol_adjustments=snap_adjs,
                         sheet_ids=all_sheet_ids,
                         vc_stamps=snap_vc_stamps,
+                        cable_continuity_mode=snap_cont_mode,
                     )
                 else:
                     dxf_payload = _get_cached_artifact(
@@ -12963,6 +13779,7 @@ def main():
                             symbol_adjustments=snap_adjs,
                             sheet_ids=all_sheet_ids,
                             vc_stamps=snap_vc_stamps,
+                            cable_continuity_mode=snap_cont_mode,
                         ),
                     )
                 st.download_button(
@@ -12997,6 +13814,7 @@ def main():
                                 sheet_ids=all_sheet_ids,
                                 vc_stamps=snap_vc_stamps,
                                 pre_detected_backend=(backend_dwg, dwg_info),
+                                cable_continuity_mode=snap_cont_mode,
                             )[0]
                             or b""
                         ),
@@ -13023,6 +13841,7 @@ def main():
                             symbol_adjustments=snap_adjs,
                             sheet_ids=all_sheet_ids,
                             vc_stamps=snap_vc_stamps,
+                            cable_continuity_mode=snap_cont_mode,
                         ),
                     )
                     if dwg_bytes:
@@ -13061,6 +13880,7 @@ def main():
                         final_adj_fp,
                         0,
                         all_vc_fp[0],
+                        snap_cont_mode,
                     ),
                 )
                 if single_cache[0] == expected_single_key:
@@ -13081,6 +13901,7 @@ def main():
                             symbol_adjustments=snap_adjs,
                             sheet_ids=all_sheet_ids,
                             vc_stamps=snap_vc_stamps,
+                            cable_continuity_mode=snap_cont_mode,
                         ),
                     )
             else:
@@ -13099,6 +13920,7 @@ def main():
                         symbol_adjustments=snap_adjs,
                         sheet_ids=all_sheet_ids,
                         vc_stamps=snap_vc_stamps,
+                        cable_continuity_mode=snap_cont_mode,
                     ),
                 )
             st.download_button(
