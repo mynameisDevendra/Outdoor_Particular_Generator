@@ -2091,7 +2091,10 @@ def _gas_test_connection() -> Tuple[bool, str, Dict]:
         "sheet_url": res.get("sheet_url", ""),
         "root_folder_name": res.get("root_folder_name", ""),
         "root_folder_url": res.get("root_folder_url", ""),
+        "users_directory_url": res.get("users_directory_url", ""),
     }
+    if isinstance(res.get("users_directory"), list):
+        st.session_state["_vc_users_directory"] = list(res["users_directory"])
     return (
         True,
         f"Connected to Google Sheets & 5 TB Drive{who}. Sheet `{res.get('sheet_name', '')}` and folder `{res.get('root_folder_name', '')}` are ready.",
@@ -3272,15 +3275,20 @@ def _vc_any_default_role_pins() -> List[str]:
     return demos
 
 
+def _vc_norm_desig(val: str) -> str:
+    s = re.sub(r"\s*/\s*", "/", str(val or "").strip().upper())
+    return re.sub(r"\s+", " ", s)
+
+
 def vc_normalize_role(raw_role: str) -> str:
-    r = str(raw_role or "").strip().upper()
+    r = re.sub(r"\s+", " ", re.sub(r"\s*/\s*", "/", str(raw_role or "").strip().upper().replace(".", "")))
     if r == "SSE" or r.startswith("SSE"):
         return "SSE"
     if (
         r in ("APPROVER", "PUBLISHER", "OFFICER", "APPROVING OFFICER")
-        or "DY.CSTE" in r
+        or "DY CSTE" in r
         or "DYCSTE" in r
-        or "SR.DSTE" in r
+        or "SR DSTE" in r
         or "SRDSTE" in r
     ):
         return "APPROVER"
@@ -3379,11 +3387,11 @@ def vc_get_role_designations(
 
 def vc_user_has_personal_pin(role: str, designation: str) -> bool:
     role_u = vc_normalize_role(role)
-    d_up = str(designation or "").strip().upper()
-    if not role_u or not d_up:
+    d_key = _vc_norm_desig(designation)
+    if not role_u or not d_key:
         return False
     for u_rec in vc_get_users_directory():
-        if vc_normalize_role(u_rec.get("role", "")) == role_u and str(u_rec.get("designation", "")).strip().upper() == d_up:
+        if vc_normalize_role(u_rec.get("role", "")) == role_u and _vc_norm_desig(u_rec.get("designation", "")) == d_key:
             return bool(u_rec.get("has_personal_pin"))
     return False
 
@@ -3410,7 +3418,7 @@ def vc_verify_role_or_personal_pin(
         isinstance(cur_auth, dict)
         and cur_auth.get("authenticated")
         and cur_auth.get("role") == role_u
-        and str(cur_auth.get("designation", "")).strip().upper() == desig_clean.upper()
+        and _vc_norm_desig(cur_auth.get("designation", "")) == _vc_norm_desig(desig_clean)
         and hmac.compare_digest(pin_clean, str(cur_auth.get("pin", "")))
     ):
         return True, "Session PIN verified.", str(cur_auth.get("designation", desig_clean)).strip()
@@ -3422,17 +3430,31 @@ def vc_verify_role_or_personal_pin(
             timeout=20,
         )
         if v_res and v_res.get("ok"):
+            if isinstance(v_res.get("users_directory"), list):
+                st.session_state["_vc_users_directory"] = list(v_res["users_directory"])
             mode = str(v_res.get("mode", "")).lower()
             canon = str(v_res.get("canonical_designation", "") or desig_clean).strip()
             if mode == "inactive":
                 return False, str(v_res.get("error") or f"Designation `{canon}` is inactive in CTR_Users_Directory."), canon
+            if mode == "directory_error":
+                return False, str(v_res.get("error") or "Error reading CTR_Users_Directory."), canon
             if mode == "personal_pin":
                 if v_res.get("verified"):
                     return True, "Personal PIN verified.", canon
                 return False, str(v_res.get("error") or f"Invalid Personal PIN for `{canon}`."), canon
             # mode == "role_fallback" -> continue to role PIN check below
             desig_clean = canon
-        elif v_err and "Unknown action" not in v_err:
+        elif v_err:
+            if "Unknown action" in v_err:
+                expected_pin, _ = _vc_role_pin(role_u)
+                if hmac.compare_digest(pin_clean, str(expected_pin)):
+                    return True, "Role PIN verified.", desig_clean
+                return (
+                    False,
+                    f"Invalid {role_lbl} PIN. Your Apps Script deployment is missing `verify_user_pin` — "
+                    "redeploy `CTR_Studio_AppsScript.js` as a **New version** to enable Personal PINs.",
+                    desig_clean,
+                )
             # If user is known to have a personal PIN, do not silently fall back on network error
             if vc_user_has_personal_pin(role_u, desig_clean):
                 return False, f"Could not verify Personal PIN with Apps Script: {v_err}", desig_clean
@@ -3446,11 +3468,11 @@ def vc_verify_role_or_personal_pin(
 def vc_get_user_record(role: str, designation: str) -> Optional[Dict]:
     """Return matching user directory record (without plaintext PIN) if present."""
     role_u = vc_normalize_role(role)
-    d_up = str(designation or "").strip().upper()
-    if not role_u or not d_up:
+    d_key = _vc_norm_desig(designation)
+    if not role_u or not d_key:
         return None
     for u_rec in vc_get_users_directory():
-        if vc_normalize_role(u_rec.get("role", "")) == role_u and str(u_rec.get("designation", "")).strip().upper() == d_up:
+        if vc_normalize_role(u_rec.get("role", "")) == role_u and _vc_norm_desig(u_rec.get("designation", "")) == d_key:
             return dict(u_rec)
     return None
 
@@ -3519,7 +3541,7 @@ def vc_sign_in_user(role: str, designation: str, entered_pin: str) -> Tuple[bool
     st.session_state["_vc_inbox_expanded"] = (role_u != "SSE")
     st.session_state["_vc_show_action_workspace"] = (role_u == "SSE")
     st.session_state["_vc_active_tool_drawer"] = ""
-    st.session_state["vc_section_nav"] = "3 · Approve & Sign Desk"
+    st.session_state["vc_section_nav"] = "2 · Approve & Sign Desk"
     return True, f"Signed in as **{final_desig}** ({vc_format_role_label(role_u)})."
 
 
@@ -3875,6 +3897,7 @@ def vc_load_registry(force_refresh: bool = False, station: str = "", full: bool 
             except Exception:
                 pass
             req_payload: Dict = {"full": True} if full else ({"station": stn_slug} if stn_slug else {})
+            req_payload["refresh_users"] = True
             res, err = _gas_post("get_registry", req_payload, timeout=35 if full else 25)
         else:
             res, err = _gas_cached_get_registry(gas_url, gas_root, stn_slug, bool(full))
@@ -5934,6 +5957,27 @@ def vc_extract_pdf_verify_tag(pdf_bytes: bytes) -> Optional[Dict[str, str]]:
     return None
 
 
+def _vc_norm_sheet_token(sheet_val: str) -> str:
+    s = str(sheet_val or "").strip().upper()
+    if s.isdigit():
+        return str(int(s))
+    return s.lstrip("0") or s
+
+
+def _vc_sheet_lookup_variants(sheet_val: str) -> List[str]:
+    s = str(sheet_val or "").strip().upper()
+    if not s:
+        return []
+    out = [s]
+    if s.isdigit():
+        padded = s.zfill(3)
+        stripped = str(int(s))
+        for cand in (padded, stripped):
+            if cand and cand not in out:
+                out.append(cand)
+    return out
+
+
 def vc_verify_lookup(
     drg_no: str = "",
     sheet_no: str = "",
@@ -5945,7 +5989,7 @@ def vc_verify_lookup(
     location: str = "",
     dkey_hint: str = "",
 ) -> Dict:
-    """Cross-check a sheet by (STATION, LOCATION, SHEET, HASH) across all 100+ stations (with legacy DRG_NO fallback)."""
+    """Lookup a drawing by either (a) 8-char hash code OR (b) Station + Location/CTR + Sheet No."""
     h_clean = str(short_hash or "").strip().upper()[:8]
     stn_clean = str(station or "").strip()
     loc_clean = str(location or "").strip()
@@ -5958,73 +6002,124 @@ def vc_verify_lookup(
     legacy_key = _vc_legacy_drawing_key(drg_clean, sh_clean) if (drg_clean and sh_clean) else ""
     d_entry = None
 
-    lookup_payload = {
-        "dkey": dkey,
-        "station": stn_clean,
-        "location": loc_clean,
-        "sheet_no": sh_clean,
-        "drg_no": drg_clean,
-        "short_hash": h_clean,
-    }
+    def _scan_drawings_local(drawings_map: Dict) -> Tuple[str, Optional[Dict]]:
+        if not isinstance(drawings_map, dict):
+            return "", None
+        # 1. Exact V3 key
+        if dkey and dkey in drawings_map:
+            return dkey, drawings_map.get(dkey)
+        # 2. Normalized Station + Location/CTR + Sheet match (handles "5" vs "005", case & spacing)
+        if stn_clean and loc_clean and sh_clean:
+            stn_s = _vc_safe_slug(stn_clean).upper()
+            loc_s = _vc_safe_slug(loc_clean).upper()
+            sh_norm = _vc_norm_sheet_token(sh_clean)
+            for k, en in drawings_map.items():
+                if not isinstance(en, dict):
+                    continue
+                if (
+                    _vc_safe_slug(en.get("station", "")).upper() == stn_s
+                    and _vc_safe_slug(en.get("location", "")).upper() == loc_s
+                    and _vc_norm_sheet_token(en.get("sheet", "")) == sh_norm
+                ):
+                    return k, en
+        # 3. Hash match across revisions AND pending workflows
+        if h_clean:
+            for k, entry in drawings_map.items():
+                if not isinstance(entry, dict):
+                    continue
+                for r in entry.get("revisions", []):
+                    if (
+                        str(r.get("short_hash", "")).upper() == h_clean
+                        or str(r.get("full_hash", "")).upper().startswith(h_clean)
+                        or str(r.get("signing_short_hash", "")).upper() == h_clean
+                        or str(r.get("signing_full_hash", "")).upper().startswith(h_clean)
+                    ):
+                        return k, entry
+                pw_c = entry.get("pending_workflow") if isinstance(entry.get("pending_workflow"), dict) else None
+                if pw_c and (
+                    str(pw_c.get("draft_short_hash", "")).upper() == h_clean
+                    or str(pw_c.get("draft_full_hash", "")).upper().startswith(h_clean)
+                ):
+                    return k, entry
+        # 4. Legacy DRG_NO + Sheet fallback
+        if legacy_key:
+            if legacy_key in drawings_map:
+                return legacy_key, drawings_map.get(legacy_key)
+            for k, entry in drawings_map.items():
+                if isinstance(entry, dict) and _vc_legacy_drawing_key(entry.get("drg_no", ""), entry.get("sheet", "")) == legacy_key:
+                    return k, entry
+        return "", None
 
-    # Fast O(1) cross-division lookup when Apps Script V3 is active (especially for mobile QR scans)
-    if _gas_is_configured() and force_remote:
-        l_res, l_err = _gas_post("lookup_drawing", lookup_payload, timeout=25)
+    def _remote_lookup_once(sh_val: str) -> Tuple[str, Optional[Dict]]:
+        dk_try = _vc_drawing_key(stn_clean, loc_clean, sh_val) if (stn_clean and loc_clean and sh_val) else dkey
+        payload = {
+            "dkey": dk_try,
+            "station": stn_clean,
+            "location": loc_clean,
+            "sheet_no": sh_val,
+            "drg_no": drg_clean,
+            "short_hash": h_clean,
+        }
+        l_res, l_err = _gas_post("lookup_drawing", payload, timeout=25)
         if l_err:
             st.session_state["_vc_registry_err"] = l_err
-        elif l_res and l_res.get("found") and isinstance(l_res.get("entry"), dict):
-            dkey = str(l_res.get("dkey") or dkey)
-            d_entry = l_res["entry"]
+            return "", None
+        if l_res and l_res.get("found") and isinstance(l_res.get("entry"), dict):
+            return str(l_res.get("dkey") or dk_try), l_res["entry"]
+        return "", None
+
+    # Remote-first lookup when explicitly requested (e.g. URL query link)
+    if _gas_is_configured() and force_remote:
+        f_dk, f_en = _remote_lookup_once(sh_clean)
+        if f_en is not None:
+            dkey, d_entry = f_dk, f_en
             cache = st.session_state.get("_vc_registry_cache")
             if isinstance(cache, dict) and isinstance(cache.get("drawings"), dict):
                 cache["drawings"][dkey] = d_entry
 
+    # Local / cached shard lookup
     if d_entry is None:
         if registry is None:
             registry, _ = vc_load_registry(force_refresh=False, station=stn_clean)
         drawings = (registry or {}).get("drawings") or {}
-        if dkey and dkey in drawings:
-            d_entry = drawings.get(dkey)
-        elif h_clean:
-            for k, entry in drawings.items():
-                for r in entry.get("revisions", []):
-                    if (
-                        str(r.get("short_hash", "")).upper() == h_clean
-                        or str(r.get("signing_short_hash", "")).upper() == h_clean
-                    ):
-                        dkey = k
-                        d_entry = entry
-                        break
-                if d_entry:
-                    break
-        if d_entry is None and legacy_key:
-            if legacy_key in drawings:
-                dkey = legacy_key
-                d_entry = drawings.get(legacy_key)
-            else:
-                for k, entry in drawings.items():
-                    if _vc_legacy_drawing_key(entry.get("drg_no", ""), entry.get("sheet", "")) == legacy_key:
-                        dkey = k
-                        d_entry = entry
-                        break
+        found_k, found_e = _scan_drawings_local(drawings)
+        if found_e is not None:
+            dkey, d_entry = found_k, found_e
 
-    # Cross-station fallback: if not in currently cached station shard, query Apps Script division index
+    # Cross-station remote lookup (checks hash across all 100+ stations AND sheet number variants like 5 <-> 005)
     if d_entry is None and _gas_is_configured() and not force_remote:
-        l_res, _ = _gas_post("lookup_drawing", lookup_payload, timeout=25)
-        if l_res and l_res.get("found") and isinstance(l_res.get("entry"), dict):
-            dkey = str(l_res.get("dkey") or dkey)
-            d_entry = l_res["entry"]
-            if isinstance(registry, dict) and isinstance(registry.get("drawings"), dict):
-                registry["drawings"][dkey] = d_entry
+        sh_candidates = _vc_sheet_lookup_variants(sh_clean) or [""]
+        for sh_try in sh_candidates:
+            f_dk, f_en = _remote_lookup_once(sh_try)
+            if f_en is not None:
+                dkey, d_entry = f_dk, f_en
+                if isinstance(registry, dict) and isinstance(registry.get("drawings"), dict):
+                    registry["drawings"][dkey] = d_entry
+                break
+        # Fallback: load station shard directly and scan normalized Location/CTR + Sheet
+        if d_entry is None and stn_clean:
+            stn_reg, _ = vc_load_registry(force_refresh=False, station=stn_clean)
+            found_k, found_e = _scan_drawings_local((stn_reg or {}).get("drawings") or {})
+            if found_e is not None:
+                dkey, d_entry = found_k, found_e
 
-    disp_target = _vc_display_sheet_id(stn_clean or "?", loc_clean or "?", sh_clean or "?", drg_clean)
+    if stn_clean or loc_clean or sh_clean:
+        disp_target = _vc_display_sheet_id(stn_clean or "?", loc_clean or "?", sh_clean or "?", drg_clean)
+    else:
+        disp_target = f"hash `{h_clean}`" if h_clean else "requested drawing"
+
     pw_entry = (d_entry or {}).get("pending_workflow") if isinstance((d_entry or {}).get("pending_workflow"), dict) else None
     revs = (d_entry or {}).get("revisions", [])
     if not d_entry or (not revs and not pw_entry):
+        miss_txt = (
+            f"No drawing matching hash `{h_clean}` was found in the central registry."
+            if (h_clean and not (stn_clean or loc_clean or sh_clean))
+            else f"No approved revision exists in the central registry for `{disp_target}`."
+        )
         return {
             "verdict": "NOT_FOUND",
             "title": "NOT FOUND IN CENTRAL REGISTRY",
-            "detail": f"No approved revision exists in the central repository for `{disp_target}` (hash `{h_clean or '?'}`). Treat this sheet as an UNAPPROVED DRAFT.",
+            "detail": miss_txt,
             "dkey": dkey,
             "entry": None,
             "matched_rev": None,
@@ -6037,9 +6132,61 @@ def vc_verify_lookup(
             latest = r
             break
 
+    def _approval_chain_text(rec: Dict) -> str:
+        parts = []
+        if rec.get("checked_by"):
+            parts.append(f"SSE: **{rec.get('checked_by')}**")
+        if rec.get("verified_by"):
+            parts.append(f"ASTE/DSTE: **{rec.get('verified_by')}**")
+        parts.append(f"Dy.CSTE/Sr.DSTE: **{rec.get('approved_by', '—')}** ({rec.get('approved_date', '')})")
+        return " → ".join(parts)
+
+    # Hash-optional lookup by Station + Location/CTR + Sheet No.
+    if not h_clean:
+        disp_found = _vc_display_sheet_id(
+            d_entry.get("station", stn_clean),
+            d_entry.get("location", loc_clean),
+            d_entry.get("sheet", sh_clean),
+            d_entry.get("drg_no", drg_clean),
+        )
+        if latest:
+            return {
+                "verdict": "LATEST_FOUND",
+                "title": "CURRENT APPROVED DRAWING FOUND",
+                "detail": (
+                    f"**{disp_found}** — Latest revision **{latest.get('rev')}** (`{latest.get('short_hash')}`) · "
+                    f"{_approval_chain_text(latest)}."
+                ),
+                "dkey": dkey,
+                "entry": d_entry,
+                "matched_rev": latest,
+                "latest_rev": latest,
+            }
+        if pw_entry:
+            st_pw = str(pw_entry.get("stage", "PENDING_ASTE")).upper()
+            stage_lbl = vc_format_stage_label(st_pw)
+            return {
+                "verdict": "PENDING_WORKFLOW",
+                "title": "UNDER CHECKING — NOT YET APPROVED",
+                "detail": f"**{disp_found}** (`{pw_entry.get('target_rev', '')}` · `{pw_entry.get('draft_short_hash', '')}`) is currently **{stage_lbl}**.",
+                "dkey": dkey,
+                "entry": d_entry,
+                "matched_rev": None,
+                "latest_rev": None,
+            }
+        return {
+            "verdict": "NOT_FOUND",
+            "title": "NO APPROVED REVISION FOUND",
+            "detail": f"No approved revision exists yet for **{disp_found}**.",
+            "dkey": dkey,
+            "entry": d_entry,
+            "matched_rev": None,
+            "latest_rev": None,
+        }
+
     matched = None
     for r in reversed(revs):
-        if h_clean and (
+        if (
             str(r.get("short_hash", "")).upper() == h_clean
             or str(r.get("full_hash", "")).upper().startswith(h_clean)
             or str(r.get("signing_short_hash", "")).upper() == h_clean
@@ -6048,37 +6195,31 @@ def vc_verify_lookup(
             matched = r
             break
 
-    if pw_entry and h_clean and (
+    if pw_entry and (
         str(pw_entry.get("draft_short_hash", "")).upper() == h_clean
         or str(pw_entry.get("draft_full_hash", "")).upper().startswith(h_clean)
     ):
         st_pw = str(pw_entry.get("stage", "PENDING_ASTE")).upper()
-        stage_lbl = (
-            "SSE Checked — Pending ASTE/DSTE Check & Sign" if st_pw == "PENDING_ASTE"
-            else ("ASTE/DSTE Checked — Pending Dy.CSTE/Sr.DSTE Approval" if st_pw == "PENDING_APPROVAL" else "Returned to SSE With Remarks")
-        )
-        lat_note = f" Latest official revision on site is **{latest.get('rev')}** (`{latest.get('short_hash')}`)." if latest else ""
+        stage_lbl = vc_format_stage_label(st_pw)
+        lat_note = f" Latest official revision is **{latest.get('rev')}** (`{latest.get('short_hash')}`)." if latest else ""
         return {
             "verdict": "PENDING_WORKFLOW",
             "title": "UNDER CHECKING — NOT APPROVED FOR SITE EXECUTION",
-            "detail": f"This printout (`{pw_entry.get('target_rev', '')}` · `{h_clean}`) is currently **{stage_lbl}** (SSE: `{pw_entry.get('sse_checked_by', '—')}`, ASTE/DSTE: `{pw_entry.get('aste_verified_by', '—')}`).{lat_note}",
+            "detail": f"Hash `{h_clean}` (`{pw_entry.get('target_rev', '')}`) is currently **{stage_lbl}** (SSE: `{pw_entry.get('sse_checked_by', '—')}`, ASTE/DSTE: `{pw_entry.get('aste_verified_by', '—')}`).{lat_note}",
             "dkey": dkey,
             "entry": d_entry,
             "matched_rev": None,
             "latest_rev": latest,
         }
 
+    disp_found = _vc_display_sheet_id(
+        d_entry.get("station", ""), d_entry.get("location", ""), d_entry.get("sheet", ""), d_entry.get("drg_no", "")
+    )
     if latest and matched and matched.get("rev") == latest.get("rev"):
-        chain_parts = []
-        if latest.get("checked_by"):
-            chain_parts.append(f"SSE: **{latest.get('checked_by')}**")
-        if latest.get("verified_by"):
-            chain_parts.append(f"ASTE/DSTE: **{latest.get('verified_by')}**")
-        chain_parts.append(f"Dy.CSTE/Sr.DSTE: **{latest.get('approved_by')}** ({latest.get('approved_date')})")
         return {
             "verdict": "VALID_LATEST",
             "title": "VALID & LATEST APPROVED DRAWING",
-            "detail": f"Matches central approved revision **{latest.get('rev')}** (`{latest.get('short_hash')}`) — " + " → ".join(chain_parts) + ".",
+            "detail": f"**{disp_found}** matches latest approved revision **{latest.get('rev')}** (`{latest.get('short_hash')}`) — {_approval_chain_text(latest)}.",
             "dkey": dkey,
             "entry": d_entry,
             "matched_rev": matched,
@@ -6089,7 +6230,7 @@ def vc_verify_lookup(
         return {
             "verdict": "SUPERSEDED",
             "title": "SUPERSEDED / OUTDATED VERSION — DO NOT EXECUTE",
-            "detail": f"This sheet is older revision **{matched.get('rev')}** (`{matched.get('short_hash')}`). Central repository now has newer approved revision **{latest.get('rev')}** (`{latest.get('short_hash')}`) dated **{latest.get('approved_date')}** ({latest.get('particulars')}).",
+            "detail": f"**{disp_found}** hash `{h_clean}` is older revision **{matched.get('rev')}**. Current latest approved revision is **{latest.get('rev')}** (`{latest.get('short_hash')}`) dated **{latest.get('approved_date')}** ({latest.get('particulars')}).",
             "dkey": dkey,
             "entry": d_entry,
             "matched_rev": matched,
@@ -6099,7 +6240,7 @@ def vc_verify_lookup(
     return {
         "verdict": "UNAPPROVED_OR_MODIFIED",
         "title": "UNAPPROVED DRAFT OR MODIFIED DRAWING",
-        "detail": f"Hash `{h_clean or '?'}` does NOT match any approved revision for `{_vc_display_sheet_id(d_entry.get('station', ''), d_entry.get('location', ''), d_entry.get('sheet', ''), d_entry.get('drg_no', ''))}`. Latest central approved revision is **{latest.get('rev') if latest else 'None'}** (`{latest.get('short_hash') if latest else '—'}`).",
+        "detail": f"Hash `{h_clean}` does NOT match any approved revision for **{disp_found}**. Latest approved revision is **{latest.get('rev') if latest else 'None'}** (`{latest.get('short_hash') if latest else '—'}`).",
         "dkey": dkey,
         "entry": d_entry,
         "matched_rev": None,
@@ -10491,7 +10632,7 @@ def _render_public_qr_verification_view() -> bool:
     if reg_err:
         st.warning(f"Registry connection notice: {reg_err}")
 
-    if verdict == "VALID_LATEST":
+    if verdict in ("VALID_LATEST", "LATEST_FOUND"):
         st.success(f"### ✅ {res['title']}\n{res['detail']}")
     elif verdict == "SUPERSEDED":
         st.error(f"### ⛔ {res['title']}\n{res['detail']}")
@@ -10960,7 +11101,7 @@ def main():
                 elif st.session_state["workspace_view"] == "02 · Title Block & Revisions":
                     st.session_state["base_alterations"] = normalize_alterations_df(st.session_state["alterations"])
                 st.session_state["_nav_target_view"] = "04 · Version Control & Verify"
-                st.session_state["_vc_section_jump"] = "3 · Approve & Sign Desk"
+                st.session_state["_vc_section_jump"] = "2 · Approve & Sign Desk"
                 st.session_state["_vc_inbox_expanded"] = True
                 st.rerun()
 
@@ -12158,7 +12299,7 @@ def main():
                 def_idx = 0
                 if pref_clean:
                     for idx_c, c_val in enumerate(cands):
-                        if c_val.upper() == pref_clean.upper():
+                        if _vc_norm_desig(c_val) == _vc_norm_desig(pref_clean):
                             def_idx = idx_c
                             break
                 picked = container.selectbox(label, options=opts, index=def_idx, key=f"{key_id}_sel")
@@ -12226,14 +12367,15 @@ def main():
                     hb1.markdown(
                         f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;">'
                         f'<span title="{safe_tip}" style="width:9px;height:9px;border-radius:50%;background:{dot_col};display:inline-block;cursor:help;"></span>'
-                        f'<span style="font-size:0.86rem;font-weight:700;color:#0F3D4C;">Verify, Registers &amp; Approvals</span>'
+                        f'<span style="font-size:0.86rem;font-weight:700;color:#0F3D4C;">Verify, Download &amp; Approvals</span>'
                         f'<span style="background:#ECFDF5;color:#166534;border:1px solid #BBF7D0;'
-                        f'padding:1px 8px;border-radius:999px;font-size:0.71rem;font-weight:600;">Verify &amp; History Open to All (No Login)</span></div>',
+                        f'padding:1px 8px;border-radius:999px;font-size:0.71rem;font-weight:600;">Verify &amp; Download Open (No Login)</span></div>',
                         unsafe_allow_html=True,
                     )
-                    if hb_ref.button("↻", width="stretch", key="vc_btn_refresh_reg_guest", help="Refresh cloud registry"):
+                    if hb_ref.button("↻", width="stretch", key="vc_btn_refresh_reg_guest", help="Refresh registry"):
                         st.session_state.pop("_vc_snapshot_cache", None)
                         st.session_state.pop("_vc_rev_pdf_cache", None)
+                        st.session_state.pop("_vc_verified_pdf_memo", None)
                         vc_load_registry(force_refresh=True, station=str(live_meta_vc.get("STATION", "")).strip())
                         st.toast("Refreshed.", icon="🔄")
                         st.rerun()
@@ -12241,14 +12383,13 @@ def main():
             if vc_registry_err:
                 st.error(f"Cloud sync error: {vc_registry_err}")
 
-            # ---- SYSTEMATIC 3-SECTION NAVIGATION BAR (OPEN TOOLS FIRST · LOGIN ONLY FOR APPROVAL DESK) ----
+            # ---- CLEAN 2-SECTION NAVIGATION BAR ----
             VC_SECTIONS = [
-                "1 · Verify Drawing (Open · No Login)",
-                "2 · Revision History & Registers (Open · No Login)",
-                "3 · Approve & Sign Desk",
+                "1 · Verify & Download",
+                "2 · Approve & Sign Desk",
             ]
             if st.session_state.get("vc_section_nav") not in VC_SECTIONS:
-                st.session_state["vc_section_nav"] = VC_SECTIONS[2] if auth_user else VC_SECTIONS[0]
+                st.session_state["vc_section_nav"] = VC_SECTIONS[1] if auth_user else VC_SECTIONS[0]
             active_vc_sec = st.radio(
                 "Approve & Verify Section",
                 options=VC_SECTIONS,
@@ -12258,9 +12399,9 @@ def main():
             )
 
             # ===============================================================
-            # SECTION 3: APPROVE & SIGN DESK (OFFICER LOGIN ONLY)
+            # SECTION 2: APPROVE & SIGN DESK
             # ===============================================================
-            if active_vc_sec == VC_SECTIONS[2]:
+            if active_vc_sec == VC_SECTIONS[1]:
                 if not auth_user:
                     sp_l, sp_mid, sp_r = st.columns([0.75, 2.2, 0.75])
                     with sp_mid:
@@ -13005,326 +13146,9 @@ def main():
                                         f"This sheet is currently **{st_lbl_now}**. Select a pending drawing from **Step 1 · Pending Desk** above."
                                     )
 
-            # ===============================================================
-            # SECTION 1: VERIFY DRAWING (COMMON OPEN TOOL — NO LOGIN REQUIRED)
-            # ===============================================================
-            elif active_vc_sec == VC_SECTIONS[0]:
-                with st.container(border=True):
-                    st.markdown('<div class="nav-eyebrow">Site Drawing Cross-Check (Hash / PDF · No Login Required)</div>', unsafe_allow_html=True)
-                    st.caption("Open to all staff without signing in. Enter the 8-character hash printed at the bottom-left of any A3 sheet, or upload a CTR Studio PDF, to verify and download the official approved page.")
-                    v_input = st.text_input(
-                        "8-Character Hash (or REV-HASH)",
-                        placeholder="e.g., 78F26515 or R00-78F26515",
-                        key="vc_verify_code_input",
-                    )
-                    vc1, vc2, vc3, vc4 = st.columns([1.2, 1.3, 0.65, 1.0], vertical_alignment="bottom")
-                    v_stn = vc1.text_input("Station (Optional)", value=cur_stamp.get("station", ""), key="vc_v_stn")
-                    v_loc = vc2.text_input("Rack / Location (Optional)", value=cur_stamp.get("location", ""), key="vc_v_loc")
-                    v_sh = vc3.text_input("Sheet", value=cur_stamp["sheet"], key="vc_v_sh")
-                    if vc4.button("Cross-Check", type="primary", width="stretch", key="vc_btn_crosscheck"):
-                        parsed_q = vc_parse_verify_string(v_input)
-                        use_hash = parsed_q["HASH"]
-                        if not use_hash:
-                            st.warning("Please enter the 8-character hash printed on the A3 drawing (e.g., 78F26515).")
-                        else:
-                            v_res = vc_verify_lookup(
-                                drg_no=parsed_q["DRG"],
-                                sheet_no=parsed_q["SH"] or v_sh.strip(),
-                                short_hash=use_hash,
-                                rev_hint=parsed_q["REV"],
-                                registry=vc_registry,
-                                station=parsed_q["STN"] or v_stn.strip(),
-                                location=parsed_q["LOC"] or v_loc.strip(),
-                                dkey_hint=parsed_q["ID"],
-                            )
-                            st.session_state["_vc_last_verify_result"] = v_res
-
-                    pv1, pv2 = st.columns([2.4, 1.0], vertical_alignment="bottom")
-                    verify_pdf_file = pv1.file_uploader(
-                        "Or upload a CTR Studio A3 PDF file to check automatically",
-                        type=["pdf"],
-                        key="vc_verify_pdf_upload",
-                    )
-                    if pv2.button("Verify PDF", width="stretch", key="vc_btn_verify_pdf"):
-                        if verify_pdf_file is None:
-                            st.warning("Please select a PDF file first.")
-                        else:
-                            extracted = vc_extract_pdf_verify_tag(verify_pdf_file.getvalue())
-                            if not extracted or not extracted.get("HASH"):
-                                st.warning("No embedded CTR Studio verification tag was found in this PDF. Please enter the 8-character hash above.")
-                            else:
-                                st.session_state["_vc_last_verify_result"] = vc_verify_lookup(
-                                    drg_no=extracted.get("DRG", ""),
-                                    sheet_no=extracted.get("SH", ""),
-                                    short_hash=extracted.get("HASH", ""),
-                                    rev_hint=extracted.get("REV", ""),
-                                    registry=vc_registry,
-                                    station=extracted.get("STN", ""),
-                                    location=extracted.get("LOC", ""),
-                                    dkey_hint=extracted.get("ID", ""),
-                                )
-
-                    last_vres = st.session_state.get("_vc_last_verify_result")
-                    if last_vres:
-                        vd = last_vres["verdict"]
-                        if vd == "VALID_LATEST":
-                            st.success(f"**✅ {last_vres['title']}**  \n{last_vres['detail']}")
-                        elif vd == "SUPERSEDED":
-                            st.error(f"**⛔ {last_vres['title']}**  \n{last_vres['detail']}")
-                        else:
-                            st.warning(f"**⚠️ {last_vres['title']}**  \n{last_vres['detail']}")
-
-                        v_entry = last_vres.get("entry") or {}
-                        v_matched = last_vres.get("matched_rev")
-                        v_latest = last_vres.get("latest_rev")
-                        v_pw = v_entry.get("pending_workflow") if isinstance(v_entry.get("pending_workflow"), dict) else None
-                        v_syms = prepare_symbols_for_render(all_symbols, st.session_state.get("symbol_ink_mode", "dark_crisp"))
-
-                        primary_pdf, primary_fname, primary_lbl, primary_drive_url = None, "", "", ""
-                        secondary_pdf, secondary_fname, secondary_lbl = None, "", ""
-
-                        if vd == "VALID_LATEST" and v_latest:
-                            primary_pdf, primary_fname, _ = _vc_get_verified_pdf_bytes(
-                                v_entry, rev_rec=v_latest, symbol_library=v_syms, auto_match_keys=custom_symbol_keys
-                            )
-                            primary_lbl = f"Download Verified A3 PDF ({v_latest.get('rev', '')} · {v_latest.get('short_hash', '')})"
-                            primary_drive_url = str(v_latest.get("drive_signed_url") or v_latest.get("drive_approved_url") or "").strip()
-                        elif vd == "SUPERSEDED":
-                            if v_latest:
-                                primary_pdf, primary_fname, _ = _vc_get_verified_pdf_bytes(
-                                    v_entry, rev_rec=v_latest, symbol_library=v_syms, auto_match_keys=custom_symbol_keys
-                                )
-                                primary_lbl = f"Download Latest Approved A3 PDF ({v_latest.get('rev', '')} · {v_latest.get('short_hash', '')})"
-                                primary_drive_url = str(v_latest.get("drive_signed_url") or v_latest.get("drive_approved_url") or "").strip()
-                            if v_matched and (not v_latest or v_matched.get("rev") != v_latest.get("rev")):
-                                secondary_pdf, secondary_fname, _ = _vc_get_verified_pdf_bytes(
-                                    v_entry, rev_rec=v_matched, symbol_library=v_syms, auto_match_keys=custom_symbol_keys
-                                )
-                                secondary_lbl = f"Download Verified Older Page ({v_matched.get('rev', '')} · {v_matched.get('short_hash', '')})"
-                        elif vd == "PENDING_WORKFLOW" and v_pw:
-                            primary_pdf, primary_fname, _ = _vc_get_verified_pdf_bytes(
-                                v_entry, pending_wf=v_pw, symbol_library=v_syms, auto_match_keys=custom_symbol_keys
-                            )
-                            primary_lbl = f"Download Verified In-Progress Page ({v_pw.get('target_rev', '')} · {v_pw.get('draft_short_hash', '')})"
-                            if v_latest:
-                                secondary_pdf, secondary_fname, _ = _vc_get_verified_pdf_bytes(
-                                    v_entry, rev_rec=v_latest, symbol_library=v_syms, auto_match_keys=custom_symbol_keys
-                                )
-                                secondary_lbl = f"Download Latest Approved Page ({v_latest.get('rev', '')} · {v_latest.get('short_hash', '')})"
-                        elif v_latest:
-                            primary_pdf, primary_fname, _ = _vc_get_verified_pdf_bytes(
-                                v_entry, rev_rec=v_latest, symbol_library=v_syms, auto_match_keys=custom_symbol_keys
-                            )
-                            primary_lbl = f"Download Latest Official Approved A3 PDF ({v_latest.get('rev', '')} · {v_latest.get('short_hash', '')})"
-                            primary_drive_url = str(v_latest.get("drive_signed_url") or v_latest.get("drive_approved_url") or "").strip()
-
-                        if primary_pdf or secondary_pdf:
-                            dcol1, dcol2 = st.columns([2.2, 1.0], vertical_alignment="center")
-                            if primary_pdf:
-                                dcol1.download_button(
-                                    primary_lbl,
-                                    data=primary_pdf,
-                                    file_name=primary_fname,
-                                    mime="application/pdf",
-                                    type="primary",
-                                    width="stretch",
-                                    key=f"vc_verify_dl_primary_{last_vres.get('dkey', '')}_{vd}",
-                                )
-                            show_v_prev = dcol2.toggle(
-                                "Preview Verified Page",
-                                value=False,
-                                key=f"vc_verify_prev_tog_{last_vres.get('dkey', '')}",
-                            )
-                            if secondary_pdf:
-                                st.download_button(
-                                    secondary_lbl,
-                                    data=secondary_pdf,
-                                    file_name=secondary_fname,
-                                    mime="application/pdf",
-                                    width="stretch",
-                                    key=f"vc_verify_dl_secondary_{last_vres.get('dkey', '')}_{vd}",
-                                )
-                            if primary_drive_url:
-                                st.caption(f"[Open Verified PDF in Google Drive]({primary_drive_url})")
-                            if show_v_prev:
-                                prev_src = primary_pdf or secondary_pdf
-                                if prev_src and HAS_PYPDFIUM2:
-                                    v_z = st.select_slider(
-                                        "Verified Page Zoom",
-                                        options=["100%", "150%", "200%", "250%"],
-                                        value="100%",
-                                        key=f"vc_verify_zoom_{last_vres.get('dkey', '')}",
-                                    )
-                                    vz_pct = int(v_z.rstrip("%"))
-                                    v_scale = 1.4 if vz_pct <= 100 else (2.2 if vz_pct <= 150 else 2.8)
-                                    v_prev_imgs = render_pdf_preview_bytes(prev_src, scale=v_scale)
-                                    for vp_i, vp_img in enumerate(v_prev_imgs):
-                                        _render_zoomable_preview_image(vp_img, zoom_pct=vz_pct, caption=f"Verified Page {vp_i + 1}")
-                                else:
-                                    st.caption("Preview image unavailable — use the Download button above to inspect the PDF.")
-
-            # ===============================================================
-            # SECTION 2: REVISION HISTORY & REGISTERS (COMMON OPEN TOOL — NO LOGIN REQUIRED)
-            # ===============================================================
-            else:
-                with st.container(border=True):
-                    st.markdown(
-                        '<div class="nav-eyebrow">Revision History &amp; Comparison (No Login Required)</div>',
-                        unsafe_allow_html=True,
-                    )
-                    st.caption("Open to all users without signing in. Browse revision history for the active sheet or load any station's published drawings.")
-                    if gas_active:
-                        ls1, ls2 = st.columns([2.2, 1.0], vertical_alignment="bottom")
-                        browse_stn_in = ls1.text_input(
-                            "Load Station Drawings (Optional)",
-                            value=str(live_meta_vc.get("STATION", "")).strip(),
-                            placeholder="e.g., MERAMANDALI",
-                            key="vc_open_browse_stn",
-                        )
-                        if ls2.button("Load Station History", width="stretch", key="vc_btn_open_load_stn"):
-                            if browse_stn_in.strip():
-                                vc_load_registry(force_refresh=True, station=browse_stn_in.strip())
-                                st.toast(f"Loaded drawings for {browse_stn_in.strip().upper()}.", icon="🔄")
-                                st.rerun()
-
-                    reg_drawings_all = vc_registry.get("drawings") or {}
-                    pub_dkeys = [
-                        dk for dk, en in sorted(reg_drawings_all.items())
-                        if isinstance(en, dict) and en.get("revisions")
-                    ]
-                    if cur_stamp["drg_key"] not in pub_dkeys:
-                        pick_pool = [cur_stamp["drg_key"]] + pub_dkeys
-                    else:
-                        pick_pool = [cur_stamp["drg_key"]] + [dk for dk in pub_dkeys if dk != cur_stamp["drg_key"]]
-
-                    def _fmt_dkey_lbl(dk_v: str) -> str:
-                        if dk_v == cur_stamp["drg_key"]:
-                            return f"Active Workbench Sheet — {disp_hdr}"
-                        en_v = reg_drawings_all.get(dk_v) or {}
-                        return _vc_display_sheet_id(
-                            en_v.get("station", ""), en_v.get("location", ""), en_v.get("sheet", ""), en_v.get("drg_no", "")
-                        )
-
-                    picked_hist_dkey = st.selectbox(
-                        "Select Drawing",
-                        options=pick_pool,
-                        index=0,
-                        format_func=_fmt_dkey_lbl,
-                        key="vc_open_hist_dkey_sel",
-                    )
-                    sel_d_entry = reg_drawings_all.get(picked_hist_dkey) or {}
-                    revs_cur = sel_d_entry.get("revisions", [])
-                    if not revs_cur:
-                        st.caption("No published revisions exist yet for the selected drawing.")
-                    else:
-                        hist_rows = [
-                            {
-                                "Rev": r.get("rev", ""),
-                                "Status": r.get("status", ""),
-                                "Drive PDF": "Signed Uploaded" if (r.get("drive_signed_file_id") or r.get("signed_pdf_path")) else "Pending Upload",
-                                "Hash": r.get("short_hash", ""),
-                                "SSE": r.get("checked_by", "") or "—",
-                                "ASTE/DSTE": r.get("verified_by", "") or "—",
-                                "Dy.CSTE/Sr.DSTE": r.get("approved_by", "") or "—",
-                                "Date": r.get("approved_date", "") or str(r.get("approved_at", ""))[:10],
-                                "Particulars": r.get("particulars", ""),
-                            }
-                            for r in reversed(revs_cur)
-                        ]
-                        st.dataframe(pd.DataFrame(hist_rows), hide_index=True, width="stretch", height=min(220, 42 + 35 * len(hist_rows)))
-
-                        rev_names = [r.get("rev", "") for r in reversed(revs_cur)]
-                        ac1, ac2, ac3 = st.columns([1.0, 1.15, 1.35], vertical_alignment="bottom")
-                        picked_hist_rev = ac1.selectbox("Select Revision", options=rev_names, key="vc_hist_pick_sec3")
-                        sel_rec = next((r for r in revs_cur if r.get("rev") == picked_hist_rev), None)
-                        with ac2:
-                            if st.button("Load Snapshot to Workbench", width="stretch", key="vc_btn_load_snap_sec3"):
-                                if sel_rec:
-                                    snap_data, snap_err = vc_load_snapshot(sel_rec.get("snapshot_path", ""), sel_rec.get("snapshot_file_id", ""))
-                                    if snap_data:
-                                        _vc_restore_snapshot_into_workbench(selected_idx, snap_data)
-                                        st.toast(f"Loaded {picked_hist_rev} into Tab 01 workbench.", icon="📂")
-                                        st.rerun()
-                                    else:
-                                        st.error(snap_err)
-                        with ac3:
-                            has_sig = bool(sel_rec and (sel_rec.get("drive_signed_file_id") or sel_rec.get("signed_pdf_path")))
-                            has_app = bool(sel_rec and (sel_rec.get("drive_approved_file_id") or sel_rec.get("approved_pdf_path")))
-                            if sel_rec and (has_sig or has_app):
-                                dl_lbl = f"Signed {picked_hist_rev} PDF" if has_sig else f"Unsigned {picked_hist_rev} PDF"
-                                pdf_ck = _vc_revision_pdf_cache_key(sel_rec, prefer="signed")
-                                cached_pdf = (st.session_state.get("_vc_rev_pdf_cache") or {}).get(pdf_ck)
-                                if cached_pdf:
-                                    st.download_button(
-                                        f"Download {dl_lbl}",
-                                        data=cached_pdf[0],
-                                        file_name=cached_pdf[1],
-                                        mime="application/pdf",
-                                        width="stretch",
-                                        key=f"vc_dl_opdf_{picked_hist_rev}_sec3",
-                                    )
-                                elif lazy_dl_vc:
-                                    _rec_snap = dict(sel_rec)
-                                    _gas_cfg_snap = _gas_config() if gas_active else ("", "", "")
-                                    _http_snap = _get_http_session() if gas_active else False
-                                    _dl_fn = (
-                                        str(sel_rec.get("signed_pdf_name", "") or os.path.basename(str(sel_rec.get("signed_pdf_path", ""))))
-                                        if has_sig
-                                        else str(sel_rec.get("approved_pdf_name", "") or os.path.basename(str(sel_rec.get("approved_pdf_path", ""))))
-                                    ) or f"CTR_{picked_hist_rev}.pdf"
-                                    st.download_button(
-                                        f"Download {dl_lbl}",
-                                        data=lambda _r=_rec_snap, _g=_gas_cfg_snap, _h=_http_snap: _vc_fetch_revision_pdf_direct(_r, prefer="signed", gas_cfg=_g, http_sess=_h),
-                                        file_name=_dl_fn,
-                                        mime="application/pdf",
-                                        width="stretch",
-                                        key=f"vc_dl_opdf_lazy_{picked_hist_rev}_sec3",
-                                    )
-                                elif st.button(f"Fetch {dl_lbl}", width="stretch", key=f"vc_fetch_opdf_{picked_hist_rev}_sec3"):
-                                    p_raw, _, p_err = _vc_fetch_revision_pdf_cached(sel_rec, prefer="signed")
-                                    if p_raw:
-                                        st.rerun()
-                                    else:
-                                        st.warning(p_err or "Archived PDF unavailable.")
-                            else:
-                                st.button("No Archived PDF", disabled=True, width="stretch", key="vc_no_pdf_sec3")
-
-                        if sel_rec and sel_rec.get("drive_signed_url"):
-                            st.caption(f"[Open Signed {picked_hist_rev} PDF in Google Drive]({sel_rec['drive_signed_url']})")
-                        elif sel_rec and sel_rec.get("drive_approved_url"):
-                            st.caption(f"[Open Unsigned {picked_hist_rev} PDF in Google Drive]({sel_rec['drive_approved_url']})")
-
-                        if len(revs_cur) >= 2:
-                            st.markdown('<div style="border-top:1px solid #E2E8F0;margin:8px 0 6px 0;"></div>', unsafe_allow_html=True)
-                            if st.toggle("Compare Two Revisions", value=False, key="vc_diff_toggle_sec3"):
-                                dc1, dc2 = st.columns(2)
-                                rev_old = dc1.selectbox("Older Revision", options=rev_names, index=min(1, len(rev_names) - 1), key="vc_diff_old_sec3")
-                                rev_new = dc2.selectbox("Newer Revision", options=rev_names, index=0, key="vc_diff_new_sec3")
-                                if rev_old == rev_new:
-                                    st.info("Select two different revisions to compare.")
-                                else:
-                                    r_o = next((r for r in revs_cur if r.get("rev") == rev_old), None)
-                                    r_n = next((r for r in revs_cur if r.get("rev") == rev_new), None)
-                                    s_o, e1 = vc_load_snapshot(r_o.get("snapshot_path", ""), r_o.get("snapshot_file_id", "")) if r_o else (None, "Missing")
-                                    s_n, e2 = vc_load_snapshot(r_n.get("snapshot_path", ""), r_n.get("snapshot_file_id", "")) if r_n else (None, "Missing")
-                                    if s_o and s_n:
-                                        diff_df = vc_compute_snapshot_diff(s_o, s_n)
-                                        if diff_df.empty:
-                                            st.info(f"No differences found between **{rev_old}** and **{rev_new}**.")
-                                        else:
-                                            cat_counts = diff_df["Category"].value_counts().to_dict()
-                                            summary_bits = [f"**{len(diff_df)}** total change(s)"] + [
-                                                f"{cat}: {cnt}" for cat, cnt in cat_counts.items()
-                                            ]
-                                            st.caption(" · ".join(summary_bits))
-                                            st.dataframe(diff_df, hide_index=True, width="stretch", height=240)
-                                    else:
-                                        st.warning(e1 or e2)
-
-                with st.container(border=True):
-                    st.markdown('<div class="nav-eyebrow">Central Registers, Google Drive &amp; Export</div>', unsafe_allow_html=True)
-                    rg1, rg2 = st.columns([1.8, 1.1], vertical_alignment="center")
-                    with rg1:
+                # Compact collapsed admin tools strictly for signed-in officers (kept out of Verify & Download)
+                if auth_user:
+                    with st.expander("Admin Registers & Master Export", expanded=False):
                         if gas_active:
                             cur_stn_slug = _vc_safe_slug(live_meta_vc.get("STATION", "")).upper()
                             stn_link_info = (st.session_state.get("_vc_station_sheet_links") or {}).get(cur_stn_slug) or {}
@@ -13333,19 +13157,12 @@ def main():
                             links_md = []
                             if stn_link_info.get("sheet_url"):
                                 links_md.append(f"[{cur_stn_slug}_CTR_Register]({stn_link_info['sheet_url']})")
-                            if stn_link_info.get("folder_url"):
-                                links_md.append(f"[{cur_stn_slug} Drive Folder]({stn_link_info['folder_url']})")
                             if dash_url_now:
                                 links_md.append(f"[Division Dashboard]({dash_url_now})")
-                            if auth_user and users_dir_url_now:
+                            if users_dir_url_now:
                                 links_md.append(f"[Users Directory (Admin)]({users_dir_url_now})")
                             if links_md:
                                 st.markdown(" · ".join(links_md))
-                            else:
-                                st.caption("Click **↻** in the header bar once to load live Google Drive links.")
-                        else:
-                            st.caption("Local / GitHub registry mode active. Configure Google Apps Script secrets for live Google Sheets & Drive links.")
-                    with rg2:
                         _stn_links_snap = {
                             k: dict(v) for k, v in (st.session_state.get("_vc_station_sheet_links") or {}).items()
                         }
@@ -13386,6 +13203,242 @@ def main():
                             width="stretch",
                             key="vc_dl_master_reg",
                         )
+
+            # ===============================================================
+            # SECTION 1: VERIFY & DOWNLOAD (OPEN · NO LOGIN · IN-APP ONLY)
+            # ===============================================================
+            else:
+                def _get_in_app_pdf_cached(
+                    d_entry_arg: Dict,
+                    rev_arg: Optional[Dict] = None,
+                    pw_arg: Optional[Dict] = None,
+                ) -> Tuple[Optional[bytes], str, str]:
+                    dk_c = _vc_drawing_key(
+                        d_entry_arg.get("station", ""),
+                        d_entry_arg.get("location", ""),
+                        d_entry_arg.get("sheet", ""),
+                    )
+                    if rev_arg:
+                        sig_c = f"rev|{dk_c}|{rev_arg.get('rev', '')}|{rev_arg.get('short_hash', '')}|{rev_arg.get('drive_signed_file_id', '')}|{rev_arg.get('signed_pdf_path', '')}"
+                    elif pw_arg:
+                        sig_c = f"pw|{dk_c}|{pw_arg.get('target_rev', '')}|{pw_arg.get('draft_short_hash', '')}"
+                    else:
+                        return None, "", ""
+                    memo = st.session_state.setdefault("_vc_verified_pdf_memo", {})
+                    if sig_c in memo:
+                        return memo[sig_c]
+                    v_syms_local = prepare_symbols_for_render(
+                        all_symbols, st.session_state.get("symbol_ink_mode", "dark_crisp")
+                    )
+                    res_t = _vc_get_verified_pdf_bytes(
+                        d_entry_arg,
+                        rev_rec=rev_arg,
+                        pending_wf=pw_arg,
+                        symbol_library=v_syms_local,
+                        auto_match_keys=custom_symbol_keys,
+                    )
+                    if res_t[0]:
+                        if len(memo) >= 8:
+                            memo.pop(next(iter(memo)))
+                        memo[sig_c] = res_t
+                    return res_t
+
+                with st.container(border=True):
+                    st.markdown('<div class="nav-eyebrow">Verify Drawing, Version History &amp; Download</div>', unsafe_allow_html=True)
+                    st.caption(
+                        "Search using either the **8-character Hash Code** or **Station, Location / CTR & Sheet No.** "
+                        "Check version history and download PDFs directly here."
+                    )
+
+                    search_mode = st.radio(
+                        "Search Method",
+                        options=["Hash Code", "Station, Location / CTR & Sheet No."],
+                        horizontal=True,
+                        key="vc_verify_search_mode",
+                    )
+
+                    if search_mode == "Hash Code":
+                        hc1, hc2 = st.columns([3.0, 1.0], vertical_alignment="bottom")
+                        v_hash_in = hc1.text_input(
+                            "8-Character Hash Code (or REV-HASH)",
+                            placeholder="e.g., 78F26515 or R00-78F26515",
+                            key="vc_verify_code_input",
+                        )
+                        if hc2.button("Verify & Search", type="primary", width="stretch", key="vc_btn_verify_hash"):
+                            parsed_q = vc_parse_verify_string(v_hash_in)
+                            use_hash = parsed_q["HASH"]
+                            if not use_hash:
+                                st.warning("Please enter an 8-character hash code (e.g., 78F26515).")
+                            else:
+                                st.session_state["_vc_last_verify_result"] = vc_verify_lookup(
+                                    drg_no=parsed_q["DRG"],
+                                    sheet_no=parsed_q["SH"],
+                                    short_hash=use_hash,
+                                    rev_hint=parsed_q["REV"],
+                                    registry=vc_registry,
+                                    station=parsed_q["STN"],
+                                    location=parsed_q["LOC"],
+                                    dkey_hint=parsed_q["ID"],
+                                )
+                    else:
+                        sc1, sc2, sc3, sc4 = st.columns([1.3, 1.45, 0.7, 1.0], vertical_alignment="bottom")
+                        s_stn = sc1.text_input(
+                            "Station Name",
+                            value=cur_stamp.get("station", ""),
+                            placeholder="e.g., MERAMANDALI",
+                            key="vc_v_stn",
+                        )
+                        s_loc = sc2.text_input(
+                            "Location / CTR Name",
+                            value=cur_stamp.get("location", ""),
+                            placeholder="e.g., RELAY ROOM CTR-3",
+                            key="vc_v_loc",
+                        )
+                        s_sh = sc3.text_input(
+                            "Sheet No.",
+                            value=cur_stamp.get("sheet", ""),
+                            placeholder="e.g., 005",
+                            key="vc_v_sh",
+                        )
+                        if sc4.button("Search Drawing", type="primary", width="stretch", key="vc_btn_search_sls"):
+                            if not (s_stn.strip() and s_loc.strip() and s_sh.strip()):
+                                st.warning("Please enter Station Name, Location / CTR Name, and Sheet No.")
+                            else:
+                                st.session_state["_vc_last_verify_result"] = vc_verify_lookup(
+                                    station=s_stn.strip(),
+                                    location=s_loc.strip(),
+                                    sheet_no=s_sh.strip(),
+                                    short_hash="",
+                                    registry=vc_registry,
+                                )
+
+                # ---- RESULT: STATUS + IN-APP DOWNLOAD/PREVIEW + INLINE VERSION HISTORY ----
+                last_vres = st.session_state.get("_vc_last_verify_result")
+                if last_vres:
+                    vd = last_vres["verdict"]
+                    v_entry = last_vres.get("entry") or {}
+                    v_latest = last_vres.get("latest_rev")
+                    v_pw = v_entry.get("pending_workflow") if isinstance(v_entry.get("pending_workflow"), dict) else None
+                    v_revs = list(v_entry.get("revisions") or [])
+
+                    with st.container(border=True):
+                        if vd in ("VALID_LATEST", "LATEST_FOUND"):
+                            st.success(f"**✅ {last_vres['title']}**  \n{last_vres['detail']}")
+                        elif vd == "SUPERSEDED":
+                            st.error(f"**⛔ {last_vres['title']}**  \n{last_vres['detail']}")
+                        else:
+                            st.warning(f"**⚠️ {last_vres['title']}**  \n{last_vres['detail']}")
+
+                        cur_pdf, cur_fname, cur_lbl, cur_is_primary = None, "", "", True
+                        if v_latest:
+                            cur_pdf, cur_fname, _ = _get_in_app_pdf_cached(v_entry, rev_arg=v_latest)
+                            cur_lbl = f"Download Current Approved PDF ({v_latest.get('rev', '')} · {v_latest.get('short_hash', '')})"
+                        elif vd == "PENDING_WORKFLOW" and v_pw:
+                            cur_pdf, cur_fname, _ = _get_in_app_pdf_cached(v_entry, pw_arg=v_pw)
+                            cur_lbl = f"Download In-Progress PDF — Not Approved ({v_pw.get('target_rev', '')} · {v_pw.get('draft_short_hash', '')})"
+                            cur_is_primary = False
+
+                        if cur_pdf:
+                            dcol1, dcol2 = st.columns([2.3, 1.0], vertical_alignment="center")
+                            dcol1.download_button(
+                                cur_lbl,
+                                data=cur_pdf,
+                                file_name=cur_fname,
+                                mime="application/pdf",
+                                type=("primary" if cur_is_primary else "secondary"),
+                                width="stretch",
+                                key=f"vc_verify_dl_cur_{last_vres.get('dkey', '')}_{vd}",
+                            )
+                            show_v_prev = dcol2.toggle(
+                                "Preview Drawing",
+                                value=False,
+                                key=f"vc_verify_prev_tog_{last_vres.get('dkey', '')}",
+                            )
+                            if show_v_prev:
+                                if HAS_PYPDFIUM2:
+                                    v_z = st.select_slider(
+                                        "Preview Zoom",
+                                        options=["100%", "150%", "200%", "250%"],
+                                        value="100%",
+                                        key=f"vc_verify_zoom_{last_vres.get('dkey', '')}",
+                                    )
+                                    vz_pct = int(v_z.rstrip("%"))
+                                    v_scale = 1.4 if vz_pct <= 100 else (2.2 if vz_pct <= 150 else 2.8)
+                                    v_prev_imgs = _get_cached_artifact(
+                                        "verify_prev_imgs",
+                                        f"{last_vres.get('dkey', '')}|{v_latest.get('rev', '') if v_latest else 'PW'}|{vz_pct}",
+                                        lambda: render_pdf_preview_bytes(cur_pdf, scale=v_scale),
+                                    )
+                                    for vp_i, vp_img in enumerate(v_prev_imgs):
+                                        _render_zoomable_preview_image(vp_img, zoom_pct=vz_pct, caption=f"Page {vp_i + 1}")
+                                else:
+                                    st.caption("Preview unavailable — use the Download button above.")
+
+                    # ---- INLINE VERSION HISTORY & DIRECT IN-APP DOWNLOAD (NO DRIVE LINKS) ----
+                    if v_revs:
+                        with st.container(border=True):
+                            v_disp = _vc_display_sheet_id(
+                                v_entry.get("station", ""),
+                                v_entry.get("location", ""),
+                                v_entry.get("sheet", ""),
+                                v_entry.get("drg_no", ""),
+                            )
+                            st.markdown(
+                                f'<div class="nav-eyebrow">Version History — {v_disp}</div>',
+                                unsafe_allow_html=True,
+                            )
+                            hist_rows = [
+                                {
+                                    "Rev": r.get("rev", ""),
+                                    "Status": r.get("status", ""),
+                                    "Hash": r.get("short_hash", ""),
+                                    "PDF": (
+                                        "Signed" if (r.get("drive_signed_file_id") or r.get("signed_pdf_path"))
+                                        else ("Approved" if (r.get("drive_approved_file_id") or r.get("approved_pdf_path")) else "Snapshot")
+                                    ),
+                                    "SSE": r.get("checked_by", "") or "—",
+                                    "ASTE/DSTE": r.get("verified_by", "") or "—",
+                                    "Dy.CSTE/Sr.DSTE": r.get("approved_by", "") or "—",
+                                    "Date": r.get("approved_date", "") or str(r.get("approved_at", ""))[:10],
+                                    "Particulars": r.get("particulars", ""),
+                                }
+                                for r in reversed(v_revs)
+                            ]
+                            st.dataframe(
+                                pd.DataFrame(hist_rows),
+                                hide_index=True,
+                                width="stretch",
+                                height=min(240, 42 + 35 * len(hist_rows)),
+                            )
+
+                            rev_names = [r.get("rev", "") for r in reversed(v_revs)]
+                            hc_sel, hc_dl = st.columns([1.2, 2.2], vertical_alignment="bottom")
+                            picked_rev = hc_sel.selectbox(
+                                "Select Revision",
+                                options=rev_names,
+                                index=0,
+                                key=f"vc_vhist_pick_{last_vres.get('dkey', '')}",
+                            )
+                            sel_rec = next((r for r in v_revs if r.get("rev") == picked_rev), None)
+                            if sel_rec:
+                                sel_pdf, sel_fname, sel_src = _get_in_app_pdf_cached(v_entry, rev_arg=sel_rec)
+                                with hc_dl:
+                                    if sel_pdf:
+                                        st.download_button(
+                                            f"Download {picked_rev} PDF ({sel_rec.get('short_hash', '')} · {sel_rec.get('status', '')})",
+                                            data=sel_pdf,
+                                            file_name=sel_fname,
+                                            mime="application/pdf",
+                                            width="stretch",
+                                            key=f"vc_vhist_dl_{last_vres.get('dkey', '')}_{picked_rev}",
+                                        )
+                                    else:
+                                        st.button(
+                                            sel_src or "PDF Unavailable",
+                                            disabled=True,
+                                            width="stretch",
+                                            key=f"vc_vhist_na_{last_vres.get('dkey', '')}_{picked_rev}",
+                                        )
 
     # =======================================================================
     # 3. LIVE-SYNCED TOP COMMAND STRIP EXPORTS (Always Up-to-Date)
