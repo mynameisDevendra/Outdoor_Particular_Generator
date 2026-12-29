@@ -3516,10 +3516,10 @@ def vc_sign_in_user(role: str, designation: str, entered_pin: str) -> Tuple[bool
         "pin": str(entered_pin or "").strip(),
     }
     st.session_state["_vc_look_after_mode"] = False
-    st.session_state["_vc_inbox_expanded"] = True
-    st.session_state["_vc_show_action_workspace"] = False
+    st.session_state["_vc_inbox_expanded"] = (role_u != "SSE")
+    st.session_state["_vc_show_action_workspace"] = (role_u == "SSE")
     st.session_state["_vc_active_tool_drawer"] = ""
-    st.session_state["vc_section_nav"] = "3 · Approve & Sign Desk (Officer Login)"
+    st.session_state["vc_section_nav"] = "3 · Approve & Sign Desk"
     return True, f"Signed in as **{final_desig}** ({vc_format_role_label(role_u)})."
 
 
@@ -10960,7 +10960,7 @@ def main():
                 elif st.session_state["workspace_view"] == "02 · Title Block & Revisions":
                     st.session_state["base_alterations"] = normalize_alterations_df(st.session_state["alterations"])
                 st.session_state["_nav_target_view"] = "04 · Version Control & Verify"
-                st.session_state["_vc_section_jump"] = "3 · Approve & Sign Desk (Officer Login)"
+                st.session_state["_vc_section_jump"] = "3 · Approve & Sign Desk"
                 st.session_state["_vc_inbox_expanded"] = True
                 st.rerun()
 
@@ -12245,7 +12245,7 @@ def main():
             VC_SECTIONS = [
                 "1 · Verify Drawing (Open · No Login)",
                 "2 · Revision History & Registers (Open · No Login)",
-                "3 · Approve & Sign Desk (Officer Login)",
+                "3 · Approve & Sign Desk",
             ]
             if st.session_state.get("vc_section_nav") not in VC_SECTIONS:
                 st.session_state["vc_section_nav"] = VC_SECTIONS[2] if auth_user else VC_SECTIONS[0]
@@ -12320,16 +12320,8 @@ def main():
                     else:
                         inbox_title = f"Step 1 · Pending Desk — {desk_scope_lbl} ({desk_wf_cnt} Returned to You)"
 
-                    inbox_exp = bool(st.session_state.get("_vc_inbox_expanded", True))
+                    inbox_exp = (desk_total > 0) if my_role == "SSE" else bool(st.session_state.get("_vc_inbox_expanded", True))
                     with st.expander(inbox_title, expanded=inbox_exp):
-                        if my_role == "SSE":
-                            sq1, sq2 = st.columns([2.6, 1.3], vertical_alignment="center")
-                            sq1.caption(f"Current Workbench Sheet: **{disp_hdr}** (`{vc_format_stage_label(cur_stamp['status'])}`)")
-                            if sq2.button("Open Workbench Sheet to Forward →", type="primary", width="stretch", key="vc_btn_sse_open_active"):
-                                st.session_state["_vc_show_action_workspace"] = True
-                                st.session_state["_vc_inbox_expanded"] = False
-                                st.rerun()
-                            st.markdown('<div style="border-top:1px solid #E2E8F0;margin:6px 0 8px 0;"></div>', unsafe_allow_html=True)
 
                         inbox_pool_for_stns = (
                             (div_pending_wf + div_pending_sigs)
@@ -12372,7 +12364,7 @@ def main():
                                 if tray_mode == "Sent / Tracking":
                                     st.caption("No drawings forwarded by you are currently in transit.")
                                 elif my_role == "SSE":
-                                    st.caption("No returned drawings. Click **Open Workbench Sheet to Forward →** above when ready.")
+                                    st.caption("No returned drawings. Use **Step 2 · Action Workspace** below to lock and forward the active sheet.")
                                 else:
                                     st.caption("All clear — no drawings are currently pending with you.")
                                 return
@@ -12468,27 +12460,28 @@ def main():
                         else:
                             _render_compact_wf_list(shown_wf)
 
-                    # ---- STEP 2: FOCUSED ACTION WORKSPACE (Shown ONLY when a drawing is opened) ----
-                    show_action = bool(st.session_state.get("_vc_show_action_workspace", False))
-                    if not show_action and my_role == "SSE" and desk_total == 0:
-                        show_action = True
+                    # ---- STEP 2: FOCUSED ACTION WORKSPACE (Always ready for SSE; on-click for ASTE/Approver) ----
+                    show_action = True if my_role == "SSE" else bool(st.session_state.get("_vc_show_action_workspace", False))
 
                     if show_action:
                         with st.container(border=True):
-                            ah1, ah2 = st.columns([4.0, 0.7], vertical_alignment="center")
                             st_lbl_now = vc_format_stage_label(cur_stamp["status"])
-                            ah1.markdown(
+                            hdr_badge_html = (
                                 f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;">'
                                 f'<span style="font-size:0.86rem;font-weight:700;color:#0F3D4C;">Step 2 · Action Workspace — {disp_hdr}</span>'
                                 f'<span style="background:#F1F5F9;color:#334E68;border:1px solid #CBD5E1;'
                                 f'padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:600;">'
-                                f'{cur_stamp["rev"]} · {st_lbl_now}</span></div>',
-                                unsafe_allow_html=True,
+                                f'{cur_stamp["rev"]} · {st_lbl_now}</span></div>'
                             )
-                            if ah2.button("✕ Close", width="stretch", key="vc_btn_close_action_ws"):
-                                st.session_state["_vc_show_action_workspace"] = False
-                                st.session_state["_vc_inbox_expanded"] = True
-                                st.rerun()
+                            if my_role == "SSE":
+                                st.markdown(hdr_badge_html, unsafe_allow_html=True)
+                            else:
+                                ah1, ah2 = st.columns([4.0, 0.7], vertical_alignment="center")
+                                ah1.markdown(hdr_badge_html, unsafe_allow_html=True)
+                                if ah2.button("✕ Close", width="stretch", key="vc_btn_close_action_ws"):
+                                    st.session_state["_vc_show_action_workspace"] = False
+                                    st.session_state["_vc_inbox_expanded"] = True
+                                    st.rerun()
 
                             # Only 2 non-duplicate inline inspection toggles (Revision History lives cleanly in Section 3!)
                             dt1, dt2 = st.columns(2)
