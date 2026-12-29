@@ -3087,6 +3087,7 @@ def vc_attach_workflow_pdf(
     signer_name: str,
     pdf_bytes: bytes,
     orig_filename: str = "",
+    manual_confirm_hash: str = "",
 ) -> Tuple[bool, str, Optional[Dict]]:
     """Attach a USB-DSC or manually signed PDF to an active pending workflow (e.g., SSE right after downloading)."""
     role_u = vc_normalize_role(role)
@@ -3113,6 +3114,20 @@ def vc_attach_workflow_pdf(
     if not d_entry or not pw:
         return False, f"No active pending submission found for `{dkey}`.", None
 
+    ok_pdf_chk, msg_pdf_chk, pdf_chk_info = vc_validate_uploaded_pdf(
+        pdf_bytes=pdf_bytes,
+        expected_dkey=dkey,
+        expected_hashes=[pw.get("draft_short_hash", "")],
+        expected_rev=str(pw.get("target_rev", "")),
+        expected_station=d_entry.get("station", stn_clean),
+        expected_location=d_entry.get("location", loc_clean),
+        expected_sheet=d_entry.get("sheet", sh_clean),
+        manual_confirm_hash=manual_confirm_hash,
+        filename=orig_filename,
+    )
+    if not ok_pdf_chk:
+        return False, msg_pdf_chk, None
+
     meta_stub = {"STATION": stn_clean, "LOCATION": loc_clean, "SHEET": sh_clean}
     w_rel, w_fid, w_fname, w_err = vc_save_workflow_pdf(
         meta_stub, dkey, str(pw.get("target_rev", "R00")), role_u, pdf_bytes, orig_filename=orig_filename
@@ -3128,6 +3143,7 @@ def vc_attach_workflow_pdf(
     pw["workflow_pdf_by"] = by_clean
     pw["workflow_pdf_at"] = ts_str
     pw["workflow_pdf_stage"] = role_u
+    pw["workflow_pdf_file_sha8"] = pdf_chk_info.get("file_sha8", "")
     pw.setdefault("audit_trail", []).append({
         "stage": f"{role_u}_PDF_UPLOADED",
         "role": role_u,
@@ -4975,6 +4991,7 @@ def vc_aste_verify_and_forward(
     aste_sig_b64: Optional[str] = None,
     workflow_pdf_bytes: Optional[bytes] = None,
     workflow_pdf_name: str = "",
+    manual_confirm_hash: str = "",
 ) -> Tuple[bool, str, Optional[Dict]]:
     """Level 2 (ASTE/DSTE): Check & sign hard copy and forward to Dy.CSTE/Sr.DSTE for approval."""
     aste_cand = str(aste_name or "").strip() or "ASTE/DSTE"
@@ -4998,6 +5015,21 @@ def vc_aste_verify_and_forward(
         return False, f"No pending SSE submission found for `{dkey}`.", None
     if str(pw.get("stage", "")).upper() != "PENDING_ASTE":
         return False, f"Cannot check at ASTE/DSTE stage — current stage is `{vc_format_stage_label(pw.get('stage', ''))}`.", None
+
+    if workflow_pdf_bytes:
+        ok_pdf_chk, msg_pdf_chk, _ = vc_validate_uploaded_pdf(
+            pdf_bytes=workflow_pdf_bytes,
+            expected_dkey=dkey,
+            expected_hashes=[pw.get("draft_short_hash", "")],
+            expected_rev=str(pw.get("target_rev", "")),
+            expected_station=d_entry.get("station", stn_clean),
+            expected_location=d_entry.get("location", loc_clean),
+            expected_sheet=d_entry.get("sheet", sh_clean),
+            manual_confirm_hash=manual_confirm_hash,
+            filename=workflow_pdf_name,
+        )
+        if not ok_pdf_chk:
+            return False, msg_pdf_chk, None
 
     now_dt = datetime.datetime.now()
     ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -5166,6 +5198,8 @@ def vc_officer_approve_pending(
     auto_match_keys: Optional[List[str]] = None,
     officer_sig_b64: Optional[str] = None,
     use_in_app_esign: bool = False,
+    signed_pdf_filename: str = "",
+    manual_confirm_hash: str = "",
 ) -> Tuple[bool, str, Optional[Dict], Optional[Dict]]:
     """Level 3 (Approving Officer): Final approval & publication directly from the locked SSE+ASTE snapshot."""
     off_cand = str(officer_name or "").strip()
@@ -5190,6 +5224,21 @@ def vc_officer_approve_pending(
         return False, f"No pending submission found for `{dkey}`.", None, None
     if str(pw.get("stage", "")).upper() != "PENDING_APPROVAL":
         return False, f"Final approval requires SSE and ASTE/DSTE checking first (current stage: `{vc_format_stage_label(pw.get('stage', ''))}`).", None, None
+
+    if signed_pdf_bytes:
+        ok_pdf_chk, msg_pdf_chk, _ = vc_validate_uploaded_pdf(
+            pdf_bytes=signed_pdf_bytes,
+            expected_dkey=dkey,
+            expected_hashes=[pw.get("draft_short_hash", "")],
+            expected_rev=str(pw.get("target_rev", "")),
+            expected_station=d_entry.get("station", stn_clean),
+            expected_location=d_entry.get("location", loc_clean),
+            expected_sheet=d_entry.get("sheet", sh_clean),
+            manual_confirm_hash=manual_confirm_hash,
+            filename=signed_pdf_filename,
+        )
+        if not ok_pdf_chk:
+            return False, msg_pdf_chk, None, None
 
     snap_data, snap_err = vc_load_snapshot(pw.get("snapshot_path", ""), pw.get("snapshot_file_id", ""))
     if not snap_data:
@@ -5325,6 +5374,8 @@ def vc_attach_signed_pdf(
     station: str = "",
     location: str = "",
     officer_name: str = "",
+    signed_pdf_filename: str = "",
+    manual_confirm_hash: str = "",
 ) -> Tuple[bool, str]:
     """Attach a DSC-signed or wet-signed scanned PDF to an already-approved revision without changing its REV/hash."""
     off_cand = str(officer_name or (meta or {}).get("APPROVED_BY", "")).strip()
@@ -5372,6 +5423,23 @@ def vc_attach_signed_pdf(
             f"Only the latest approved revision (**{latest_approved.get('rev')}**) can be signed; `{rev_code}` is superseded.",
         )
     target_rev = latest_approved
+
+    ok_pdf_chk, msg_pdf_chk, _ = vc_validate_uploaded_pdf(
+        pdf_bytes=signed_pdf_bytes,
+        expected_dkey=dkey,
+        expected_hashes=[
+            target_rev.get("short_hash", ""),
+            target_rev.get("signing_short_hash", ""),
+        ],
+        expected_rev=str(target_rev.get("rev", "")),
+        expected_station=d_entry.get("station", stn_name),
+        expected_location=d_entry.get("location", loc_name),
+        expected_sheet=d_entry.get("sheet", sheet_no),
+        manual_confirm_hash=manual_confirm_hash,
+        filename=signed_pdf_filename,
+    )
+    if not ok_pdf_chk:
+        return False, msg_pdf_chk
 
     folder_meta = dict(meta or {})
     folder_meta.setdefault("RAILWAY", d_entry.get("railway", "E.Co.R."))
@@ -5928,10 +5996,12 @@ def vc_parse_verify_string(raw_text: str) -> Dict[str, str]:
 
 
 def vc_extract_pdf_verify_tag(pdf_bytes: bytes) -> Optional[Dict[str, str]]:
-    """Extract embedded CTR_VERIFY metadata tag from an exported CTR Studio PDF."""
+    """Extract embedded CTR_VERIFY metadata tag or printed VERSION/HASH block from a CTR Studio PDF."""
     if not pdf_bytes:
         return None
+    file_sha8 = hashlib.sha256(pdf_bytes).hexdigest().upper()[:8]
     candidates: List[str] = []
+    page_text = ""
     if HAS_PYPDF:
         try:
             reader = _pypdf.PdfReader(io.BytesIO(pdf_bytes))
@@ -5940,6 +6010,11 @@ def vc_extract_pdf_verify_tag(pdf_bytes: bytes) -> Optional[Dict[str, str]]:
                 v = md.get(k)
                 if v:
                     candidates.append(str(v))
+            if reader.pages:
+                try:
+                    page_text = reader.pages[0].extract_text() or ""
+                except Exception:
+                    page_text = ""
         except Exception:
             pass
     try:
@@ -5953,8 +6028,186 @@ def vc_extract_pdf_verify_tag(pdf_bytes: bytes) -> Optional[Dict[str, str]]:
         if "CTR_VERIFY|" in c_str:
             parsed = vc_parse_verify_string(c_str)
             if parsed.get("HASH") or parsed.get("ID") or parsed.get("DRG"):
+                parsed["FILE_SHA8"] = file_sha8
+                parsed["SOURCE"] = "metadata"
                 return parsed
+
+    # Fallback: parse printed VERSION / HASH box from page 1 vector text (survives metadata-stripping PDF printers)
+    if page_text:
+        m_vh = re.search(r"\b(R\d{1,3}|DRAFT)\s*\|\s*([0-9A-Fa-f]{8})\b", page_text, re.IGNORECASE)
+        if m_vh:
+            out = {
+                "ID": "",
+                "STN": "",
+                "LOC": "",
+                "DRG": "",
+                "SH": "",
+                "REV": m_vh.group(1).upper(),
+                "HASH": m_vh.group(2).upper(),
+                "FILE_SHA8": file_sha8,
+                "SOURCE": "page_text",
+            }
+            m_sh = re.search(r"SH\s*NO\s*[:\-]\s*([A-Za-z0-9_\-]+)", page_text, re.IGNORECASE)
+            if m_sh:
+                out["SH"] = m_sh.group(1).strip()
+            return out
+
     return None
+
+
+def vc_validate_uploaded_pdf(
+    pdf_bytes: bytes,
+    expected_dkey: str,
+    expected_hashes: List[str],
+    expected_rev: str = "",
+    expected_station: str = "",
+    expected_location: str = "",
+    expected_sheet: str = "",
+    manual_confirm_hash: str = "",
+    filename: str = "",
+) -> Tuple[bool, str, Dict]:
+    """Validate that an uploaded signed PDF actually matches the target drawing & locked hash.
+
+    Prevents an arbitrary or wrong drawing PDF from inheriting the hash of the drawing currently
+    loaded in the workbench.
+    """
+    if not pdf_bytes:
+        return False, "Uploaded PDF file is empty.", {"status": "EMPTY"}
+
+    file_sha8 = hashlib.sha256(pdf_bytes).hexdigest().upper()[:8]
+    clean_expected = {
+        str(h or "").strip().upper()[:8]
+        for h in (expected_hashes or [])
+        if str(h or "").strip()
+    }
+    primary_exp_hash = next((str(h).strip().upper()[:8] for h in (expected_hashes or []) if str(h or "").strip()), "")
+    exp_disp = _vc_display_sheet_id(expected_station, expected_location, expected_sheet)
+    exp_rev_u = str(expected_rev or "").strip().upper()
+    exp_dk_u = str(expected_dkey or "").strip().upper()
+
+    tag = vc_extract_pdf_verify_tag(pdf_bytes)
+    if tag:
+        pdf_hash = str(tag.get("HASH", "") or "").strip().upper()[:8]
+        pdf_rev = str(tag.get("REV", "") or "").strip().upper()
+        pdf_id = str(tag.get("ID", "") or "").strip().upper()
+        pdf_stn = str(tag.get("STN", "") or "").strip()
+        pdf_loc = str(tag.get("LOC", "") or "").strip()
+        pdf_sh = str(tag.get("SH", "") or "").strip()
+        pdf_disp = (
+            _vc_display_sheet_id(pdf_stn, pdf_loc, pdf_sh, tag.get("DRG", ""))
+            if (pdf_stn or pdf_loc or pdf_sh)
+            else (pdf_id or filename or "Uploaded PDF")
+        )
+        info = {
+            "status": "VERIFIED",
+            "tag": tag,
+            "pdf_hash": pdf_hash,
+            "pdf_rev": pdf_rev,
+            "pdf_dkey": pdf_id,
+            "pdf_station": pdf_stn,
+            "pdf_location": pdf_loc,
+            "pdf_sheet": pdf_sh,
+            "pdf_disp": pdf_disp,
+            "file_sha8": file_sha8,
+            "source": tag.get("SOURCE", "metadata"),
+        }
+
+        # 1. Block unapproved DRAFT PDFs when a locked/approved revision is expected
+        if pdf_rev == "DRAFT" and exp_rev_u and exp_rev_u != "DRAFT":
+            info["status"] = "DRAFT_PDF"
+            return (
+                False,
+                f"Uploaded PDF (`{filename or 'file.pdf'}`) is an unapproved **DRAFT** copy (`{pdf_hash or '—'}`), "
+                f"not the locked signing copy **{exp_rev_u}** (`{primary_exp_hash}`). "
+                "Please download the signing PDF from Step A above, sign it, and upload that file.",
+                info,
+            )
+
+        # 2. Check drawing identity mismatch (different station / location / sheet)
+        dkey_mismatch = False
+        if pdf_id and exp_dk_u and pdf_id != exp_dk_u:
+            # Allow unpadded vs zero-padded sheet equality (e.g. SH5 vs SH005)
+            same_stn = _vc_safe_slug(pdf_stn).upper() == _vc_safe_slug(expected_station).upper() if (pdf_stn and expected_station) else False
+            same_loc = _vc_safe_slug(pdf_loc).upper() == _vc_safe_slug(expected_location).upper() if (pdf_loc and expected_location) else False
+            same_sh = _vc_norm_sheet_token(pdf_sh) == _vc_norm_sheet_token(expected_sheet) if (pdf_sh and expected_sheet) else False
+            if not (same_stn and same_loc and same_sh):
+                dkey_mismatch = True
+        elif not pdf_id and pdf_sh and expected_sheet:
+            if _vc_norm_sheet_token(pdf_sh) != _vc_norm_sheet_token(expected_sheet):
+                dkey_mismatch = True
+
+        if dkey_mismatch:
+            info["status"] = "MISMATCH_DRAWING"
+            return (
+                False,
+                f"**Wrong drawing uploaded!** `{filename or 'This PDF'}` belongs to **{pdf_disp}** "
+                f"(`{pdf_rev or '—'}` · Hash `{pdf_hash or '—'}`), NOT the active drawing **{exp_disp}** "
+                f"(expected `{exp_rev_u or '—'}` · Hash `{primary_exp_hash or '—'}`). "
+                "Open the matching drawing first or upload the correct signed PDF.",
+                info,
+            )
+
+        # 3. Check 8-char content hash mismatch
+        if clean_expected and pdf_hash and pdf_hash not in clean_expected:
+            info["status"] = "MISMATCH_HASH"
+            return (
+                False,
+                f"**Hash mismatch!** `{filename or 'Uploaded PDF'}` carries Hash **`{pdf_hash}`** (`{pdf_rev or '—'}`), "
+                f"which does NOT match **{exp_disp}** (expected Hash **`{primary_exp_hash}`**). "
+                "The drawing was modified or this PDF is from a different revision — upload blocked.",
+                info,
+            )
+
+        return (
+            True,
+            f"Verified PDF matches **{exp_disp}** (`{pdf_rev or exp_rev_u}` · Hash `{pdf_hash or primary_exp_hash}`).",
+            info,
+        )
+
+    # No CTR Studio metadata or vector hash text detected (scanned image PDF or external non-CTR drawing)
+    conf_clean = str(manual_confirm_hash or "").strip().upper()
+    if conf_clean:
+        parsed_c = vc_parse_verify_string(conf_clean)
+        conf_hash = parsed_c.get("HASH") or conf_clean[:8]
+    else:
+        conf_hash = ""
+
+    info_scan = {
+        "status": "NO_TAG_NEED_CONFIRM",
+        "tag": None,
+        "pdf_hash": "",
+        "pdf_rev": "",
+        "pdf_dkey": "",
+        "pdf_station": "",
+        "pdf_location": "",
+        "pdf_sheet": "",
+        "pdf_disp": filename or "Scanned / External PDF",
+        "file_sha8": file_sha8,
+        "source": "untagged",
+    }
+    if conf_hash and clean_expected and conf_hash in clean_expected:
+        info_scan["status"] = "VERIFIED_SCANNED"
+        info_scan["pdf_hash"] = conf_hash
+        return (
+            True,
+            f"Scanned PDF confirmed against printed Hash `{conf_hash}` (File SHA: `{file_sha8}`).",
+            info_scan,
+        )
+    if conf_hash and clean_expected and conf_hash not in clean_expected:
+        info_scan["status"] = "NO_TAG_MISMATCH"
+        return (
+            False,
+            f"**Scanned hash mismatch!** Entered printed hash `{conf_hash}` does NOT match active drawing "
+            f"**{exp_disp}** (expected **`{primary_exp_hash}`**). Upload blocked.",
+            info_scan,
+        )
+    return (
+        False,
+        f"No CTR Studio verification hash detected inside `{filename or 'this PDF'}` (image-only scan or external drawing). "
+        f"To confirm it belongs to **{exp_disp}**, please enter the 8-character hash (**`{primary_exp_hash}`**) "
+        "printed in the ALTERATION box of the scanned sheet.",
+        info_scan,
+    )
 
 
 def _vc_norm_sheet_token(sheet_val: str) -> str:
@@ -9342,6 +9595,8 @@ def _load_sheets_into_state(
     st.session_state["prev_sheet_idx"] = 0
     st.session_state["_undo_stack"] = {}
     st.session_state["_vc_workflow_context_active"] = False
+    st.session_state.pop("_vc_hash_memo", None)
+    st.session_state.pop("_vc_verified_pdf_memo", None)
     if not record_undo:
         st.session_state["_global_undo_stack"] = []
     _refresh_undo_checkpoint()
@@ -12714,6 +12969,106 @@ def main():
 
                             st.markdown('<div style="border-top:1px solid #E2E8F0;margin:8px 0 10px 0;"></div>', unsafe_allow_html=True)
 
+                            # Helper: inspect an uploaded PDF against the active drawing's locked hash BEFORE upload
+                            def _render_pdf_upload_guard(
+                                up_file,
+                                exp_dkey: str,
+                                exp_hashes: List[str],
+                                exp_rev: str,
+                                exp_stn: str,
+                                exp_loc: str,
+                                exp_sh: str,
+                                guard_key: str,
+                            ) -> Tuple[bool, str]:
+                                if up_file is None:
+                                    return True, ""
+                                pdf_b_chk = up_file.getvalue()
+                                conf_key = f"{guard_key}_scan_hash"
+                                pre_ok, pre_msg, pre_info = vc_validate_uploaded_pdf(
+                                    pdf_bytes=pdf_b_chk,
+                                    expected_dkey=exp_dkey,
+                                    expected_hashes=exp_hashes,
+                                    expected_rev=exp_rev,
+                                    expected_station=exp_stn,
+                                    expected_location=exp_loc,
+                                    expected_sheet=exp_sh,
+                                    manual_confirm_hash=st.session_state.get(conf_key, ""),
+                                    filename=up_file.name,
+                                )
+                                st_code = pre_info.get("status", "")
+                                if pre_ok:
+                                    st.success(f"✅ {pre_msg}")
+                                    return True, st.session_state.get(conf_key, "")
+
+                                if st_code in ("NO_TAG_NEED_CONFIRM", "NO_TAG_MISMATCH"):
+                                    prim_h = next((str(h).strip().upper()[:8] for h in exp_hashes if str(h or "").strip()), "")
+                                    st.warning(
+                                        f"⚠️ No CTR Studio hash metadata detected inside **`{up_file.name}`** "
+                                        f"(image-only scan or external drawing · File SHA `{pre_info.get('file_sha8', '')}`)."
+                                    )
+                                    conf_val = st.text_input(
+                                        f"Confirm 8-character Hash printed on scanned sheet (Expected: {prim_h})",
+                                        placeholder=f"Type {prim_h} from the ALTERATION box of the scanned sheet",
+                                        key=conf_key,
+                                    )
+                                    re_ok, re_msg, _ = vc_validate_uploaded_pdf(
+                                        pdf_bytes=pdf_b_chk,
+                                        expected_dkey=exp_dkey,
+                                        expected_hashes=exp_hashes,
+                                        expected_rev=exp_rev,
+                                        expected_station=exp_stn,
+                                        expected_location=exp_loc,
+                                        expected_sheet=exp_sh,
+                                        manual_confirm_hash=conf_val,
+                                        filename=up_file.name,
+                                    )
+                                    if re_ok:
+                                        st.success(f"✅ {re_msg}")
+                                        return True, conf_val
+                                    if conf_val.strip():
+                                        st.error(re_msg)
+                                    return False, conf_val
+
+                                st.error(f"⛔ {pre_msg}")
+                                # Offer 1-click switch if the uploaded PDF matches another drawing in the pending desk
+                                pdf_dk_m = pre_info.get("pdf_dkey", "")
+                                pdf_h_m = pre_info.get("pdf_hash", "")
+                                matched_item = None
+                                matched_kind = ""
+                                for it_w in div_pending_wf:
+                                    if (pdf_dk_m and str(it_w.get("dkey", "")).upper() == pdf_dk_m) or (
+                                        pdf_h_m and str(it_w.get("draft_short_hash", "")).upper() == pdf_h_m
+                                    ):
+                                        matched_item, matched_kind = it_w, "wf"
+                                        break
+                                if matched_item is None and my_role == "APPROVER":
+                                    for it_s in div_pending_sigs:
+                                        if (pdf_dk_m and str(it_s.get("dkey", "")).upper() == pdf_dk_m) or (
+                                            pdf_h_m and str(it_s.get("short_hash", "")).upper() == pdf_h_m
+                                        ):
+                                            matched_item, matched_kind = it_s, "sig"
+                                            break
+                                if matched_item is not None:
+                                    sw_lbl = (
+                                        f"Switch Workspace to Matching Drawing: "
+                                        f"{matched_item.get('station', '')} / {matched_item.get('location', '')} / SH-{matched_item.get('sheet', '')}"
+                                    )
+                                    if st.button(sw_lbl, width="stretch", key=f"{guard_key}_switch_match"):
+                                        snap_m, err_m = vc_load_snapshot(
+                                            matched_item.get("snapshot_path", ""),
+                                            matched_item.get("snapshot_file_id", ""),
+                                        )
+                                        if snap_m:
+                                            _vc_restore_snapshot_into_workbench(selected_idx, snap_m)
+                                            st.session_state["_vc_workflow_context_active"] = True
+                                            st.session_state["_vc_inbox_expanded"] = False
+                                            st.session_state["_vc_show_action_workspace"] = True
+                                            st.toast(f"Switched to {matched_item.get('station', '')} / SH-{matched_item.get('sheet', '')}.", icon="📂")
+                                            st.rerun()
+                                        else:
+                                            st.error(err_m or "Could not load matching drawing snapshot.")
+                                return False, ""
+
                             # Helper: build clean A3 signing PDF with pre-placed clickable AcroForm DSC fields (Sig_SSE, Sig_ASTE, Sig_APPROVER)
                             def _build_clean_signing_pdf_bytes() -> Tuple[bytes, str]:
                                 s_meta, s_df, s_alts = live_meta_vc, live_df_vc, cur_alts_vc
@@ -12820,13 +13175,28 @@ def main():
                                                 f"`{active_pw.get('workflow_pdf_name', '')}` ({str(active_pw.get('workflow_pdf_at', ''))[:16]}). "
                                                 "Re-upload below only if replacing."
                                             )
-                                        sp_u1, sp_u2 = st.columns([2.2, 1.0], vertical_alignment="bottom")
-                                        sse_signed_up = sp_u1.file_uploader(
+                                        sse_signed_up = st.file_uploader(
                                             "Select SSE Signed PDF (.pdf)",
                                             type=["pdf"],
                                             key=f"vc_sse_wf_pdf_{cur_stamp['drg_key']}_{rev_tag}",
                                         )
-                                        if sp_u2.button("Upload Signed PDF", type="primary", width="stretch", key=f"vc_btn_sse_att_wf_{cur_stamp['drg_key']}"):
+                                        sse_pdf_ok, sse_scan_conf = _render_pdf_upload_guard(
+                                            sse_signed_up,
+                                            exp_dkey=cur_stamp["drg_key"],
+                                            exp_hashes=[hash_tag],
+                                            exp_rev=rev_tag,
+                                            exp_stn=cur_stamp.get("station", ""),
+                                            exp_loc=cur_stamp.get("location", ""),
+                                            exp_sh=cur_stamp.get("sheet", ""),
+                                            guard_key=f"vc_sse_grd_{cur_stamp['drg_key']}_{rev_tag}",
+                                        )
+                                        if st.button(
+                                            "Upload Signed PDF",
+                                            type="primary",
+                                            disabled=(sse_signed_up is not None and not sse_pdf_ok),
+                                            width="stretch",
+                                            key=f"vc_btn_sse_att_wf_{cur_stamp['drg_key']}",
+                                        ):
                                             if sse_signed_up is None:
                                                 st.warning("Please select a signed PDF file first.")
                                             else:
@@ -12839,6 +13209,7 @@ def main():
                                                     signer_name=my_desig,
                                                     pdf_bytes=sse_signed_up.getvalue(),
                                                     orig_filename=sse_signed_up.name,
+                                                    manual_confirm_hash=sse_scan_conf,
                                                 )
                                                 if ok_wf:
                                                     st.success(msg_wf)
@@ -12952,10 +13323,22 @@ def main():
                                         )
 
                                     st.markdown("**B. Upload ASTE/DSTE Signed PDF & Forward to Dy.CSTE/Sr.DSTE**")
+                                    aste_rev_t = str(active_pw.get("target_rev", "") or cur_stamp.get("rev", ""))
+                                    aste_hash_t = str(active_pw.get("draft_short_hash", "") or cur_stamp.get("short_hash", ""))
                                     aste_signed_up = st.file_uploader(
                                         "Upload ASTE/DSTE Signed PDF (USB DSC or Scanned Manual Sign — Optional if sending physical hard copy)",
                                         type=["pdf"],
-                                        key=f"vc_aste_wf_pdf_{cur_stamp['drg_key']}",
+                                        key=f"vc_aste_wf_pdf_{cur_stamp['drg_key']}_{aste_rev_t}",
+                                    )
+                                    aste_pdf_ok, aste_scan_conf = _render_pdf_upload_guard(
+                                        aste_signed_up,
+                                        exp_dkey=cur_stamp["drg_key"],
+                                        exp_hashes=[aste_hash_t],
+                                        exp_rev=aste_rev_t,
+                                        exp_stn=cur_stamp.get("station", ""),
+                                        exp_loc=cur_stamp.get("location", ""),
+                                        exp_sh=cur_stamp.get("sheet", ""),
+                                        guard_key=f"vc_aste_grd_{cur_stamp['drg_key']}_{aste_rev_t}",
                                     )
                                     a1, a2 = st.columns(2)
                                     off_pref = str(live_meta_vc.get("APPROVED_BY", "") or "DY.CSTE/C/BBS")
@@ -12966,7 +13349,13 @@ def main():
                                         key="vc_aste_rem",
                                     )
                                     ab1, ab2 = st.columns([1.6, 1.0])
-                                    if ab1.button(f"Forward to {fwd_officer or 'Dy.CSTE/Sr.DSTE'}", type="primary", width="stretch", key="vc_btn_aste_fwd"):
+                                    if ab1.button(
+                                        f"Forward to {fwd_officer or 'Dy.CSTE/Sr.DSTE'}",
+                                        type="primary",
+                                        disabled=(aste_signed_up is not None and not aste_pdf_ok),
+                                        width="stretch",
+                                        key="vc_btn_aste_fwd",
+                                    ):
                                         ok_v, msg_v, _ = vc_aste_verify_and_forward(
                                             entered_pin=my_pin,
                                             station=cur_stamp.get("station", ""),
@@ -12977,6 +13366,7 @@ def main():
                                             forward_to_officer=fwd_officer,
                                             workflow_pdf_bytes=(aste_signed_up.getvalue() if aste_signed_up is not None else None),
                                             workflow_pdf_name=(aste_signed_up.name if aste_signed_up is not None else ""),
+                                            manual_confirm_hash=aste_scan_conf,
                                         )
                                         if ok_v:
                                             st.session_state["_vc_show_action_workspace"] = False
@@ -13043,10 +13433,22 @@ def main():
                                         )
 
                                     st.markdown("**B. Upload Final Signed PDF & Approve**")
+                                    off_rev_t = str(active_pw.get("target_rev", "") or cur_stamp.get("rev", ""))
+                                    off_hash_t = str(active_pw.get("draft_short_hash", "") or cur_stamp.get("short_hash", ""))
                                     pub_signed_pdf = st.file_uploader(
                                         "Upload Final Signed PDF (USB DSC / Scanned Hard Copy — Optional now, can also upload later from Pending Signed PDF Upload)",
                                         type=["pdf"],
-                                        key="vc_pub_signed_pdf",
+                                        key=f"vc_pub_signed_pdf_{cur_stamp['drg_key']}_{off_rev_t}",
+                                    )
+                                    off_pdf_ok, off_scan_conf = _render_pdf_upload_guard(
+                                        pub_signed_pdf,
+                                        exp_dkey=cur_stamp["drg_key"],
+                                        exp_hashes=[off_hash_t],
+                                        exp_rev=off_rev_t,
+                                        exp_stn=cur_stamp.get("station", ""),
+                                        exp_loc=cur_stamp.get("location", ""),
+                                        exp_sh=cur_stamp.get("sheet", ""),
+                                        guard_key=f"vc_off_grd_{cur_stamp['drg_key']}_{off_rev_t}",
                                     )
                                     off_rem = st.text_input(
                                         "Remarks (Required if returning to SSE)",
@@ -13059,7 +13461,13 @@ def main():
                                         if pub_signed_pdf is not None
                                         else "Approve & Publish (Upload Signed PDF Later)"
                                     )
-                                    if ob1.button(app_btn_lbl, type="primary", width="stretch", key="vc_btn_publish"):
+                                    if ob1.button(
+                                        app_btn_lbl,
+                                        type="primary",
+                                        disabled=(pub_signed_pdf is not None and not off_pdf_ok),
+                                        width="stretch",
+                                        key="vc_btn_publish",
+                                    ):
                                         pdf_payload = pub_signed_pdf.getvalue() if pub_signed_pdf is not None else None
                                         pub_render_syms = prepare_symbols_for_render(
                                             all_symbols, st.session_state.get("symbol_ink_mode", "dark_crisp")
@@ -13075,6 +13483,8 @@ def main():
                                             symbol_library=pub_render_syms,
                                             auto_match_keys=custom_symbol_keys,
                                             use_in_app_esign=False,
+                                            signed_pdf_filename=(pub_signed_pdf.name if pub_signed_pdf is not None else ""),
+                                            manual_confirm_hash=off_scan_conf,
                                         )
                                         if ok_p:
                                             if app_payload:
@@ -13122,10 +13532,33 @@ def main():
                                     st.caption(
                                         f"Approved Revision: **`{att_rev}`** (`{latest_approved_cur.get('short_hash', '')}`) · *{sign_note}*."
                                     )
-                                    u1, u2, u3 = st.columns([1.2, 1.8, 1.0], vertical_alignment="bottom")
+                                    u1, u2 = st.columns([1.2, 2.2], vertical_alignment="bottom")
                                     att_mode = u1.selectbox("Signed Copy Type", options=SIGNATURE_MODE_OPTIONS, index=0, key="vc_att_mode")
-                                    att_pdf = u2.file_uploader("Signed PDF (USB DSC / Scanned Hard Copy)", type=["pdf"], key="vc_att_pdf")
-                                    if u3.button("Upload Signed PDF to Drive", type="primary", width="stretch", key="vc_btn_attach_pdf"):
+                                    att_pdf = u2.file_uploader(
+                                        "Signed PDF (USB DSC / Scanned Hard Copy)",
+                                        type=["pdf"],
+                                        key=f"vc_att_pdf_{cur_stamp['drg_key']}_{att_rev}",
+                                    )
+                                    att_pdf_ok, att_scan_conf = _render_pdf_upload_guard(
+                                        att_pdf,
+                                        exp_dkey=cur_stamp["drg_key"],
+                                        exp_hashes=[
+                                            latest_approved_cur.get("short_hash", ""),
+                                            latest_approved_cur.get("signing_short_hash", ""),
+                                        ],
+                                        exp_rev=att_rev,
+                                        exp_stn=cur_stamp.get("station", ""),
+                                        exp_loc=cur_stamp.get("location", ""),
+                                        exp_sh=cur_stamp.get("sheet", ""),
+                                        guard_key=f"vc_att_grd_{cur_stamp['drg_key']}_{att_rev}",
+                                    )
+                                    if st.button(
+                                        "Upload Signed PDF to Drive",
+                                        type="primary",
+                                        disabled=(att_pdf is not None and not att_pdf_ok),
+                                        width="stretch",
+                                        key="vc_btn_attach_pdf",
+                                    ):
                                         if att_pdf is None:
                                             st.warning("Please select a signed PDF file before uploading.")
                                         else:
@@ -13140,6 +13573,8 @@ def main():
                                                 station=cur_stamp.get("station", ""),
                                                 location=cur_stamp.get("location", ""),
                                                 officer_name=my_desig,
+                                                signed_pdf_filename=att_pdf.name,
+                                                manual_confirm_hash=att_scan_conf,
                                             )
                                             if ok_a:
                                                 st.session_state.pop("_vc_rev_pdf_cache", None)
