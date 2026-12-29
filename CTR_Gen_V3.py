@@ -1644,9 +1644,9 @@ DEFAULT_LOCAL_SSE_PIN = "1111"
 DEFAULT_LOCAL_ASTE_PIN = "2222"
 DEFAULT_LOCAL_PUBLISHER_PIN = "1234"
 SIGNATURE_MODE_OPTIONS = [
+    "In-App e-Signature (Paperless Online)",
     "Signed Hard Copy (Scan & Upload to Drive)",
     "DSC Digital Signature (USB Token)",
-    "Electronic Approval Stamp",
 ]
 
 
@@ -2280,6 +2280,455 @@ def _vc_fetch_revision_pdf(rev_rec: Optional[Dict], prefer: str = "signed") -> T
                 last_err = err
 
     return None, "", last_err or "No archived PDF available for this revision."
+
+
+
+
+# ---------------------------------------------------------------------------
+# In-App e-Signature Engine (Private Vault + Ink Cleanup + Typed/Draw Support)
+# ---------------------------------------------------------------------------
+def _vc_sig_key(role: str, designation: str) -> str:
+    r_u = vc_normalize_role(role) or _vc_safe_slug(role or "USER").upper()
+    d_s = _vc_safe_slug(designation or "DEFAULT").upper()
+    return f"{r_u}_{d_s}"
+
+
+def _clean_signature_image_bytes(raw_bytes: bytes, ink_rgb: Tuple[int, int, int] = (15, 36, 84)) -> bytes:
+    """Clean any uploaded/drawn signature photo into a compact, crisp transparent PNG (max 320x100 px)."""
+    with Image.open(io.BytesIO(raw_bytes)) as src_im:
+        rgba = src_im.convert("RGBA")
+        # Normalize dark-mode screenshots if needed
+        if _is_dark_background(rgba):
+            r_c, g_c, b_c, a_c = rgba.split()
+            inv_lut = [255 if v <= 55 else int(round((255 - v) * 255.0 / 200.0)) for v in range(256)]
+            rgba = Image.merge("RGBA", (r_c.point(inv_lut), g_c.point(inv_lut), b_c.point(inv_lut), a_c))
+
+        w, h = rgba.size
+        # Downscale huge mobile camera photos before thresholding so cleanup is instant
+        if max(w, h) > 1200:
+            scale = 1200.0 / float(max(w, h))
+            rgba = rgba.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+            w, h = rgba.size
+
+        if HAS_NUMPY:
+            arr = np.asarray(rgba, dtype=np.int32)
+            r_a, g_a, b_a, a_a = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2], arr[:, :, 3]
+            lum = (77 * r_a + 150 * g_a + 29 * b_a) >> 8
+            # Adaptive paper background threshold (85th percentile of opaque pixels)
+            opaque_lum = lum[a_a >= 120]
+            bg_lum = int(np.percentile(opaque_lum, 85)) if opaque_lum.size > 20 else 255
+            bg_lum = max(170, min(255, bg_lum))
+            # Ink strength relative to paper background
+            ink = np.clip(((bg_lum - lum) * 255) // max(35, bg_lum - 75), 0, 255)
+            # Also capture blue/colored pen ink cleanly even if lightness is moderate
+            max_rgb = np.maximum(np.maximum(r_a, g_a), b_a)
+            min_rgb = np.minimum(np.minimum(r_a, g_a), b_a)
+            chroma_ink = np.clip((max_rgb - min_rgb - 18) * 3, 0, 255)
+            raw_alpha = np.maximum(ink, chroma_ink)
+            raw_alpha = np.where(a_a < 255, (raw_alpha * a_a) // 255, raw_alpha)
+            raw_alpha = np.where(raw_alpha < 38, 0, np.clip((raw_alpha - 32) * 255 // 140, 0, 255))
+            alpha_img = Image.fromarray(raw_alpha.astype(np.uint8), mode="L")
+        else:
+            r_ch, g_ch, b_ch, a_ch = rgba.split()
+            rb, gb, bb, ab = r_ch.tobytes(), g_ch.tobytes(), b_ch.tobytes(), a_ch.tobytes()
+            out_a = bytearray(w * h)
+            for i in range(w * h):
+                a = ab[i]
+                if a < 18:
+                    continue
+                lum = (77 * rb[i] + 150 * gb[i] + 29 * bb[i]) >> 8
+                ink = max(0, min(255, ((235 - lum) * 255) // 135))
+                if a < 255:
+                    ink = (ink * a) // 255
+                out_a[i] = 0 if ink < 38 else min(255, ((ink - 32) * 255) // 140)
+            alpha_img = Image.frombytes("L", (w, h), bytes(out_a))
+
+        bbox = alpha_img.getbbox()
+        if bbox is None:
+            raise ValueError("No visible signature strokes were detected in the image.")
+        x0, y0, x1, y1 = bbox
+        pad = 6
+        alpha_img = alpha_img.crop((max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad)))
+
+        # Resize neatly to max 320x100 px so every saved PNG stays tiny (~3-8 KB) and sharp on A3
+        aw, ah = alpha_img.size
+        ratio = min(320.0 / max(1, aw), 100.0 / max(1, ah), 1.0)
+        if ratio < 1.0:
+            alpha_img = alpha_img.resize((max(1, int(round(aw * ratio))), max(1, int(round(ah * ratio)))), Image.Resampling.LANCZOS)
+
+        # Mild stroke boost if strokes are very thin
+        hist = alpha_img.histogram()
+        if sum(hist[128:]) < (alpha_img.width * alpha_img.height * 0.04):
+            alpha_img = alpha_img.filter(ImageFilter.MaxFilter(3))
+
+        r_out = Image.new("L", alpha_img.size, int(ink_rgb[0]))
+        g_out = Image.new("L", alpha_img.size, int(ink_rgb[1]))
+        b_out = Image.new("L", alpha_img.size, int(ink_rgb[2]))
+        final_im = Image.merge("RGBA", (r_out, g_out, b_out, alpha_img))
+        buf = io.BytesIO()
+        final_im.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
+
+
+def _generate_typed_signature_png(name_text: str, ink_rgb: Tuple[int, int, int] = (15, 36, 84)) -> bytes:
+    """Generate a crisp italic calligraphic-style ink signature PNG from an officer's name/initials."""
+    clean = str(name_text or "").strip()[:32] or "Signed"
+    # Preferred path: ReportLab Standard Times-BoldItalic + calligraphic flourish rendered via pypdfium2
+    if HAS_PYPDFIUM2:
+        try:
+            pdf_buf = io.BytesIO()
+            pw, ph = 240.0, 72.0
+            cv = canvas.Canvas(pdf_buf, pagesize=(pw, ph))
+            cv.setFillColorRGB(ink_rgb[0] / 255.0, ink_rgb[1] / 255.0, ink_rgb[2] / 255.0)
+            cv.setStrokeColorRGB(ink_rgb[0] / 255.0, ink_rgb[1] / 255.0, ink_rgb[2] / 255.0)
+            fsize = 28.0
+            while fsize > 14.0 and _measure_pdf_text_width_pt(clean, fsize, "Times-BoldItalic") > (pw - 24.0):
+                fsize -= 1.5
+            tw = _measure_pdf_text_width_pt(clean, fsize, "Times-BoldItalic")
+            cv.setFont("Times-BoldItalic", fsize)
+            cv.drawCentredString(pw / 2.0, 26.0, clean)
+            # Subtle sweeping calligraphic underline
+            x_l = max(12.0, (pw - tw) / 2.0 - 6.0)
+            x_r = min(pw - 12.0, (pw + tw) / 2.0 + 10.0)
+            cv.setLineWidth(1.5)
+            p_obj = cv.beginPath()
+            p_obj.moveTo(x_l, 17.0)
+            p_obj.curveTo(x_l + (x_r - x_l) * 0.35, 22.5, x_l + (x_r - x_l) * 0.72, 13.0, x_r, 18.5)
+            cv.drawPath(p_obj, stroke=1, fill=0)
+            cv.save()
+            imgs = render_pdf_preview_images(pdf_buf.getvalue(), scale=2.0)
+            if imgs:
+                raw_buf = io.BytesIO()
+                imgs[0].save(raw_buf, format="PNG")
+                return _clean_signature_image_bytes(raw_buf.getvalue(), ink_rgb=ink_rgb)
+        except Exception:
+            pass
+
+    # Fallback: Pillow drawing with system italic font
+    from PIL import ImageDraw, ImageFont
+    im = Image.new("RGBA", (360, 110), (255, 255, 255, 0))
+    dr = ImageDraw.Draw(im)
+    font_obj = None
+    for fp in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif-BoldItalic.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSerifBoldItalic.ttf",
+        "C:/Windows/Fonts/georgiai.ttf",
+        "C:/Windows/Fonts/timesbi.ttf",
+    ):
+        if os.path.isfile(fp):
+            try:
+                font_obj = ImageFont.truetype(fp, 38)
+                break
+            except Exception:
+                pass
+    if font_obj is None:
+        font_obj = ImageFont.load_default()
+    dr.text((18, 22), clean, fill=(ink_rgb[0], ink_rgb[1], ink_rgb[2], 255), font=font_obj)
+    dr.line([(16, 76), (320, 72)], fill=(ink_rgb[0], ink_rgb[1], ink_rgb[2], 255), width=3)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return _clean_signature_image_bytes(buf.getvalue(), ink_rgb=ink_rgb)
+
+
+def vc_save_user_signature(role: str, designation: str, png_bytes: bytes) -> Tuple[bool, str]:
+    """Save officer's cleaned transparent e-Signature PNG privately to Google Drive / registry."""
+    if not png_bytes:
+        return False, "Signature image is empty."
+    skey = _vc_sig_key(role, designation)
+    b64_str = base64.b64encode(png_bytes).decode("ascii")
+    rel_path = f"registry/signatures/{skey}.png"
+
+    if _gas_is_configured():
+        res, err = _gas_post(
+            "save_user_signature",
+            {"role": vc_normalize_role(role), "designation": designation, "sig_key": skey, "content_b64": b64_str},
+            timeout=30,
+        )
+        if res and res.get("ok"):
+            st.session_state.setdefault("_vc_user_sig_cache", {})[skey] = b64_str
+            return True, "Saved your private e-Signature securely to Google Drive."
+        if err and "Unknown action" not in err:
+            return False, f"Could not save signature to Drive: {err}"
+        # Seamless fallback for older Apps Script deployment
+        ok_w, msg_w = _vc_write_file_bytes(rel_path, png_bytes, f"Save signature {skey}")
+        if ok_w:
+            st.session_state.setdefault("_vc_user_sig_cache", {})[skey] = b64_str
+            return True, "Saved your e-Signature to Drive registry."
+        return False, msg_w
+
+    ok_w, msg_w = _vc_write_file_bytes(rel_path, png_bytes, f"Save signature {skey}")
+    if ok_w:
+        st.session_state.setdefault("_vc_user_sig_cache", {})[skey] = b64_str
+        return True, "Saved your e-Signature."
+    return False, msg_w
+
+
+def vc_load_user_signature(role: str, designation: str, force_refresh: bool = False) -> Tuple[Optional[str], str]:
+    """Load officer's saved e-Signature base64 PNG (session-cached; returns (b64_or_none, err))."""
+    skey = _vc_sig_key(role, designation)
+    scache = st.session_state.setdefault("_vc_user_sig_cache", {})
+    if not force_refresh and skey in scache:
+        return (scache[skey] or None), ""
+
+    rel_path = f"registry/signatures/{skey}.png"
+    if _gas_is_configured():
+        res, err = _gas_post(
+            "get_user_signature",
+            {"role": vc_normalize_role(role), "designation": designation, "sig_key": skey},
+            timeout=25,
+        )
+        if res and res.get("ok"):
+            b64 = str(res.get("content_b64", "") or "").strip() if res.get("found") else ""
+            scache[skey] = b64
+            return (b64 or None), ""
+        if err and "Unknown action" not in err:
+            return None, err
+
+    raw, _, r_err = _vc_read_file_bytes(rel_path)
+    if raw:
+        b64 = base64.b64encode(raw).decode("ascii")
+        scache[skey] = b64
+        return b64, ""
+    if not r_err:
+        scache[skey] = ""
+    return None, r_err
+
+
+def vc_delete_user_signature(role: str, designation: str) -> Tuple[bool, str]:
+    """Remove officer's saved e-Signature from private vault."""
+    skey = _vc_sig_key(role, designation)
+    rel_path = f"registry/signatures/{skey}.png"
+    scache = st.session_state.setdefault("_vc_user_sig_cache", {})
+    if _gas_is_configured():
+        res, err = _gas_post(
+            "delete_user_signature",
+            {"role": vc_normalize_role(role), "designation": designation, "sig_key": skey},
+            timeout=25,
+        )
+        if res and res.get("ok"):
+            scache[skey] = ""
+            return True, "Removed saved e-Signature."
+        if err and "Unknown action" not in err:
+            return False, err
+    ok_d, msg_d = _vc_delete_file_bytes(rel_path, f"Delete signature {skey}")
+    scache[skey] = ""
+    return ok_d, ("Removed saved e-Signature." if ok_d else msg_d)
+
+
+def _vc_strip_sig_images(sigs: Optional[Dict]) -> Dict:
+    """Return lightweight metadata-only copy of signatures dict (keeps station registry JSON compact)."""
+    out = {}
+    for k, v in (sigs or {}).items():
+        if isinstance(v, dict):
+            out[k] = {
+                "by": str(v.get("by", "")).strip(),
+                "at": str(v.get("at", "")).strip(),
+                "date": str(v.get("date", "")).strip(),
+                "mode": str(v.get("mode", "")).strip(),
+                "has_img": bool(v.get("sig_b64") or v.get("has_img")),
+            }
+    return out
+
+
+def _vc_get_verified_pdf_bytes(
+    entry: Optional[Dict],
+    rev_rec: Optional[Dict] = None,
+    pending_wf: Optional[Dict] = None,
+    symbol_library: Optional[Dict[str, Image.Image]] = None,
+    auto_match_keys: Optional[List[str]] = None,
+) -> Tuple[Optional[bytes], str, str]:
+    """Fetch archived PDF for a verified revision, or reconstruct exact A3 PDF from its immutable snapshot."""
+    if rev_rec:
+        data, fname, err = _vc_fetch_revision_pdf_cached(rev_rec, prefer="signed")
+        if data:
+            has_sig = bool(rev_rec.get("drive_signed_file_id") or rev_rec.get("signed_pdf_path"))
+            return data, fname, ("Archived Signed A3 PDF" if has_sig else "Archived Approved A3 PDF")
+
+    # Fallback: reconstruct exact A3 PDF from immutable snapshot (works for PENDING_WORKFLOW & snapshot-only revs)
+    snap_path = ""
+    snap_fid = ""
+    if rev_rec:
+        snap_path = str(rev_rec.get("snapshot_path", "") or "").strip()
+        snap_fid = str(rev_rec.get("snapshot_file_id", "") or "").strip()
+    elif pending_wf:
+        snap_path = str(pending_wf.get("snapshot_path", "") or "").strip()
+        snap_fid = str(pending_wf.get("snapshot_file_id", "") or "").strip()
+
+    if not (snap_path or snap_fid):
+        return None, "", "No archived PDF or snapshot available for this revision."
+
+    snap_data, snap_err = vc_load_snapshot(snap_path, snap_fid)
+    if not snap_data:
+        return None, "", snap_err or "Could not load drawing snapshot."
+
+    s_meta = dict(DEFAULT_META)
+    s_meta.update(snap_data.get("meta") or {})
+    s_df = normalize_editor_df(pd.DataFrame(snap_data.get("rows", []), columns=TERMINAL_COLUMNS))
+    s_alts = list(snap_data.get("alterations") or [])
+    rs = snap_data.get("render_settings") or {}
+    s_place = str(rs.get("symbol_placement", "replace"))
+    s_grp = str(rs.get("group_style", "detached_bracket"))
+    s_scale = float(rs.get("symbol_scale", 1.35))
+    s_pins = bool(rs.get("show_symbol_pin_nums", False))
+    s_adjs = {}
+    for sk, sv in (rs.get("symbol_adjustments") or {}).items():
+        pts = str(sk).split("|")
+        if len(pts) == 3:
+            try:
+                s_adjs[(0, pts[0], int(pts[1]), int(pts[2]))] = dict(sv)
+            except Exception:
+                pass
+
+    stn_name = str(s_meta.get("STATION", "") or (entry or {}).get("station", "GENERAL")).strip()
+    loc_name = str(s_meta.get("LOCATION", "") or (entry or {}).get("location", "GENERAL")).strip()
+    sh_no = str(s_meta.get("SHEET", "") or (entry or {}).get("sheet", "001")).strip()
+    drg_no = str(s_meta.get("DRG_NO", "") or (entry or {}).get("drg_no", "")).strip()
+    dkey = _vc_drawing_key(stn_name, loc_name, sh_no)
+
+    if rev_rec:
+        st_u = str(rev_rec.get("status", "APPROVED")).upper()
+        rev_lbl = str(rev_rec.get("rev", "R00"))
+        sh_hash = str(rev_rec.get("short_hash", "") or snap_data.get("short_hash", "")).upper()
+        fl_hash = str(rev_rec.get("full_hash", "") or snap_data.get("full_hash", "")).upper()
+        app_at = str(rev_rec.get("approved_at", "") or snap_data.get("approved_at", ""))
+        app_by = str(rev_rec.get("approved_by", "") or snap_data.get("approved_by", ""))
+        sigs_use = dict(snap_data.get("signatures") or rev_rec.get("signatures") or {})
+        show_wm = (st_u != "APPROVED")
+    else:
+        pw = pending_wf or {}
+        st_u = str(pw.get("stage", "PENDING_ASTE")).upper()
+        rev_lbl = str(pw.get("target_rev", "") or snap_data.get("target_rev", "R00"))
+        sh_hash = str(pw.get("draft_short_hash", "") or snap_data.get("draft_short_hash", "")).upper()
+        fl_hash = str(pw.get("draft_full_hash", "") or snap_data.get("draft_full_hash", "")).upper()
+        app_at = ""
+        app_by = ""
+        sigs_use = dict(pw.get("signatures") or snap_data.get("signatures") or {})
+        show_wm = (st_u not in ("PENDING_ASTE", "PENDING_APPROVAL", "APPROVED"))
+
+    _, _, _, public_url = _vc_github_config()
+    if public_url:
+        q_qr = urllib.parse.urlencode({
+            "verify": dkey, "stn": stn_name, "loc": loc_name,
+            "sh": sh_no, "drg": drg_no, "rev": rev_lbl, "hash": sh_hash,
+        })
+        qr_payload = f"{public_url}/?{q_qr}"
+    else:
+        qr_payload = f"CTR_VERIFY|ID={dkey}|STN={stn_name}|LOC={loc_name}|SH={sh_no}|DRG={drg_no}|REV={rev_lbl}|HASH={sh_hash}"
+
+    stamp_rec = {
+        "drg_key": dkey, "station": stn_name, "location": loc_name, "drg_no": drg_no, "sheet": sh_no,
+        "status": st_u, "rev": rev_lbl, "full_hash": fl_hash, "short_hash": sh_hash,
+        "approved_at": app_at, "approved_by": app_by,
+        "qr_payload": qr_payload, "verify_tag": f"CTR_VERIFY|ID={dkey}|STN={stn_name}|LOC={loc_name}|SH={sh_no}|DRG={drg_no}|REV={rev_lbl}|HASH={sh_hash}",
+        "signatures": sigs_use, "show_stamp": True, "show_draft_watermark": show_wm,
+    }
+    sym_lib = symbol_library if symbol_library is not None else prepare_symbols_for_render(get_combined_symbols(), "dark_crisp")
+    am_keys = auto_match_keys if auto_match_keys is not None else get_custom_symbol_keys()
+    pdf_b = generate_ctr_pdf(
+        [(s_meta, s_df)], sym_lib, alterations=s_alts,
+        symbol_placement=s_place, group_style=s_grp, auto_match_keys=am_keys,
+        symbol_scale=s_scale, show_symbol_pin_nums=s_pins, symbol_adjustments=s_adjs,
+        sheet_ids=[0], vc_stamps=[stamp_rec],
+    )
+    fname = f"{_vc_safe_slug(stn_name).upper()}_{_vc_safe_slug(loc_name).upper()}_SH{_vc_safe_slug(sh_no)}_{rev_lbl}_VERIFIED.pdf"
+    return pdf_b, fname, "Generated from Verified Snapshot"
+
+
+def _render_signature_draw_pad_html(default_filename: str = "my_signature.png") -> None:
+    """Lightweight HTML5 mouse/touch signature pad (zero extra pip packages)."""
+    safe_fn = re.sub(r"[^A-Za-z0-9._-]+", "_", default_filename) or "my_signature.png"
+    components.html(
+        f"""
+        <div style="font-family:IBM Plex Sans,system-ui,sans-serif;border:1px solid #CBD5E1;border-radius:6px;background:#FFFFFF;padding:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;flex-wrap:wrap;">
+            <span style="font-size:12px;font-weight:600;color:#0F3D4C;">Draw Your Signature Below (Mouse / Touch / Stylus)</span>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <label style="font-size:11px;color:#475569;">Ink:
+                <select id="sigInk" style="font-size:11px;padding:2px 4px;border:1px solid #CBD5E1;border-radius:4px;">
+                  <option value="#0F2454" selected>Blue-Black Ink</option>
+                  <option value="#111827">Pure Black</option>
+                </select>
+              </label>
+              <button id="sigClear" type="button" style="font-size:11px;padding:4px 10px;border:1px solid #CBD5E1;border-radius:4px;background:#F8FAFC;cursor:pointer;">Clear</button>
+              <button id="sigSave" type="button" style="font-size:11px;padding:4px 10px;border:none;border-radius:4px;background:#0F3D4C;color:#FFFFFF;font-weight:600;cursor:pointer;">Download Drawn PNG</button>
+            </div>
+          </div>
+          <canvas id="sigPad" width="560" height="150" style="width:100%;height:140px;border:1px dashed #94A3B8;border-radius:4px;background:#FCFDFE;touch-action:none;cursor:crosshair;display:block;"></canvas>
+          <div id="sigNote" style="font-size:11px;color:#64748B;margin-top:5px;">Draw cleanly, click <b>Download Drawn PNG</b>, and drop that file into the upload box below to save it permanently.</div>
+        </div>
+        <script>
+        (function(){{
+          const cv = document.getElementById('sigPad');
+          const ctx = cv.getContext('2d');
+          const inkSel = document.getElementById('sigInk');
+          const note = document.getElementById('sigNote');
+          let drawing = false, hasInk = false, lastX = 0, lastY = 0;
+
+          function pt(e) {{
+            const r = cv.getBoundingClientRect();
+            const src = e.touches ? e.touches[0] : e;
+            return [
+              (src.clientX - r.left) * (cv.width / r.width),
+              (src.clientY - r.top) * (cv.height / r.height)
+            ];
+          }}
+          function start(e) {{
+            e.preventDefault();
+            drawing = true;
+            const [x, y] = pt(e);
+            lastX = x; lastY = y;
+            ctx.beginPath();
+            ctx.arc(x, y, 1.3, 0, Math.PI * 2);
+            ctx.fillStyle = inkSel.value;
+            ctx.fill();
+            hasInk = true;
+          }}
+          function move(e) {{
+            if (!drawing) return;
+            e.preventDefault();
+            const [x, y] = pt(e);
+            ctx.strokeStyle = inkSel.value;
+            ctx.lineWidth = 2.8;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.beginPath();
+            ctx.moveTo(lastX, lastY);
+            ctx.lineTo(x, y);
+            ctx.stroke();
+            lastX = x; lastY = y;
+            hasInk = true;
+          }}
+          function end() {{ drawing = false; }}
+
+          cv.addEventListener('mousedown', start);
+          cv.addEventListener('mousemove', move);
+          window.addEventListener('mouseup', end);
+          cv.addEventListener('touchstart', start, {{passive:false}});
+          cv.addEventListener('touchmove', move, {{passive:false}});
+          window.addEventListener('touchend', end);
+
+          document.getElementById('sigClear').onclick = function() {{
+            ctx.clearRect(0, 0, cv.width, cv.height);
+            hasInk = false;
+            note.innerHTML = 'Cleared. Draw your signature again.';
+          }};
+          document.getElementById('sigSave').onclick = function() {{
+            if (!hasInk) {{
+              note.innerHTML = '<span style="color:#B91C1C;">Please draw your signature first.</span>';
+              return;
+            }}
+            const a = document.createElement('a');
+            a.href = cv.toDataURL('image/png');
+            a.download = '{safe_fn}';
+            a.click();
+            note.innerHTML = '<span style="color:#15803D;">Downloaded <b>{safe_fn}</b> — now upload it in the box right below to save to your profile.</span>';
+          }};
+        }})();
+        </script>
+        """,
+        height=225,
+    )
 
 
 def _vc_publisher_pin() -> Tuple[str, bool]:
@@ -3234,6 +3683,19 @@ def vc_get_sheet_stamp(
 
     verify_tag = f"CTR_VERIFY|ID={dkey}|STN={stn_name}|LOC={loc_name}|SH={sh_no}|DRG={drg_no}|REV={rev_label}|HASH={short_hash}"
 
+    # Resolve stamped e-Signatures for live PDF rendering (active pending workflow OR matched approved revision)
+    resolved_sigs: Dict = {}
+    if status in ("PENDING_ASTE", "PENDING_APPROVAL") and isinstance(pending_wf, dict):
+        resolved_sigs = dict(pending_wf.get("signatures") or {})
+    elif matched_rev is not None:
+        rev_sigs_meta = matched_rev.get("signatures") if isinstance(matched_rev.get("signatures"), dict) else {}
+        rev_sig_ck = f"{dkey}::{matched_rev.get('rev', '')}"
+        cached_rev_sigs = (st.session_state.get("_vc_rev_sigs_cache") or {}).get(rev_sig_ck)
+        if isinstance(cached_rev_sigs, dict) and cached_rev_sigs:
+            resolved_sigs = dict(cached_rev_sigs)
+        elif rev_sigs_meta:
+            resolved_sigs = dict(rev_sigs_meta)
+
     return {
         "drg_key": dkey,
         "station": stn_name,
@@ -3250,6 +3712,7 @@ def vc_get_sheet_stamp(
         "approved_at": approved_at,
         "approved_by": approved_by,
         "signature_mode": sig_mode,
+        "signatures": resolved_sigs,
         "qr_payload": qr_payload,
         "verify_tag": verify_tag,
         "pending_workflow": pending_wf,
@@ -3371,7 +3834,17 @@ def vc_publish_revision(
     drive_folders = _gdrive_drawing_folder_parts(meta)
     bundled_pdf_payload = None
 
-    # 1. Build & upload clean watermark-free Approved A3 PDF (bundled into save_station_drawing when supported!)
+    wf_m_pre = dict(workflow_meta or {})
+    full_sigs_map = dict(wf_m_pre.get("signatures") or {})
+    is_in_app_esign = bool(
+        not signed_pdf_bytes
+        and (
+            "in-app e-signature" in str(signature_mode or "").lower()
+            or bool(full_sigs_map.get("approver"))
+        )
+    )
+
+    # 1. Build clean watermark-free A3 PDF (with stamped 3-level e-Signatures when paperless mode is active!)
     if archive_approved_pdf and not signed_pdf_bytes:
         _, _, _, public_url = _vc_github_config()
         if public_url:
@@ -3400,6 +3873,7 @@ def vc_publish_revision(
             "approved_at": ts_str,
             "approved_by": pub_clean,
             "signature_mode": signature_mode,
+            "signatures": full_sigs_map,
             "qr_payload": qr_payload,
             "verify_tag": f"CTR_VERIFY|ID={dkey}|STN={stn_name}|LOC={loc_name}|SH={sh_no}|DRG={drg_no}|REV={next_rev}|HASH={short_hash}|STATUS=APPROVED",
             "show_stamp": True,
@@ -3418,7 +3892,10 @@ def vc_publish_revision(
             sheet_ids=[sheet_id],
             vc_stamps=[approved_stamp],
         )
-        if bundle_gas:
+        if is_in_app_esign:
+            # Paperless In-App e-Signature: archive directly as the official _SIGNED.pdf (0 pending uploads!)
+            signed_pdf_bytes = approved_pdf_bytes
+        elif bundle_gas:
             bundled_pdf_payload = {
                 "kind": "approved",
                 "rev_code": next_rev,
@@ -3528,6 +4005,7 @@ def vc_publish_revision(
         "workflow_audit": list(wf_m.get("audit_trail") or []),
         "particulars": part_clean,
         "signature_mode": signature_mode,
+        "signatures": full_sigs_map,
         "meta": dict(meta),
         "rows": rows_out,
         "alterations": final_alts,
@@ -3585,6 +4063,7 @@ def vc_publish_revision(
         "workflow_audit": list(wf_m.get("audit_trail") or []),
         "particulars": part_clean,
         "signature_mode": signature_mode,
+        "signatures": _vc_strip_sig_images(full_sigs_map),
         "snapshot_path": snap_rel,
         "snapshot_file_id": (st.session_state.get("_gas_last_written_file") or {}).get("id", "") if (use_gas and not bundle_gas) else "",
         "snapshot_url": (st.session_state.get("_gas_last_written_file") or {}).get("url", "") if (use_gas and not bundle_gas) else "",
@@ -3640,6 +4119,8 @@ def vc_publish_revision(
         except Exception:
             pass
 
+    if full_sigs_map:
+        st.session_state.setdefault("_vc_rev_sigs_cache", {})[f"{dkey}::{next_rev}"] = dict(full_sigs_map)
     return True, f"Published **{_vc_display_sheet_id(stn_name, loc_name, sh_no, drg_no)} · {next_rev}** (`{short_hash}`). {msg_reg}{drive_note}", new_rec, final_alts
 
 
@@ -3713,6 +4194,7 @@ def vc_sse_submit_for_checking(
     symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]],
     sheet_id: int = 0,
     forward_to_aste: str = "",
+    sse_sig_b64: Optional[str] = None,
 ) -> Tuple[bool, str, Optional[Dict]]:
     """Level 1 (SSE): Lock draft snapshot & forward to a specific ASTE for Level 2 verification."""
     sse_cand = str(sse_name or "").strip() or str(meta.get("CHECKED_1", "")).strip() or "SSE/SIGNAL"
@@ -3759,7 +4241,11 @@ def vc_sse_submit_for_checking(
     sse_clean = str(sse_name or "").strip() or str(meta.get("CHECKED_1", "")).strip() or "SSE/SIGNAL"
     aste_target = str(forward_to_aste or "").strip() or str(meta.get("CHECKED_2", "")).strip() or "ASTE/DSTE"
     part_clean = str(particulars or "").strip() or ("Initial Issue" if next_rev == "R00" else f"Revision {next_rev}")
-    rem_clean = str(sse_remarks or "").strip() or f"Checked, signed hard copy & forwarded to {aste_target}"
+    is_esign_mode = "in-app e-signature" in str(signature_mode or "").lower()
+    rem_clean = str(sse_remarks or "").strip() or (
+        f"Checked, e-Signed in app & forwarded to {aste_target}" if is_esign_mode
+        else f"Checked, signed hard copy & forwarded to {aste_target}"
+    )
 
     # Check if raw drawing already matches latest approved revision before appending alt row
     raw_full_hash, raw_short_hash = compute_sheet_content_hash(
@@ -3808,6 +4294,14 @@ def vc_sse_submit_for_checking(
 
     slug = f"{stn_slug}_{loc_slug}_SH{_vc_safe_slug(sh_no)}_{next_rev}_PENDING"
     snap_rel = f"registry/pending/{stn_slug}/{slug}.json"
+    sse_sig_rec = {
+        "by": sse_clean,
+        "at": ts_str,
+        "date": date_str,
+        "mode": ("in_app_esign" if is_esign_mode else "hard_copy"),
+        "sig_b64": str(sse_sig_b64 or "").strip() if is_esign_mode else "",
+    }
+    init_signatures = {"sse": sse_sig_rec} if is_esign_mode else {}
     snap_obj = _vc_serialize_sheet_snapshot(
         dkey=dkey,
         target_rev=next_rev,
@@ -3823,6 +4317,7 @@ def vc_sse_submit_for_checking(
         symbol_adjustments=symbol_adjustments,
         sheet_id=sheet_id,
     )
+    snap_obj["signatures"] = init_signatures
     use_gas = _gas_is_configured()
     bundle_gas = _gas_can_bundle_save()
     snap_bytes = json.dumps(snap_obj, ensure_ascii=False).encode("utf-8")
@@ -3880,6 +4375,7 @@ def vc_sse_submit_for_checking(
         "returned_role": "",
         "returned_at": "",
         "return_remarks": "",
+        "signatures": init_signatures,
         "audit_trail": audit_trail,
     }
     d_entry["railway"] = str(meta.get("RAILWAY", "E.Co.R.")).strip()
@@ -3910,11 +4406,12 @@ def vc_sse_submit_for_checking(
         "forwarded_to": aste_target,
         "alterations": locked_alts,
     }
-    return (
-        True,
-        f"**Level 1 Complete (SSE):** Locked **{next_rev}** (`{short_hash}`) and forwarded to **{aste_target}**. Please print the clean watermark-free A3 signing copy below, sign in ink, and send it physically to ASTE/DSTE. {msg_reg}",
-        pw_rec,
+    done_msg = (
+        f"**Level 1 Complete (SSE e-Signed):** Locked **{next_rev}** (`{short_hash}`), stamped SSE e-Signature, and forwarded online to **{aste_target}**. {msg_reg}"
+        if is_esign_mode
+        else f"**Level 1 Complete (SSE):** Locked **{next_rev}** (`{short_hash}`) and forwarded to **{aste_target}**. Please print the clean watermark-free A3 signing copy below, sign in ink, and send it physically to ASTE/DSTE. {msg_reg}"
     )
+    return True, done_msg, pw_rec
 
 
 def vc_aste_verify_and_forward(
@@ -3925,6 +4422,7 @@ def vc_aste_verify_and_forward(
     aste_name: str,
     aste_remarks: str = "",
     forward_to_officer: str = "",
+    aste_sig_b64: Optional[str] = None,
 ) -> Tuple[bool, str, Optional[Dict]]:
     """Level 2 (ASTE/DSTE): Check & sign hard copy and forward to Dy.CSTE/Sr.DSTE for approval."""
     aste_cand = str(aste_name or "").strip() or "ASTE/DSTE"
@@ -3949,11 +4447,21 @@ def vc_aste_verify_and_forward(
     if str(pw.get("stage", "")).upper() != "PENDING_ASTE":
         return False, f"Cannot check at ASTE/DSTE stage — current stage is `{vc_format_stage_label(pw.get('stage', ''))}`.", None
 
-    ts_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_dt = datetime.datetime.now()
+    ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    date_str = now_dt.strftime("%d-%m-%Y")
     aste_clean = aste_canon or aste_cand
     off_target = str(forward_to_officer or "").strip() or DEFAULT_META.get("APPROVED_BY", "DY.CSTE/C/BBS")
     orig_aste = str(pw.get("forwarded_to_aste", "") or "").strip()
-    rem_clean = str(aste_remarks or "").strip() or f"Checked, signed hard copy & forwarded to {off_target}"
+    is_esign_mode = (
+        "in-app e-signature" in str(pw.get("signature_mode", "") or "").lower()
+        or bool(aste_sig_b64)
+        or bool((pw.get("signatures") or {}).get("sse"))
+    )
+    rem_clean = str(aste_remarks or "").strip() or (
+        f"Checked, e-Signed in app & forwarded to {off_target}" if is_esign_mode
+        else f"Checked, signed hard copy & forwarded to {off_target}"
+    )
     if orig_aste and orig_aste.upper() != aste_clean.upper():
         rem_clean = f"{rem_clean} [Acting for {orig_aste}]"
 
@@ -3964,6 +4472,16 @@ def vc_aste_verify_and_forward(
     pw["forwarded_to_officer"] = off_target
     pw["pending_with_role"] = "APPROVER"
     pw["pending_with_user"] = off_target
+    if is_esign_mode:
+        sigs_cur = dict(pw.get("signatures") or {})
+        sigs_cur["aste"] = {
+            "by": aste_clean,
+            "at": ts_str,
+            "date": date_str,
+            "mode": "in_app_esign",
+            "sig_b64": str(aste_sig_b64 or "").strip(),
+        }
+        pw["signatures"] = sigs_cur
     pw.setdefault("audit_trail", []).append({
         "stage": "ASTE_VERIFIED",
         "role": "ASTE",
@@ -3983,11 +4501,12 @@ def vc_aste_verify_and_forward(
     if not ok_reg:
         return False, f"Failed to update central registry: {msg_reg}", None
 
-    return (
-        True,
-        f"**Level 2 Complete (ASTE/DSTE):** Checked & signed hard copy sent by **{aste_clean}** — forwarded **{_vc_display_sheet_id(stn_clean, loc_clean, sh_clean, d_entry.get('drg_no', ''))} · {pw.get('target_rev', '')}** (`{pw.get('draft_short_hash', '')}`) to **{off_target}**. {msg_reg}",
-        pw,
+    l2_msg = (
+        f"**Level 2 Complete (ASTE/DSTE e-Signed):** Checked & stamped e-Signature by **{aste_clean}** — forwarded online **{_vc_display_sheet_id(stn_clean, loc_clean, sh_clean, d_entry.get('drg_no', ''))} · {pw.get('target_rev', '')}** (`{pw.get('draft_short_hash', '')}`) to **{off_target}**. {msg_reg}"
+        if is_esign_mode
+        else f"**Level 2 Complete (ASTE/DSTE):** Checked & signed hard copy sent by **{aste_clean}** — forwarded **{_vc_display_sheet_id(stn_clean, loc_clean, sh_clean, d_entry.get('drg_no', ''))} · {pw.get('target_rev', '')}** (`{pw.get('draft_short_hash', '')}`) to **{off_target}**. {msg_reg}"
     )
+    return True, l2_msg, pw
 
 
 def vc_workflow_return(
@@ -4079,6 +4598,8 @@ def vc_officer_approve_pending(
     signed_pdf_bytes: Optional[bytes] = None,
     symbol_library: Optional[Dict[str, Image.Image]] = None,
     auto_match_keys: Optional[List[str]] = None,
+    officer_sig_b64: Optional[str] = None,
+    use_in_app_esign: bool = True,
 ) -> Tuple[bool, str, Optional[Dict], Optional[Dict]]:
     """Level 3 (Approving Officer): Final approval & publication directly from the locked SSE+ASTE snapshot."""
     off_cand = str(officer_name or "").strip()
@@ -4122,12 +4643,50 @@ def vc_officer_approve_pending(
             except Exception:
                 pass
 
-    ts_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_dt = datetime.datetime.now()
+    ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    date_str = now_dt.strftime("%d-%m-%Y")
     off_clean = str(officer_name or "").strip() or str(snap_meta.get("APPROVED_BY", "")).strip() or "DY.CSTE/C/BBS"
     orig_off = str(pw.get("forwarded_to_officer", "") or "").strip()
-    off_rem = str(officer_remarks or "").strip() or "Approved & published"
+    is_esign_final = bool(
+        use_in_app_esign
+        and not signed_pdf_bytes
+        and (
+            "in-app e-signature" in str(pw.get("signature_mode", "") or "").lower()
+            or bool(officer_sig_b64)
+            or bool(pw.get("signatures"))
+        )
+    )
+    off_rem = str(officer_remarks or "").strip() or (
+        "e-Signed in app, approved & published" if is_esign_final else "Approved & published"
+    )
     if orig_off and orig_off.upper() != off_clean.upper():
         off_rem = f"{off_rem} [Acting for {orig_off}]"
+    final_sigs = dict(pw.get("signatures") or snap_data.get("signatures") or {})
+    if is_esign_final:
+        if "sse" not in final_sigs and pw.get("sse_checked_by"):
+            final_sigs["sse"] = {
+                "by": pw.get("sse_checked_by", ""),
+                "at": pw.get("sse_checked_at", ""),
+                "date": str(pw.get("sse_checked_at", ""))[:10],
+                "mode": "in_app_esign",
+                "sig_b64": "",
+            }
+        if "aste" not in final_sigs and pw.get("aste_verified_by"):
+            final_sigs["aste"] = {
+                "by": pw.get("aste_verified_by", ""),
+                "at": pw.get("aste_verified_at", ""),
+                "date": str(pw.get("aste_verified_at", ""))[:10],
+                "mode": "in_app_esign",
+                "sig_b64": "",
+            }
+        final_sigs["approver"] = {
+            "by": off_clean,
+            "at": ts_str,
+            "date": date_str,
+            "mode": "in_app_esign",
+            "sig_b64": str(officer_sig_b64 or "").strip(),
+        }
     audit_trail = list(pw.get("audit_trail") or [])
     audit_trail.append({
         "stage": "APPROVED",
@@ -4150,6 +4709,7 @@ def vc_officer_approve_pending(
         "audit_trail": audit_trail,
         "signing_full_hash": pw.get("draft_full_hash", ""),
         "signing_short_hash": pw.get("draft_short_hash", ""),
+        "signatures": final_sigs,
     }
 
     alt_already_done = bool(pw.get("alt_already_appended", False))
@@ -4160,7 +4720,7 @@ def vc_officer_approve_pending(
         alterations=snap_alts,
         publisher_name=off_clean,
         particulars=pw.get("particulars", ""),
-        signature_mode=pw.get("signature_mode", SIGNATURE_MODE_OPTIONS[0]),
+        signature_mode=(SIGNATURE_MODE_OPTIONS[0] if is_esign_final else pw.get("signature_mode", SIGNATURE_MODE_OPTIONS[0])),
         auto_append_alt=(False if alt_already_done else bool(pw.get("auto_append_alt", True))),
         symbol_placement=str(rs.get("symbol_placement", "replace")),
         group_style=str(rs.get("group_style", "detached_bracket")),
@@ -5462,6 +6022,68 @@ def vc_build_master_register_xlsx(
 # ---------------------------------------------------------------------------
 # ReportLab A3 Landscape PDF Engine (E.Co.R. / MRDL CTR Layout)
 # ---------------------------------------------------------------------------
+def _draw_titleblock_signature(
+    c: canvas.Canvas,
+    x_left: float,
+    x_right: float,
+    y_bot: float,
+    y_top: float,
+    sig_rec: Optional[Dict],
+):
+    """Stamp an officer's in-app e-Signature image + verification date cleanly inside a title-block box."""
+    if not isinstance(sig_rec, dict) or not sig_rec:
+        return
+    if str(sig_rec.get("mode", "")).lower() == "hard_copy" and not sig_rec.get("sig_b64"):
+        return
+    box_w = max(10.0, (x_right - x_left) - 6.0)
+    box_h = max(10.0, (y_top - y_bot) - 2.0)
+    cx = (x_left + x_right) / 2.0
+    dt_raw = str(sig_rec.get("date", "") or str(sig_rec.get("at", ""))[:10]).strip()
+    by_txt = str(sig_rec.get("by", "")).strip()
+    sig_b64 = str(sig_rec.get("sig_b64", "") or "").strip()
+
+    date_band_h = 8.5
+    img_drawn = False
+    if sig_b64:
+        try:
+            raw_png = base64.b64decode(sig_b64)
+            with Image.open(io.BytesIO(raw_png)) as im_s:
+                im_rgba = im_s.convert("RGBA")
+                aspect = im_rgba.width / max(1.0, float(im_rgba.height))
+                avail_h = max(8.0, box_h - date_band_h - 3.0)
+                avail_w = box_w - 4.0
+                dw = min(avail_w, avail_h * aspect)
+                dh = dw / max(0.05, aspect)
+                if dh > avail_h:
+                    dh = avail_h
+                    dw = dh * aspect
+                iy = y_bot + date_band_h + max(1.0, (avail_h - dh) / 2.0)
+                c.drawImage(ImageReader(im_rgba), cx - dw / 2.0, iy, width=dw, height=dh, mask="auto")
+                img_drawn = True
+        except Exception:
+            img_drawn = False
+
+    if not img_drawn and by_txt:
+        # Clean typographic PIN e-Signed stamp when officer signed without a custom ink image
+        c.saveState()
+        c.setFillColorRGB(0.06, 0.16, 0.36)
+        fsize = 7.4
+        lbl = by_txt[:20]
+        while fsize > 5.4 and _measure_pdf_text_width_pt(lbl, fsize, "Times-BoldItalic") > box_w - 2.0:
+            fsize -= 0.4
+        c.setFont("Times-BoldItalic", fsize)
+        c.drawCentredString(cx, y_bot + date_band_h + (box_h - date_band_h) * 0.42, lbl)
+        c.restoreState()
+
+    stamp_txt = f"e-Signed {dt_raw}" if dt_raw else "e-Signed"
+    c.saveState()
+    c.setFillColorRGB(0.18, 0.28, 0.36)
+    c.setFont("Helvetica", 4.9)
+    c.drawCentredString(cx, y_bot + 2.4, stamp_txt[:24])
+    c.restoreState()
+    c.setFillColor(colors.black)
+
+
 def draw_mrdl_frame(
     c: canvas.Canvas,
     meta: Dict[str, str],
@@ -5665,6 +6287,16 @@ def draw_mrdl_frame(
     c.drawCentredString((xs[4] + xs[5]) / 2, hdr_y + 4.5, "APPROVED")
     c.setFont("Helvetica", 7.0)
     c.drawCentredString((xs[4] + xs[5]) / 2, inner_y + 4.5, str(meta.get("APPROVED_BY", ""))[:24])
+
+    # Stamp In-App e-Signatures cleanly inside CHECKED (SSE Left, ASTE/DSTE Right) & APPROVED boxes
+    tb_sigs = (vc_stamp or {}).get("signatures") if isinstance(vc_stamp, dict) else None
+    if isinstance(tb_sigs, dict) and tb_sigs:
+        if tb_sigs.get("sse"):
+            _draw_titleblock_signature(c, xs[3], mid_chk, desig_y, hdr_y, tb_sigs.get("sse"))
+        if tb_sigs.get("aste"):
+            _draw_titleblock_signature(c, mid_chk, xs[4], desig_y, hdr_y, tb_sigs.get("aste"))
+        if tb_sigs.get("approver"):
+            _draw_titleblock_signature(c, xs[4], xs[5], desig_y, hdr_y, tb_sigs.get("approver"))
 
     # Box 5: LOCATION & DRAWING TITLE
     cx5 = (xs[5] + xs[6]) / 2
@@ -9128,6 +9760,7 @@ def _vc_build_inline_preview_images(
             (vc_stamp or {}).get("status", ""),
             (vc_stamp or {}).get("rev", ""),
             (vc_stamp or {}).get("short_hash", ""),
+            tuple(sorted((k, (v or {}).get("at", ""), bool((v or {}).get("sig_b64"))) for k, v in ((vc_stamp or {}).get("signatures") or {}).items())),
         ),
     )
 
@@ -9241,28 +9874,46 @@ def _render_public_qr_verification_view() -> bool:
             else:
                 st.write("No approved revision found in central repository.")
 
+        entry_qr = res.get("entry") or {}
         latest = res.get("latest_rev")
+        matched = res.get("matched_rev")
+        pw_qr = entry_qr.get("pending_workflow") if isinstance(entry_qr.get("pending_workflow"), dict) else None
         if latest:
-            has_signed = bool(latest.get("drive_signed_file_id") or latest.get("signed_pdf_path"))
-            has_approved = bool(latest.get("drive_approved_file_id") or latest.get("approved_pdf_path"))
-            if has_signed or has_approved:
-                pdf_raw, pdf_fname, dl_err = _vc_fetch_revision_pdf(latest, prefer="signed")
-                btn_lbl = (
-                    f"Download Latest Signed A3 PDF ({latest.get('rev')})"
-                    if has_signed
-                    else f"Download Latest Approved A3 PDF ({latest.get('rev')})"
+            pdf_raw, pdf_fname, src_lbl = _vc_get_verified_pdf_bytes(entry_qr, rev_rec=latest)
+            if pdf_raw:
+                st.download_button(
+                    f"Download Latest Approved A3 PDF ({latest.get('rev')} · {latest.get('short_hash', '')})",
+                    data=pdf_raw,
+                    file_name=pdf_fname,
+                    mime="application/pdf",
+                    type="primary",
+                    width="stretch",
+                    key="qr_dl_latest_verified_pdf",
                 )
-                if pdf_raw:
-                    st.download_button(
-                        btn_lbl,
-                        data=pdf_raw,
-                        file_name=pdf_fname,
-                        mime="application/pdf",
-                        type="primary",
-                        width="stretch",
-                    )
-                elif dl_err:
-                    st.caption(f"Archived PDF unavailable: {dl_err}")
+            elif src_lbl:
+                st.caption(f"Verified PDF unavailable: {src_lbl}")
+        if verdict == "SUPERSEDED" and matched and (not latest or matched.get("rev") != latest.get("rev")):
+            old_raw, old_fname, _ = _vc_get_verified_pdf_bytes(entry_qr, rev_rec=matched)
+            if old_raw:
+                st.download_button(
+                    f"Download Scanned Older Copy ({matched.get('rev')} · {matched.get('short_hash', '')})",
+                    data=old_raw,
+                    file_name=old_fname,
+                    mime="application/pdf",
+                    width="stretch",
+                    key="qr_dl_matched_old_pdf",
+                )
+        elif verdict == "PENDING_WORKFLOW" and pw_qr:
+            pw_raw, pw_fname, _ = _vc_get_verified_pdf_bytes(entry_qr, pending_wf=pw_qr)
+            if pw_raw:
+                st.download_button(
+                    f"Download Verified In-Progress Page ({pw_qr.get('target_rev', '')} · Under Checking)",
+                    data=pw_raw,
+                    file_name=pw_fname,
+                    mime="application/pdf",
+                    width="stretch",
+                    key="qr_dl_pending_pdf",
+                )
 
     if st.button("Open Full CTR Studio Workbench", width="stretch"):
         st.session_state["_exit_verify_mode"] = True
@@ -10870,6 +11521,88 @@ def main():
                         else:
                             st.warning(f"**⚠️ {last_vres['title']}**  \n{last_vres['detail']}")
 
+                        # ---- DOWNLOAD & PREVIEW THE VERIFIED PAGE DIRECTLY IN VERIFY TAB ----
+                        v_entry = last_vres.get("entry") or {}
+                        v_matched = last_vres.get("matched_rev")
+                        v_latest = last_vres.get("latest_rev")
+                        v_pw = v_entry.get("pending_workflow") if isinstance(v_entry.get("pending_workflow"), dict) else None
+                        v_syms = prepare_symbols_for_render(all_symbols, st.session_state.get("symbol_ink_mode", "dark_crisp"))
+
+                        primary_pdf, primary_fname, primary_lbl, primary_drive_url = None, "", "", ""
+                        secondary_pdf, secondary_fname, secondary_lbl = None, "", ""
+
+                        if vd == "VALID_LATEST" and v_latest:
+                            primary_pdf, primary_fname, _ = _vc_get_verified_pdf_bytes(
+                                v_entry, rev_rec=v_latest, symbol_library=v_syms, auto_match_keys=custom_symbol_keys
+                            )
+                            primary_lbl = f"Download Verified A3 PDF ({v_latest.get('rev', '')} · {v_latest.get('short_hash', '')})"
+                            primary_drive_url = str(v_latest.get("drive_signed_url") or v_latest.get("drive_approved_url") or "").strip()
+                        elif vd == "SUPERSEDED":
+                            if v_latest:
+                                primary_pdf, primary_fname, _ = _vc_get_verified_pdf_bytes(
+                                    v_entry, rev_rec=v_latest, symbol_library=v_syms, auto_match_keys=custom_symbol_keys
+                                )
+                                primary_lbl = f"Download Latest Approved A3 PDF ({v_latest.get('rev', '')} · {v_latest.get('short_hash', '')})"
+                                primary_drive_url = str(v_latest.get("drive_signed_url") or v_latest.get("drive_approved_url") or "").strip()
+                            if v_matched and (not v_latest or v_matched.get("rev") != v_latest.get("rev")):
+                                secondary_pdf, secondary_fname, _ = _vc_get_verified_pdf_bytes(
+                                    v_entry, rev_rec=v_matched, symbol_library=v_syms, auto_match_keys=custom_symbol_keys
+                                )
+                                secondary_lbl = f"Download Verified Older Page ({v_matched.get('rev', '')} · {v_matched.get('short_hash', '')})"
+                        elif vd == "PENDING_WORKFLOW" and v_pw:
+                            primary_pdf, primary_fname, _ = _vc_get_verified_pdf_bytes(
+                                v_entry, pending_wf=v_pw, symbol_library=v_syms, auto_match_keys=custom_symbol_keys
+                            )
+                            primary_lbl = f"Download Verified In-Progress Page ({v_pw.get('target_rev', '')} · {v_pw.get('draft_short_hash', '')})"
+                            if v_latest:
+                                secondary_pdf, secondary_fname, _ = _vc_get_verified_pdf_bytes(
+                                    v_entry, rev_rec=v_latest, symbol_library=v_syms, auto_match_keys=custom_symbol_keys
+                                )
+                                secondary_lbl = f"Download Latest Approved Page ({v_latest.get('rev', '')} · {v_latest.get('short_hash', '')})"
+                        elif v_latest:
+                            primary_pdf, primary_fname, _ = _vc_get_verified_pdf_bytes(
+                                v_entry, rev_rec=v_latest, symbol_library=v_syms, auto_match_keys=custom_symbol_keys
+                            )
+                            primary_lbl = f"Download Latest Official Approved A3 PDF ({v_latest.get('rev', '')} · {v_latest.get('short_hash', '')})"
+                            primary_drive_url = str(v_latest.get("drive_signed_url") or v_latest.get("drive_approved_url") or "").strip()
+
+                        if primary_pdf or secondary_pdf:
+                            dcol1, dcol2 = st.columns([2.2, 1.0], vertical_alignment="center")
+                            if primary_pdf:
+                                dcol1.download_button(
+                                    primary_lbl,
+                                    data=primary_pdf,
+                                    file_name=primary_fname,
+                                    mime="application/pdf",
+                                    type="primary",
+                                    width="stretch",
+                                    key=f"vc_verify_dl_primary_{last_vres.get('dkey', '')}_{vd}",
+                                )
+                            show_v_prev = dcol2.toggle(
+                                "Preview Verified Page",
+                                value=False,
+                                key=f"vc_verify_prev_tog_{last_vres.get('dkey', '')}",
+                            )
+                            if secondary_pdf:
+                                st.download_button(
+                                    secondary_lbl,
+                                    data=secondary_pdf,
+                                    file_name=secondary_fname,
+                                    mime="application/pdf",
+                                    width="stretch",
+                                    key=f"vc_verify_dl_secondary_{last_vres.get('dkey', '')}_{vd}",
+                                )
+                            if primary_drive_url:
+                                st.caption(f"[Open Verified PDF in Google Drive]({primary_drive_url})")
+                            if show_v_prev:
+                                prev_src = primary_pdf or secondary_pdf
+                                if prev_src and HAS_PYPDFIUM2:
+                                    v_prev_imgs = render_pdf_preview_bytes(prev_src, scale=1.2)
+                                    for vp_i, vp_img in enumerate(v_prev_imgs):
+                                        st.image(vp_img, caption=f"Verified Page {vp_i + 1}", width="stretch")
+                                else:
+                                    st.caption("Preview image unavailable — please use the Download button above to inspect the PDF.")
+
             # ---- SHARED ON-DEMAND PANEL: REVISION HISTORY & DIFF ----
             def _render_revision_history_panel(allow_close: bool = True, key_suffix: str = "drawer"):
                 with st.container(border=True):
@@ -10999,10 +11732,143 @@ def main():
                                 else:
                                     st.warning(e1 or e2)
 
+            # ---- SHARED ON-DEMAND PANEL: MY e-SIGNATURE SETUP (UPLOAD / DRAW / QUICK-GENERATE) ----
+            def _render_my_esignature_panel():
+                if not auth_user:
+                    return
+                cur_role = auth_user["role"]
+                cur_desig = auth_user["designation"]
+                cur_name = auth_user.get("name", "") or cur_desig
+                with st.container(border=True):
+                    sh1, sh2 = st.columns([4.0, 0.7], vertical_alignment="center")
+                    sh1.markdown(
+                        f'<div class="nav-eyebrow">My e-Signature — {cur_desig} ({auth_user["role_label"]})</div>',
+                        unsafe_allow_html=True,
+                    )
+                    if sh2.button("✕ Close", width="stretch", key="vc_btn_close_sig_drawer"):
+                        st.session_state["_vc_active_tool_drawer"] = ""
+                        st.rerun()
+                    st.caption(
+                        "Save your handwritten signature once (stored privately in Google Drive). "
+                        "Every time you click **e-Sign & Forward / Approve**, CTR Studio stamps your signature & date "
+                        "directly into your title-block box on the A3 PDF — 100% paperless, no download or re-upload needed."
+                    )
+                    saved_b64, sig_err = vc_load_user_signature(cur_role, cur_desig)
+                    if sig_err:
+                        st.warning(f"Signature vault notice: {sig_err}")
+
+                    sc1, sc2 = st.columns([1.15, 2.25], vertical_alignment="top")
+                    with sc1:
+                        st.markdown("**Current Saved Signature**")
+                        if saved_b64:
+                            try:
+                                st.image(base64.b64decode(saved_b64), width=230)
+                                st.caption("Active — stamped automatically when you e-Sign.")
+                                if st.button("Remove Saved Signature", width="stretch", key="vc_btn_del_mysig"):
+                                    ok_d, msg_d = vc_delete_user_signature(cur_role, cur_desig)
+                                    if ok_d:
+                                        st.toast(msg_d, icon="🗑️")
+                                        st.rerun()
+                                    else:
+                                        st.error(msg_d)
+                            except Exception:
+                                st.caption("Saved signature preview unavailable.")
+                        else:
+                            st.info("No signature image saved yet. Upload a photo, draw on screen, or generate a quick ink signature on the right.")
+
+                    with sc2:
+                        st_up, st_draw, st_gen = st.tabs([
+                            "1 · Upload Image",
+                            "2 · Draw on Screen",
+                            "3 · Quick Ink Signature",
+                        ])
+                        with st_up:
+                            ink_choice = st.radio(
+                                "Cleaned Ink Color",
+                                options=["Blue-Black Ink", "Pure Black"],
+                                horizontal=True,
+                                key="vc_sig_ink_up",
+                            )
+                            ink_rgb = (15, 36, 84) if "Blue" in ink_choice else (17, 24, 39)
+                            sig_up = st.file_uploader(
+                                "Upload signature photo or transparent PNG (white paper background is automatically removed)",
+                                type=["png", "jpg", "jpeg", "webp"],
+                                key="vc_sig_file_up",
+                            )
+                            if st.button("Clean & Save Uploaded Signature", type="primary", width="stretch", key="vc_btn_save_up_sig"):
+                                if sig_up is None:
+                                    st.warning("Please select a signature image file first.")
+                                else:
+                                    try:
+                                        cleaned_png = _clean_signature_image_bytes(sig_up.getvalue(), ink_rgb=ink_rgb)
+                                        ok_sv, msg_sv = vc_save_user_signature(cur_role, cur_desig, cleaned_png)
+                                        if ok_sv:
+                                            st.success(msg_sv)
+                                            st.toast("e-Signature saved!", icon="✍️")
+                                            st.rerun()
+                                        else:
+                                            st.error(msg_sv)
+                                    except Exception as exc:
+                                        st.error(f"Could not process signature image: {exc}")
+
+                        with st_draw:
+                            _render_signature_draw_pad_html(f"{_vc_sig_key(cur_role, cur_desig)}.png")
+                            drawn_up = st.file_uploader(
+                                "Drop the downloaded PNG from the draw pad above",
+                                type=["png"],
+                                key="vc_sig_drawn_up",
+                            )
+                            if st.button("Save Drawn Signature", type="primary", width="stretch", key="vc_btn_save_drawn_sig"):
+                                if drawn_up is None:
+                                    st.warning("Please download your drawn PNG above and drop it here.")
+                                else:
+                                    try:
+                                        cleaned_png = _clean_signature_image_bytes(drawn_up.getvalue(), ink_rgb=(15, 36, 84))
+                                        ok_sv, msg_sv = vc_save_user_signature(cur_role, cur_desig, cleaned_png)
+                                        if ok_sv:
+                                            st.success(msg_sv)
+                                            st.toast("Drawn e-Signature saved!", icon="✍️")
+                                            st.rerun()
+                                        else:
+                                            st.error(msg_sv)
+                                    except Exception as exc:
+                                        st.error(f"Could not save drawn signature: {exc}")
+
+                        with st_gen:
+                            gen_txt = st.text_input(
+                                "Name or Initials for Calligraphic Ink Signature",
+                                value=cur_name,
+                                key="vc_sig_gen_txt",
+                            )
+                            gen_ink = st.radio(
+                                "Ink Color",
+                                options=["Blue-Black Ink", "Pure Black"],
+                                horizontal=True,
+                                key="vc_sig_ink_gen",
+                            )
+                            gen_rgb = (15, 36, 84) if "Blue" in gen_ink else (17, 24, 39)
+                            if gen_txt.strip():
+                                try:
+                                    prev_png = _generate_typed_signature_png(gen_txt.strip(), ink_rgb=gen_rgb)
+                                    st.image(prev_png, caption="Preview", width=210)
+                                    if st.button("Use & Save This Ink Signature", type="primary", width="stretch", key="vc_btn_save_gen_sig"):
+                                        ok_sv, msg_sv = vc_save_user_signature(cur_role, cur_desig, prev_png)
+                                        if ok_sv:
+                                            st.success(msg_sv)
+                                            st.toast("Ink e-Signature saved!", icon="✍️")
+                                            st.rerun()
+                                        else:
+                                            st.error(msg_sv)
+                                except Exception as exc:
+                                    st.error(f"Preview error: {exc}")
+
             # ---- SHARED ON-DEMAND POPOVER CONTENT: MORE TOOLS, DRIVE & ADMIN ----
             def _render_more_menu(is_signed_in: bool):
                 if is_signed_in:
                     st.markdown("**On-Demand Tools**")
+                    if st.button("My e-Signature (Upload / Draw)", width="stretch", key="vc_menu_open_sig"):
+                        st.session_state["_vc_active_tool_drawer"] = "signature"
+                        st.rerun()
                     if st.button("Site Cross-Check (QR / Hash / PDF)", width="stretch", key="vc_menu_open_verify"):
                         st.session_state["_vc_active_tool_drawer"] = "verify"
                         st.rerun()
@@ -11100,7 +11966,7 @@ def main():
 
             with st.container(border=True):
                 if auth_user:
-                    hb1, hb2, hb3, hb4 = st.columns([3.2, 0.45, 0.95, 0.85], vertical_alignment="center")
+                    hb1, hb_sig, hb2, hb3, hb4 = st.columns([2.6, 1.05, 0.42, 0.85, 0.82], vertical_alignment="center")
                     stns_badge = ""
                     if st.session_state.get("_vc_look_after_mode"):
                         stns_badge = (
@@ -11122,9 +11988,19 @@ def main():
                         f'{stns_badge}</div>',
                         unsafe_allow_html=True,
                     )
+                    sig_drawer_open = (st.session_state.get("_vc_active_tool_drawer", "") == "signature")
+                    if hb_sig.button(
+                        "✕ Close e-Sign" if sig_drawer_open else "My e-Signature",
+                        width="stretch",
+                        key="vc_btn_hdr_mysig",
+                        help="Upload, draw, or generate your in-app e-Signature",
+                    ):
+                        st.session_state["_vc_active_tool_drawer"] = "" if sig_drawer_open else "signature"
+                        st.rerun()
                     if hb2.button("↻", width="stretch", key="vc_btn_refresh_reg", help="Refresh cloud registry"):
                         st.session_state.pop("_vc_snapshot_cache", None)
                         st.session_state.pop("_vc_rev_pdf_cache", None)
+                        st.session_state.pop("_vc_user_sig_cache", None)
                         vc_load_registry(force_refresh=True, station=str(live_meta_vc.get("STATION", "")).strip())
                         st.toast("Refreshed.", icon="🔄")
                         st.rerun()
@@ -11179,6 +12055,8 @@ def main():
                 _render_site_crosscheck_panel()
             elif active_drawer == "history":
                 _render_revision_history_panel(allow_close=True, key_suffix="drawer")
+            elif active_drawer == "signature":
+                _render_my_esignature_panel()
 
             # ===============================================================
             # BRANCH A: GUEST / DRAFTER — CLEAN FOCUSED SIGN-IN CARD
@@ -11546,6 +12424,7 @@ def main():
                                     sign_stamp.get("rev", ""),
                                     sign_stamp.get("short_hash", ""),
                                     sign_stamp.get("qr_payload", ""),
+                                    tuple(sorted((k, (v or {}).get("at", ""), bool((v or {}).get("sig_b64"))) for k, v in (sign_stamp.get("signatures") or {}).items())),
                                 ),
                             )
                             pdf_b = _get_cached_artifact(
@@ -11561,7 +12440,23 @@ def main():
                             )
                             return pdf_b, fname_out
 
-                        # CASE 1: SSE — LEVEL 1 CHECK, HARD COPY SIGNING & FORWARD TO ASTE/DSTE
+                        # Load officer's saved in-app e-Signature once per session (cached)
+                        my_saved_sig_b64, _ = vc_load_user_signature(my_role, my_desig)
+
+                        def _render_inline_esign_chip(key_sfx: str):
+                            es1, es2 = st.columns([2.8, 1.0], vertical_alignment="center")
+                            if my_saved_sig_b64:
+                                es1.caption(f"✍️ **In-App e-Signature Ready** for `{my_desig}` — your saved ink signature & date will be stamped directly into the A3 title block.")
+                                if es2.button("Change Signature", width="stretch", key=f"vc_btn_ch_sig_{key_sfx}"):
+                                    st.session_state["_vc_active_tool_drawer"] = "signature"
+                                    st.rerun()
+                            else:
+                                es1.caption(f"✍️ **PIN e-Signature Active** for `{my_desig}` (no custom ink image saved yet — will stamp your calligraphic designation & date, or upload/draw yours once).")
+                                if es2.button("Setup Ink Signature", width="stretch", key=f"vc_btn_set_sig_{key_sfx}"):
+                                    st.session_state["_vc_active_tool_drawer"] = "signature"
+                                    st.rerun()
+
+                        # CASE 1: SSE — LEVEL 1 e-SIGN & FORWARD ONLINE TO ASTE/DSTE
                         if my_role == "SSE":
                             if active_pw_stage in ("PENDING_ASTE", "PENDING_APPROVAL"):
                                 target_who = _vc_item_pending_with(active_pw) or (
@@ -11569,17 +12464,26 @@ def main():
                                 )
                                 rev_tag = str((active_pw or {}).get("target_rev", "") or cur_stamp.get("rev", ""))
                                 hash_tag = str((active_pw or {}).get("draft_short_hash", "") or cur_stamp.get("short_hash", ""))
-                                st.success(
-                                    f"Forwarded **{rev_tag}** (`{hash_tag}`) to **`{target_who}`** ({vc_format_stage_label(active_pw_stage)}). "
-                                    "Please download the clean watermark-free A3 signing copy below, sign in ink, and send it physically to ASTE/DSTE."
-                                )
+                                is_pw_esign = "in-app e-signature" in str((active_pw or {}).get("signature_mode", "") or "").lower()
+                                if is_pw_esign:
+                                    st.success(
+                                        f"e-Signed & forwarded **{rev_tag}** (`{hash_tag}`) online to **`{target_who}`** ({vc_format_stage_label(active_pw_stage)}). "
+                                        "No printing or re-uploading is required — you may optionally download the e-Signed A3 copy below for reference."
+                                    )
+                                    dl_btn_lbl = f"Download e-Signed A3 Copy ({rev_tag} · {hash_tag})"
+                                else:
+                                    st.success(
+                                        f"Forwarded **{rev_tag}** (`{hash_tag}`) to **`{target_who}`** ({vc_format_stage_label(active_pw_stage)}). "
+                                        "Please download the clean watermark-free A3 signing copy below, sign in ink, and send it physically to ASTE/DSTE."
+                                    )
+                                    dl_btn_lbl = f"Download Clean A3 PDF for Signing ({rev_tag} · {hash_tag})"
                                 c_pdf, c_fname = _build_clean_signing_pdf_bytes()
                                 st.download_button(
-                                    f"Download Clean A3 PDF for Signing ({rev_tag} · {hash_tag})",
+                                    dl_btn_lbl,
                                     data=c_pdf,
                                     file_name=c_fname,
                                     mime="application/pdf",
-                                    type="primary",
+                                    type=("secondary" if is_pw_esign else "primary"),
                                     width="stretch",
                                     key=f"vc_dl_clean_sign_{cur_stamp['drg_key']}_{rev_tag}",
                                 )
@@ -11589,13 +12493,10 @@ def main():
                                         f"**Returned by {vc_format_role_label(active_pw.get('returned_role', ''))} (`{active_pw.get('returned_by')}`):** "
                                         f"{active_pw.get('return_remarks', '')}"
                                     )
-                                st.caption(
-                                    "Step 1: Forward online below to lock this revision and remove the DRAFT watermark. "
-                                    "Step 2: Print the clean A3 signing copy, sign in ink, and send it physically to ASTE/DSTE."
-                                )
+                                _render_inline_esign_chip("sse")
                                 f1, f2 = st.columns(2)
                                 aste_pref = str((active_pw or {}).get("forwarded_to_aste", "") or live_meta_vc.get("CHECKED_2", "") or "ASTE/C/BBS")
-                                fwd_aste = _pick_designation(f1, "Forward Hard Copy & Online To (ASTE/DSTE)", "ASTE", aste_pref, f"vc_fwd_aste_{ver}_{selected_idx}")
+                                fwd_aste = _pick_designation(f1, "Forward Online To (ASTE/DSTE)", "ASTE", aste_pref, f"vc_fwd_aste_{ver}_{selected_idx}")
                                 pub_part = f2.text_input(
                                     "Particulars of Alteration",
                                     value=str((active_pw or {}).get("particulars", "")) if active_pw_stage == "RETURNED" else "",
@@ -11604,14 +12505,20 @@ def main():
                                 )
                                 f3, f4, f5 = st.columns([1.4, 1.15, 0.85], vertical_alignment="bottom")
                                 sse_rem = f3.text_input(
-                                    "Checking / Dispatch Remarks (Optional)",
-                                    placeholder="e.g., Checked & clean hard copy sent to ASTE/DSTE",
+                                    "Checking Remarks (Optional)",
+                                    placeholder="e.g., Checked & e-Signed, forwarded to ASTE/DSTE",
                                     key="vc_sse_rem",
                                 )
-                                pub_sig_mode = f4.selectbox("Final Signed Copy Mode", options=SIGNATURE_MODE_OPTIONS, index=0, key="vc_pub_sig_mode")
+                                pub_sig_mode = f4.selectbox("Signing Mode", options=SIGNATURE_MODE_OPTIONS, index=0, key="vc_pub_sig_mode")
                                 pub_append_alt = f5.checkbox("Auto-append Alt row", value=True, key="vc_pub_append_alt")
 
-                                if st.button(f"SSE Check & Forward to {fwd_aste or 'ASTE/DSTE'}", type="primary", width="stretch", key="vc_btn_sse_fwd"):
+                                is_sse_esign = "in-app e-signature" in str(pub_sig_mode).lower()
+                                sse_btn_lbl = (
+                                    f"e-Sign & Forward Online to {fwd_aste or 'ASTE/DSTE'}"
+                                    if is_sse_esign
+                                    else f"SSE Check & Forward to {fwd_aste or 'ASTE/DSTE'}"
+                                )
+                                if st.button(sse_btn_lbl, type="primary", width="stretch", key="vc_btn_sse_fwd"):
                                     ok_s, msg_s, _ = vc_sse_submit_for_checking(
                                         entered_pin=my_pin,
                                         meta=live_meta_vc,
@@ -11629,6 +12536,7 @@ def main():
                                         symbol_adjustments=st.session_state["symbol_adjustments"],
                                         sheet_id=selected_idx,
                                         forward_to_aste=fwd_aste,
+                                        sse_sig_b64=my_saved_sig_b64,
                                     )
                                     if ok_s:
                                         last_fwd = st.session_state.get("_vc_last_sse_forward") or {}
@@ -11639,15 +12547,19 @@ def main():
                                             st.session_state["data_version"] += 1
                                             _refresh_undo_checkpoint()
                                         st.session_state["_vc_workflow_context_active"] = True
-                                        # Keep action workspace open so SSE immediately sees the Download Clean A3 PDF button
                                         st.session_state["_vc_show_action_workspace"] = True
                                         st.session_state["_vc_inbox_expanded"] = False
-                                        st.toast(f"Forwarded to {fwd_aste or 'ASTE/DSTE'} — clean A3 PDF ready for printing.", icon="✅")
+                                        st.toast(
+                                            f"e-Signed & forwarded online to {fwd_aste or 'ASTE/DSTE'}."
+                                            if is_sse_esign
+                                            else f"Forwarded to {fwd_aste or 'ASTE/DSTE'} — clean A3 PDF ready.",
+                                            icon="✅",
+                                        )
                                         st.rerun()
                                     else:
                                         st.error(msg_s)
 
-                        # CASE 2: ASTE/DSTE — LEVEL 2 CHECK, HARD COPY SIGNING & FORWARD TO DY.CSTE/SR.DSTE
+                        # CASE 2: ASTE/DSTE — LEVEL 2 e-SIGN & FORWARD ONLINE TO DY.CSTE/SR.DSTE
                         elif my_role == "ASTE":
                             if active_pw_stage != "PENDING_ASTE":
                                 st.info(
@@ -11656,24 +12568,33 @@ def main():
                                 )
                             else:
                                 tagged_aste = str(active_pw.get("forwarded_to_aste", "") or active_pw.get("pending_with_user", "") or "").strip()
+                                is_pw_esign_a = "in-app e-signature" in str(active_pw.get("signature_mode", "") or "").lower()
                                 st.caption(
                                     f"Sent by **{active_pw.get('sse_checked_by', '—')}** ({str(active_pw.get('sse_checked_at', ''))[:16]}) · "
                                     f"Particulars: *{active_pw.get('particulars', '—')}* · SSE Remarks: *{active_pw.get('sse_remarks', '—')}*"
                                 )
                                 if tagged_aste and tagged_aste.upper() != my_desig.upper():
                                     st.caption(f"ℹ️ Look-after mode: `{my_desig}` acting on behalf of `{tagged_aste}` (logged in audit trail).")
-                                st.caption("Please check the drawing, sign the physical hard copy received from SSE and send it to Dy.CSTE/Sr.DSTE, then forward it online below.")
+                                if is_pw_esign_a:
+                                    _render_inline_esign_chip("aste")
+                                else:
+                                    st.caption("Please check the drawing, sign the physical hard copy received from SSE and send it to Dy.CSTE/Sr.DSTE, then forward it online below.")
 
                                 a1, a2 = st.columns(2)
                                 off_pref = str(live_meta_vc.get("APPROVED_BY", "") or "DY.CSTE/C/BBS")
-                                fwd_officer = _pick_designation(a1, "Forward Hard Copy & Online To (Dy.CSTE/Sr.DSTE)", "APPROVER", off_pref, f"vc_fwd_off_{ver}_{selected_idx}")
+                                fwd_officer = _pick_designation(a1, "Forward Online To (Dy.CSTE/Sr.DSTE)", "APPROVER", off_pref, f"vc_fwd_off_{ver}_{selected_idx}")
                                 aste_rem = a2.text_input(
                                     "Remarks (Please enter remarks if returning to SSE)",
-                                    placeholder="e.g., Checked & signed hard copy sent to Dy.CSTE/Sr.DSTE",
+                                    placeholder="e.g., Checked & e-Signed, forwarded to Dy.CSTE/Sr.DSTE",
                                     key="vc_aste_rem",
                                 )
                                 ab1, ab2 = st.columns([1.6, 1.0])
-                                if ab1.button(f"ASTE/DSTE Check & Forward to {fwd_officer or 'Dy.CSTE/Sr.DSTE'}", type="primary", width="stretch", key="vc_btn_aste_fwd"):
+                                aste_btn_lbl = (
+                                    f"e-Sign & Forward Online to {fwd_officer or 'Dy.CSTE/Sr.DSTE'}"
+                                    if is_pw_esign_a
+                                    else f"ASTE/DSTE Check & Forward to {fwd_officer or 'Dy.CSTE/Sr.DSTE'}"
+                                )
+                                if ab1.button(aste_btn_lbl, type="primary", width="stretch", key="vc_btn_aste_fwd"):
                                     ok_v, msg_v, _ = vc_aste_verify_and_forward(
                                         entered_pin=my_pin,
                                         station=cur_stamp.get("station", ""),
@@ -11682,12 +12603,13 @@ def main():
                                         aste_name=my_desig,
                                         aste_remarks=aste_rem,
                                         forward_to_officer=fwd_officer,
+                                        aste_sig_b64=my_saved_sig_b64,
                                     )
                                     if ok_v:
                                         st.session_state["_vc_show_action_workspace"] = False
                                         st.session_state["_vc_inbox_expanded"] = True
                                         st.success(msg_v)
-                                        st.toast(f"Forwarded to {fwd_officer or 'Dy.CSTE/Sr.DSTE'}.", icon="✅")
+                                        st.toast(f"e-Signed & forwarded to {fwd_officer or 'Dy.CSTE/Sr.DSTE'}.", icon="✅")
                                         st.rerun()
                                     else:
                                         st.error(msg_v)
@@ -11711,7 +12633,7 @@ def main():
                                         st.error(msg_r)
                                 c_pdf_a, c_fname_a = _build_clean_signing_pdf_bytes()
                                 st.download_button(
-                                    f"Reprint Clean A3 Signing PDF ({active_pw.get('target_rev', '')})",
+                                    f"Download Current A3 Copy ({active_pw.get('target_rev', '')})",
                                     data=c_pdf_a,
                                     file_name=c_fname_a,
                                     mime="application/pdf",
@@ -11719,30 +12641,41 @@ def main():
                                     key=f"vc_dl_aste_reprint_{cur_stamp['drg_key']}",
                                 )
 
-                        # CASE 3: DY.CSTE/SR.DSTE — LEVEL 3 APPROVE OR UPLOAD SIGNED HARD COPY PDF TO DRIVE
+                        # CASE 3: DY.CSTE/SR.DSTE — LEVEL 3 e-SIGN, APPROVE & AUTO-ARCHIVE SIGNED PDF
                         elif my_role == "APPROVER":
                             if active_pw_stage == "PENDING_APPROVAL":
                                 tagged_off = str(active_pw.get("forwarded_to_officer", "") or active_pw.get("pending_with_user", "") or "").strip()
+                                is_pw_esign_o = "in-app e-signature" in str(active_pw.get("signature_mode", "") or "").lower()
                                 st.caption(
                                     f"SSE: **{active_pw.get('sse_checked_by', '—')}** → ASTE/DSTE: **{active_pw.get('aste_verified_by', '—')}** · "
                                     f"Particulars: *{active_pw.get('particulars', '—')}*"
                                 )
                                 if tagged_off and tagged_off.upper() != my_desig.upper():
                                     st.caption(f"ℹ️ Look-after mode: `{my_desig}` acting on behalf of `{tagged_off}` (logged in audit trail).")
-                                st.caption("Please sign the physical hard copy received from ASTE/DSTE, approve online below, and optionally upload the scanned signed PDF to Drive now (or upload it later from **Pending Signed PDF Upload**).")
+                                if is_pw_esign_o:
+                                    _render_inline_esign_chip("approver")
+                                else:
+                                    st.caption("Sign in-app below (auto-generates & archives the 3-signature PDF directly to Drive), or attach a scanned wet-ink / USB-DSC PDF override.")
 
                                 off_rem = st.text_input(
                                     "Remarks (Please enter remarks if returning to SSE)",
-                                    placeholder="e.g., Hard copy signed & approved for site execution",
+                                    placeholder="e.g., e-Signed & approved for site execution",
                                     key="vc_off_rem",
                                 )
-                                pub_signed_pdf = st.file_uploader(
-                                    "Please upload the scanned signed hard copy / DSC PDF to Drive (Optional now)",
-                                    type=["pdf"],
-                                    key="vc_pub_signed_pdf",
-                                )
+                                pub_signed_pdf = None
+                                with st.expander("Optional: Upload External Scanned Hard Copy / USB-DSC PDF Instead", expanded=(not is_pw_esign_o)):
+                                    pub_signed_pdf = st.file_uploader(
+                                        "Upload externally signed PDF (leave empty to auto-stamp all 3 in-app e-Signatures & archive directly)",
+                                        type=["pdf"],
+                                        key="vc_pub_signed_pdf",
+                                    )
                                 ob1, ob2 = st.columns([1.6, 1.0])
-                                if ob1.button("Dy.CSTE/Sr.DSTE Approve & Publish", type="primary", width="stretch", key="vc_btn_publish"):
+                                app_btn_lbl = (
+                                    "e-Sign, Approve & Publish (Auto-Archive Signed PDF)"
+                                    if pub_signed_pdf is None
+                                    else "Approve & Upload External Signed PDF"
+                                )
+                                if ob1.button(app_btn_lbl, type="primary", width="stretch", key="vc_btn_publish"):
                                     pdf_payload = pub_signed_pdf.getvalue() if pub_signed_pdf is not None else None
                                     pub_render_syms = prepare_symbols_for_render(
                                         all_symbols, st.session_state.get("symbol_ink_mode", "dark_crisp")
@@ -11757,6 +12690,8 @@ def main():
                                         signed_pdf_bytes=pdf_payload,
                                         symbol_library=pub_render_syms,
                                         auto_match_keys=custom_symbol_keys,
+                                        officer_sig_b64=my_saved_sig_b64,
+                                        use_in_app_esign=(pdf_payload is None),
                                     )
                                     if ok_p:
                                         if app_payload:
@@ -11772,7 +12707,7 @@ def main():
                                         st.session_state["_vc_show_action_workspace"] = False
                                         st.session_state["_vc_inbox_expanded"] = True
                                         st.success(msg_p)
-                                        st.toast(f"Approved & Published {new_rec['rev']} ({new_rec['short_hash']}).", icon="✅")
+                                        st.toast(f"e-Signed, Approved & Archived {new_rec['rev']} ({new_rec['short_hash']}).", icon="✅")
                                         st.rerun()
                                     else:
                                         st.error(msg_p)
