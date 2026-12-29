@@ -3318,6 +3318,10 @@ def vc_format_stage_label(stage: str) -> str:
         return "Returned to SSE"
     if su == "APPROVED":
         return "Approved"
+    if su == "SUPERSEDED":
+        return "Superseded"
+    if su == "DRAFT":
+        return "Draft"
     return su or "Draft"
 
 
@@ -3537,7 +3541,6 @@ def vc_sign_in_user(role: str, designation: str, entered_pin: str) -> Tuple[bool
         "stations": stns,
         "pin": str(entered_pin or "").strip(),
     }
-    st.session_state["_vc_look_after_mode"] = False
     st.session_state["_vc_inbox_expanded"] = (role_u != "SSE")
     st.session_state["_vc_show_action_workspace"] = (role_u == "SSE")
     st.session_state["_vc_active_tool_drawer"] = ""
@@ -3548,7 +3551,6 @@ def vc_sign_in_user(role: str, designation: str, entered_pin: str) -> Tuple[bool
 def vc_sign_out_user() -> None:
     """Clear current session sign-in and return to Guest / Drafter mode."""
     st.session_state["_vc_auth"] = None
-    st.session_state["_vc_look_after_mode"] = False
     st.session_state["_vc_show_action_workspace"] = False
     st.session_state["_vc_active_tool_drawer"] = ""
     st.session_state["_vc_inbox_expanded"] = True
@@ -3559,7 +3561,6 @@ def vc_get_personal_pending_items(
     user: Optional[Dict],
     pending_wf: List[Dict],
     pending_sigs: List[Dict],
-    look_after: bool = False,
     tray_mode: str = "Pending With Me",
     station_filter: str = "All Stations",
 ) -> Tuple[List[Dict], List[Dict]]:
@@ -3567,16 +3568,14 @@ def vc_get_personal_pending_items(
     if not user:
         return [], []
     role_lbl = user.get("role_label") or vc_format_role_label(user.get("role", ""))
-    person_arg = "ALL" if look_after else user.get("designation", "")
-    allowed_stns = None if look_after else user.get("stations")
     return vc_filter_person_inbox(
         pending_wf=pending_wf,
         pending_sigs=pending_sigs,
         role_view=role_lbl,
-        selected_person=person_arg,
+        selected_person=user.get("designation", ""),
         tray_mode=tray_mode,
         station_filter=station_filter,
-        allowed_stations=allowed_stns,
+        allowed_stations=user.get("stations"),
     )
 
 
@@ -9288,7 +9287,6 @@ def _init_session_state():
         "vc_subtab": "1 · Checking & Approval",
         "_vc_inbox_expanded": True,
         "_vc_auth": None,
-        "_vc_look_after_mode": False,
         "_vc_show_action_workspace": False,
         "_vc_active_tool_drawer": "",
         "_vc_workflow_context_active": False,
@@ -11031,7 +11029,7 @@ def main():
     div_pending_sigs = vc_get_division_pending_signatures(vc_registry)
     pending_counts = vc_summarize_pending_counts(div_pending_wf, div_pending_sigs)
     my_pending_wf, my_pending_sigs = vc_get_personal_pending_items(
-        auth_user, div_pending_wf, div_pending_sigs, look_after=False, tray_mode="Pending With Me"
+        auth_user, div_pending_wf, div_pending_sigs, tray_mode="Pending With Me"
     )
     my_pending_total = len(my_pending_wf) + len(my_pending_sigs)
 
@@ -12324,14 +12322,9 @@ def main():
 
             with st.container(border=True):
                 if auth_user:
-                    hb1, hb_la, hb_ref, hb_out = st.columns([2.9, 1.25, 0.50, 0.85], vertical_alignment="center")
+                    hb1, hb_ref, hb_out = st.columns([3.85, 0.50, 0.85], vertical_alignment="center")
                     stns_badge = ""
-                    if st.session_state.get("_vc_look_after_mode"):
-                        stns_badge = (
-                            ' <span style="background:#FEF3C7;color:#92400E;border:1px solid #FCD34D;'
-                            'padding:1px 7px;border-radius:999px;font-size:0.71rem;font-weight:600;">Look-After · All Division</span>'
-                        )
-                    elif auth_user.get("stations"):
+                    if auth_user.get("stations"):
                         stns_txt = ", ".join(auth_user["stations"][:4]) + ("…" if len(auth_user["stations"]) > 4 else "")
                         stns_badge = (
                             f' <span style="background:#F1F5F9;color:#334E68;border:1px solid #CBD5E1;'
@@ -12346,13 +12339,6 @@ def main():
                         f'{stns_badge}</div>',
                         unsafe_allow_html=True,
                     )
-                    la_val = hb_la.toggle(
-                        "Look-After Charge",
-                        value=bool(st.session_state.get("_vc_look_after_mode", False)),
-                        help="Turn on when holding additional charge to view all stations and designations for your role.",
-                        key="vc_toggle_look_after",
-                    )
-                    st.session_state["_vc_look_after_mode"] = bool(la_val)
                     if hb_ref.button("↻", width="stretch", key="vc_btn_refresh_reg", help="Refresh cloud registry"):
                         st.session_state.pop("_vc_snapshot_cache", None)
                         st.session_state.pop("_vc_rev_pdf_cache", None)
@@ -12443,17 +12429,16 @@ def main():
                     my_role = auth_user["role"]          # SSE | ASTE | APPROVER
                     my_desig = auth_user["designation"]
                     my_pin = auth_user["pin"]
-                    is_look_after = bool(st.session_state.get("_vc_look_after_mode", False))
 
                     # ---- STEP 1: PERSONAL PENDING INBOX ----
                     cur_my_wf, cur_my_sigs = vc_get_personal_pending_items(
-                        auth_user, div_pending_wf, div_pending_sigs, look_after=is_look_after, tray_mode="Pending With Me"
+                        auth_user, div_pending_wf, div_pending_sigs, tray_mode="Pending With Me"
                     )
                     desk_wf_cnt = len(cur_my_wf)
                     desk_sig_cnt = len(cur_my_sigs) if my_role == "APPROVER" else 0
                     desk_total = desk_wf_cnt + desk_sig_cnt
 
-                    desk_scope_lbl = "All Division (Look-After)" if is_look_after else my_desig
+                    desk_scope_lbl = my_desig
                     if my_role == "APPROVER":
                         inbox_title = f"Step 1 · Pending Desk — {desk_scope_lbl} ({desk_wf_cnt} Approval · {desk_sig_cnt} Signed PDF Upload)"
                     elif my_role == "ASTE":
@@ -12464,18 +12449,17 @@ def main():
                     inbox_exp = (desk_total > 0) if my_role == "SSE" else bool(st.session_state.get("_vc_inbox_expanded", True))
                     with st.expander(inbox_title, expanded=inbox_exp):
 
-                        inbox_pool_for_stns = (
-                            (div_pending_wf + div_pending_sigs)
-                            if is_look_after
-                            else [it for it in (div_pending_wf + div_pending_sigs) if vc_user_station_matches(auth_user.get("stations"), it)]
-                        )
+                        inbox_pool_for_stns = [
+                            it for it in (div_pending_wf + div_pending_sigs)
+                            if vc_user_station_matches(auth_user.get("stations"), it)
+                        ]
                         avail_stns = sorted({
                             str(it.get("station", "") or it.get("station_slug", "")).strip()
                             for it in inbox_pool_for_stns
                             if str(it.get("station", "") or it.get("station_slug", "")).strip()
                         })
                         tf1, tf2 = st.columns([1.3, 1.2], vertical_alignment="bottom")
-                        tray_opts = ["Pending With Me", "Sent / Tracking"] if not is_look_after else ["Pending With Me"]
+                        tray_opts = ["Pending With Me", "Sent / Tracking"]
                         tray_mode = tf1.radio(
                             "Tray",
                             options=tray_opts,
@@ -12495,7 +12479,6 @@ def main():
                             auth_user,
                             div_pending_wf,
                             div_pending_sigs,
-                            look_after=is_look_after,
                             tray_mode=tray_mode,
                             station_filter=pick_stn,
                         )
@@ -12607,12 +12590,22 @@ def main():
                     if show_action:
                         with st.container(border=True):
                             st_lbl_now = vc_format_stage_label(cur_stamp["status"])
+                            rev_now = str(cur_stamp.get("rev", "") or "").strip()
+                            step2_badge = (
+                                st_lbl_now
+                                if (
+                                    not rev_now
+                                    or rev_now.upper() == st_lbl_now.upper()
+                                    or str(cur_stamp.get("status", "")).upper() == "DRAFT"
+                                )
+                                else f"{rev_now} · {st_lbl_now}"
+                            )
                             hdr_badge_html = (
                                 f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;">'
                                 f'<span style="font-size:0.86rem;font-weight:700;color:#0F3D4C;">Step 2 · Action Workspace — {disp_hdr}</span>'
                                 f'<span style="background:#F1F5F9;color:#334E68;border:1px solid #CBD5E1;'
                                 f'padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:600;">'
-                                f'{cur_stamp["rev"]} · {st_lbl_now}</span></div>'
+                                f'{step2_badge}</span></div>'
                             )
                             if my_role == "SSE":
                                 st.markdown(hdr_badge_html, unsafe_allow_html=True)
@@ -12904,13 +12897,10 @@ def main():
                                         "Select a pending drawing from **Step 1 · Pending Desk** above."
                                     )
                                 else:
-                                    tagged_aste = str(active_pw.get("forwarded_to_aste", "") or active_pw.get("pending_with_user", "") or "").strip()
                                     st.caption(
                                         f"Sent by **{active_pw.get('sse_checked_by', '—')}** ({str(active_pw.get('sse_checked_at', ''))[:16]}) · "
                                         f"Particulars: *{active_pw.get('particulars', '—')}* · SSE Remarks: *{active_pw.get('sse_remarks', '—')}*"
                                     )
-                                    if tagged_aste and tagged_aste.upper() != my_desig.upper():
-                                        st.caption(f"ℹ️ Look-after mode: `{my_desig}` acting on behalf of `{tagged_aste}` (logged in audit trail).")
 
                                     st.markdown("**A. Download PDF for ASTE/DSTE Signing**")
                                     carried_pdf_a, carried_fname_a, _ = vc_fetch_workflow_pdf(active_pw)
@@ -12998,13 +12988,10 @@ def main():
                             # =======================================================
                             elif my_role == "APPROVER":
                                 if active_pw_stage == "PENDING_APPROVAL":
-                                    tagged_off = str(active_pw.get("forwarded_to_officer", "") or active_pw.get("pending_with_user", "") or "").strip()
                                     st.caption(
                                         f"SSE: **{active_pw.get('sse_checked_by', '—')}** → ASTE/DSTE: **{active_pw.get('aste_verified_by', '—')}** · "
                                         f"Particulars: *{active_pw.get('particulars', '—')}*"
                                     )
-                                    if tagged_off and tagged_off.upper() != my_desig.upper():
-                                        st.caption(f"ℹ️ Look-after mode: `{my_desig}` acting on behalf of `{tagged_off}` (logged in audit trail).")
 
                                     st.markdown("**A. Download PDF for Final Approval Signature**")
                                     carried_pdf_o, carried_fname_o, _ = vc_fetch_workflow_pdf(active_pw)
@@ -13145,64 +13132,6 @@ def main():
                                     st.info(
                                         f"This sheet is currently **{st_lbl_now}**. Select a pending drawing from **Step 1 · Pending Desk** above."
                                     )
-
-                # Compact collapsed admin tools strictly for signed-in officers (kept out of Verify & Download)
-                if auth_user:
-                    with st.expander("Admin Registers & Master Export", expanded=False):
-                        if gas_active:
-                            cur_stn_slug = _vc_safe_slug(live_meta_vc.get("STATION", "")).upper()
-                            stn_link_info = (st.session_state.get("_vc_station_sheet_links") or {}).get(cur_stn_slug) or {}
-                            dash_url_now = (st.session_state.get("_gas_last_meta") or {}).get("sheet_url", "")
-                            users_dir_url_now = (st.session_state.get("_gas_last_meta") or {}).get("users_directory_url", "")
-                            links_md = []
-                            if stn_link_info.get("sheet_url"):
-                                links_md.append(f"[{cur_stn_slug}_CTR_Register]({stn_link_info['sheet_url']})")
-                            if dash_url_now:
-                                links_md.append(f"[Division Dashboard]({dash_url_now})")
-                            if users_dir_url_now:
-                                links_md.append(f"[Users Directory (Admin)]({users_dir_url_now})")
-                            if links_md:
-                                st.markdown(" · ".join(links_md))
-                        _stn_links_snap = {
-                            k: dict(v) for k, v in (st.session_state.get("_vc_station_sheet_links") or {}).items()
-                        }
-                        if lazy_dl_vc and gas_active:
-                            _g_url_s, _g_sec_s, _g_root_s = _gas_config()
-                            _http_s_reg = _get_http_session()
-                            _fallback_reg_s = dict(vc_registry or {})
-
-                            def _build_full_div_xlsx(
-                                _u=_g_url_s,
-                                _sec=_g_sec_s,
-                                _rt=_g_root_s,
-                                _hs=_http_s_reg,
-                                _sl=_stn_links_snap,
-                                _fb=_fallback_reg_s,
-                            ):
-                                res_f, _ = _gas_post_raw(_u, _sec, _rt, "get_registry", {"full": True}, timeout=35, http_sess=_hs)
-                                full_r = (res_f.get("registry") if isinstance(res_f, dict) else None) or _fb
-                                links_u = dict(_sl)
-                                if isinstance(res_f, dict) and isinstance(res_f.get("station_sheets"), dict):
-                                    for sl_k, info_v in res_f["station_sheets"].items():
-                                        if info_v.get("station_sheet_url"):
-                                            links_u[sl_k] = {
-                                                "station": info_v.get("station", sl_k),
-                                                "sheet_url": info_v.get("station_sheet_url", ""),
-                                                "folder_url": info_v.get("station_folder_url", ""),
-                                            }
-                                return vc_build_master_register_xlsx(full_r, station_links=links_u)
-
-                            reg_xlsx_payload = _build_full_div_xlsx
-                        else:
-                            reg_xlsx_payload = vc_build_master_register_xlsx(vc_registry, station_links=_stn_links_snap)
-                        st.download_button(
-                            "Export Master Register (.xlsx)",
-                            data=reg_xlsx_payload,
-                            file_name="CTR_Master_Drawing_Register.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            width="stretch",
-                            key="vc_dl_master_reg",
-                        )
 
             # ===============================================================
             # SECTION 1: VERIFY & DOWNLOAD (OPEN · NO LOGIN · IN-APP ONLY)
@@ -13439,6 +13368,65 @@ def main():
                                             width="stretch",
                                             key=f"vc_vhist_na_{last_vres.get('dkey', '')}_{picked_rev}",
                                         )
+
+            # Standalone collapsed Admin Registers & Master Export (outside Sign-In / Approve & Sign Desk)
+            with st.expander("Admin Registers & Master Export", expanded=False):
+                if gas_active:
+                    cur_stn_slug = _vc_safe_slug(live_meta_vc.get("STATION", "")).upper()
+                    stn_link_info = (st.session_state.get("_vc_station_sheet_links") or {}).get(cur_stn_slug) or {}
+                    dash_url_now = (st.session_state.get("_gas_last_meta") or {}).get("sheet_url", "")
+                    users_dir_url_now = (st.session_state.get("_gas_last_meta") or {}).get("users_directory_url", "")
+                    links_md = []
+                    if stn_link_info.get("sheet_url"):
+                        links_md.append(f"[{cur_stn_slug}_CTR_Register]({stn_link_info['sheet_url']})")
+                    if dash_url_now:
+                        links_md.append(f"[Division Dashboard]({dash_url_now})")
+                    if users_dir_url_now:
+                        links_md.append(f"[Users Directory (Admin)]({users_dir_url_now})")
+                    if links_md:
+                        st.markdown(" · ".join(links_md))
+                    if users_dir_url_now:
+                        st.caption("`Users Directory (Admin)` is private in Google Drive — owner Google account required to view or edit.")
+                _stn_links_snap = {
+                    k: dict(v) for k, v in (st.session_state.get("_vc_station_sheet_links") or {}).items()
+                }
+                if lazy_dl_vc and gas_active:
+                    _g_url_s, _g_sec_s, _g_root_s = _gas_config()
+                    _http_s_reg = _get_http_session()
+                    _fallback_reg_s = dict(vc_registry or {})
+
+                    def _build_full_div_xlsx(
+                        _u=_g_url_s,
+                        _sec=_g_sec_s,
+                        _rt=_g_root_s,
+                        _hs=_http_s_reg,
+                        _sl=_stn_links_snap,
+                        _fb=_fallback_reg_s,
+                    ):
+                        res_f, _ = _gas_post_raw(_u, _sec, _rt, "get_registry", {"full": True}, timeout=35, http_sess=_hs)
+                        full_r = (res_f.get("registry") if isinstance(res_f, dict) else None) or _fb
+                        links_u = dict(_sl)
+                        if isinstance(res_f, dict) and isinstance(res_f.get("station_sheets"), dict):
+                            for sl_k, info_v in res_f["station_sheets"].items():
+                                if info_v.get("station_sheet_url"):
+                                    links_u[sl_k] = {
+                                        "station": info_v.get("station", sl_k),
+                                        "sheet_url": info_v.get("station_sheet_url", ""),
+                                        "folder_url": info_v.get("station_folder_url", ""),
+                                    }
+                        return vc_build_master_register_xlsx(full_r, station_links=links_u)
+
+                    reg_xlsx_payload = _build_full_div_xlsx
+                else:
+                    reg_xlsx_payload = vc_build_master_register_xlsx(vc_registry, station_links=_stn_links_snap)
+                st.download_button(
+                    "Export Master Register (.xlsx)",
+                    data=reg_xlsx_payload,
+                    file_name="CTR_Master_Drawing_Register.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    width="stretch",
+                    key="vc_dl_master_reg",
+                )
 
     # =======================================================================
     # 3. LIVE-SYNCED TOP COMMAND STRIP EXPORTS (Always Up-to-Date)
