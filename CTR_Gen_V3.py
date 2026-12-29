@@ -6304,6 +6304,698 @@ def vc_validate_uploaded_pdf(
     )
 
 
+def _vc_pdf_has_dsc_signature(reader) -> bool:
+    """Return True if the PDF contains at least one signed AcroForm /FT /Sig field."""
+    try:
+        acro = reader.trailer.get("/Root", {}).get("/AcroForm")
+        if acro is not None:
+            acro_obj = acro.get_object() if hasattr(acro, "get_object") else acro
+            fields = acro_obj.get("/Fields") or []
+            for f_ref in fields:
+                f_obj = f_ref.get_object() if hasattr(f_ref, "get_object") else f_ref
+                if str(f_obj.get("/FT", "")) == "/Sig" and f_obj.get("/V") is not None:
+                    return True
+        for page in reader.pages:
+            annots = page.get("/Annots") or []
+            if hasattr(annots, "get_object"):
+                annots = annots.get_object()
+            for a_ref in annots or []:
+                a_obj = a_ref.get_object() if hasattr(a_ref, "get_object") else a_ref
+                if str(a_obj.get("/FT", "")) == "/Sig" and a_obj.get("/V") is not None:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _vc_format_page_range(pages: List[int]) -> str:
+    if not pages:
+        return ""
+    ps = sorted(set(int(p) for p in pages))
+    if len(ps) == 1:
+        return f"Page {ps[0]}"
+    if ps[-1] - ps[0] + 1 == len(ps):
+        return f"Pages {ps[0]}–{ps[-1]}"
+    return "Pages " + ", ".join(str(p) for p in ps)
+
+
+def vc_extract_pdf_sheets(pdf_bytes: bytes) -> Dict:
+    """Inspect every page of a single-sheet or multi-sheet PDF and group consecutive overflow pages."""
+    file_sha8 = hashlib.sha256(pdf_bytes).hexdigest().upper()[:8] if pdf_bytes else ""
+    out = {
+        "total_pages": 0,
+        "has_dsc": False,
+        "file_sha8": file_sha8,
+        "sheets": [],           # list of dicts: {pages, page_label, hash, rev, dkey, stn, loc, sh, drg, source}
+        "untagged_pages": [],   # 1-based page numbers with no readable REV|HASH (image-only scans)
+        "meta_tags": [],
+    }
+    if not pdf_bytes or not HAS_PYPDF:
+        return out
+
+    try:
+        reader = _pypdf.PdfReader(io.BytesIO(pdf_bytes))
+    except Exception:
+        return out
+
+    out["total_pages"] = len(reader.pages)
+    out["has_dsc"] = _vc_pdf_has_dsc_signature(reader)
+
+    # 1. Collect all embedded CTR_VERIFY tags from /Keywords, /Subject, /Title
+    md = reader.metadata or {}
+    meta_by_hash: Dict[str, Dict[str, str]] = {}
+    meta_list: List[Dict[str, str]] = []
+    for k in ("/Keywords", "/Subject", "/Title"):
+        val = md.get(k)
+        if not val:
+            continue
+        for chunk in str(val).split(";"):
+            if "CTR_VERIFY|" in chunk:
+                parsed = vc_parse_verify_string(chunk)
+                h_u = str(parsed.get("HASH", "")).strip().upper()[:8]
+                if h_u or parsed.get("ID"):
+                    meta_list.append(parsed)
+                    if h_u and h_u not in meta_by_hash:
+                        meta_by_hash[h_u] = parsed
+    out["meta_tags"] = meta_list
+
+    # 2. Scan every page's vector text for REV | HASH and SH NO
+    grouped: List[Dict] = []
+    for p_idx, page in enumerate(reader.pages, start=1):
+        try:
+            txt = page.extract_text() or ""
+        except Exception:
+            txt = ""
+        m_vh = re.search(r"\b(R\d{1,3}|DRAFT)\s*\|\s*([0-9A-Fa-f]{8})\b", txt, re.IGNORECASE)
+        if not m_vh:
+            # Single-page PDF fallback to /Subject metadata if text extraction returned empty
+            if len(reader.pages) == 1 and meta_list:
+                mt = meta_list[0]
+                grouped.append({
+                    "pages": [1],
+                    "page_label": "Page 1",
+                    "hash": str(mt.get("HASH", "")).upper()[:8],
+                    "rev": str(mt.get("REV", "")).upper(),
+                    "dkey": str(mt.get("ID", "")).upper(),
+                    "stn": str(mt.get("STN", "")),
+                    "loc": str(mt.get("LOC", "")),
+                    "sh": str(mt.get("SH", "")),
+                    "drg": str(mt.get("DRG", "")),
+                    "source": "metadata",
+                })
+            else:
+                out["untagged_pages"].append(p_idx)
+            continue
+
+        p_rev = m_vh.group(1).upper()
+        p_hash = m_vh.group(2).upper()
+        m_sh = re.search(r"SH\s*NO\s*[:\-]\s*([A-Za-z0-9_\-]+)", txt, re.IGNORECASE)
+        p_sh = m_sh.group(1).strip() if m_sh else ""
+
+        mt = meta_by_hash.get(p_hash)
+        if mt:
+            rec_dkey = str(mt.get("ID", "")).upper()
+            rec_stn = str(mt.get("STN", ""))
+            rec_loc = str(mt.get("LOC", ""))
+            rec_sh = str(mt.get("SH", "")) or p_sh
+            rec_drg = str(mt.get("DRG", ""))
+            rec_src = "metadata+text"
+        else:
+            rec_dkey, rec_stn, rec_loc, rec_sh, rec_drg, rec_src = "", "", "", p_sh, "", "page_text"
+
+        # Group consecutive overflow pages belonging to the same CTR sheet (identical HASH + SH NO)
+        if (
+            grouped
+            and grouped[-1]["hash"] == p_hash
+            and _vc_norm_sheet_token(grouped[-1]["sh"]) == _vc_norm_sheet_token(rec_sh)
+            and grouped[-1]["pages"][-1] == p_idx - 1
+        ):
+            grouped[-1]["pages"].append(p_idx)
+            grouped[-1]["page_label"] = _vc_format_page_range(grouped[-1]["pages"])
+        else:
+            grouped.append({
+                "pages": [p_idx],
+                "page_label": f"Page {p_idx}",
+                "hash": p_hash,
+                "rev": p_rev,
+                "dkey": rec_dkey,
+                "stn": rec_stn,
+                "loc": rec_loc,
+                "sh": rec_sh,
+                "drg": rec_drg,
+                "source": rec_src,
+            })
+
+    out["sheets"] = grouped
+    return out
+
+
+def _vc_is_drive_file_shared(registry: Optional[Dict], file_id: str, exclude_dkey: str = "") -> bool:
+    """Return True if any other drawing/revision in registry still references this Drive file_id."""
+    fid = str(file_id or "").strip()
+    if not fid:
+        return False
+    ex_u = str(exclude_dkey or "").strip().upper()
+    for dk, en in ((registry or {}).get("drawings") or {}).items():
+        if str(dk).strip().upper() == ex_u or not isinstance(en, dict):
+            continue
+        pw = en.get("pending_workflow") if isinstance(en.get("pending_workflow"), dict) else {}
+        if str(pw.get("workflow_pdf_file_id", "")).strip() == fid:
+            return True
+        for r in en.get("revisions", []) or []:
+            if (
+                str(r.get("drive_signed_file_id", "")).strip() == fid
+                or str(r.get("drive_approved_file_id", "")).strip() == fid
+            ):
+                return True
+    return False
+
+
+def vc_validate_pdf_package(
+    pdf_bytes: bytes,
+    role_stage: str,
+    registry: Optional[Dict] = None,
+    expected_dkey: str = "",
+    manual_page_hashes: Optional[Dict[int, str]] = None,
+    filename: str = "",
+) -> Tuple[bool, str, Dict]:
+    """Strictly verify every sheet in a 1-sheet or multi-sheet PDF against Drive records.
+
+    Only allows forwarding/approval if 100% of sheets inside the PDF are current/latest for `role_stage`.
+    If any sheet is outdated, draft, hash-mismatched, wrong stage, or missing, blocks the entire PDF
+    and reports the exact page(s) and drawing(s) with problems.
+    """
+    if not pdf_bytes:
+        return False, "Uploaded PDF file is empty.", {"status": "EMPTY", "items": [], "problems": [], "table_rows": []}
+
+    extracted = vc_extract_pdf_sheets(pdf_bytes)
+    total_pages = extracted["total_pages"]
+    has_dsc = extracted["has_dsc"]
+    file_sha8 = extracted["file_sha8"]
+    stage_u = str(role_stage or "VERIFY").strip().upper()
+    manual_map = {int(k): str(v or "").strip().upper() for k, v in (manual_page_hashes or {}).items() if str(v or "").strip()}
+
+    # Combine detected text/metadata sheets + manually confirmed untagged scanned pages
+    candidates: List[Dict] = list(extracted["sheets"])
+    unconfirmed_pages: List[int] = []
+    for up_pg in extracted["untagged_pages"]:
+        raw_m = manual_map.get(up_pg, "")
+        if raw_m:
+            parsed_m = vc_parse_verify_string(raw_m)
+            mh = parsed_m.get("HASH") or raw_m[:8]
+            candidates.append({
+                "pages": [up_pg],
+                "page_label": f"Page {up_pg}",
+                "hash": mh.upper()[:8],
+                "rev": parsed_m.get("REV", ""),
+                "dkey": "",
+                "stn": "",
+                "loc": "",
+                "sh": "",
+                "drg": "",
+                "source": "manual_scan_confirm",
+            })
+        else:
+            unconfirmed_pages.append(up_pg)
+
+    candidates.sort(key=lambda x: x["pages"][0] if x.get("pages") else 9999)
+
+    if registry is None:
+        registry, _ = vc_load_registry(force_refresh=False)
+
+    valid_items: List[Dict] = []
+    problems: List[Dict] = []
+    table_rows: List[Dict] = []
+    seen_dkeys = set()
+
+    for cand in candidates:
+        p_lbl = cand["page_label"]
+        p_hash = str(cand.get("hash", "")).upper()[:8]
+        p_rev = str(cand.get("rev", "")).upper()
+        p_dkey = str(cand.get("dkey", "")).upper()
+        p_stn = str(cand.get("stn", "")).strip()
+        p_loc = str(cand.get("loc", "")).strip()
+        p_sh = str(cand.get("sh", "")).strip()
+        p_drg = str(cand.get("drg", "")).strip()
+
+        # 1. Block DRAFT copies in any workflow stage
+        if p_rev == "DRAFT" and stage_u != "VERIFY":
+            disp = _vc_display_sheet_id(p_stn or "?", p_loc or "?", p_sh or "?", p_drg) if (p_stn or p_sh) else (p_dkey or p_lbl)
+            prob_txt = f"{p_lbl} ({disp}): Unapproved DRAFT copy (`{p_hash}`). Lock & download a controlled signing copy first."
+            problems.append({"page_label": p_lbl, "drawing": disp, "reason": prob_txt})
+            table_rows.append({
+                "Pages": p_lbl, "Drawing": disp, "PDF Rev / Hash": f"DRAFT | {p_hash}",
+                "Drive Current": "—", "Status": "Blocked", "Problem": "Unapproved DRAFT copy",
+            })
+            continue
+
+        # 2. Look up drawing in Drive / central registry
+        lk = vc_verify_lookup(
+            drg_no=p_drg,
+            sheet_no=p_sh,
+            short_hash=p_hash,
+            rev_hint=p_rev,
+            registry=registry,
+            force_remote=False,
+            station=p_stn,
+            location=p_loc,
+            dkey_hint=p_dkey,
+        )
+        d_entry = lk.get("entry")
+        resolved_dk = str(lk.get("dkey") or p_dkey).upper()
+        if not d_entry:
+            disp = _vc_display_sheet_id(p_stn or "?", p_loc or "?", p_sh or "?", p_drg) if (p_stn or p_sh) else f"Hash {p_hash}"
+            prob_txt = f"{p_lbl} ({disp}): Not found in Drive registry (Hash `{p_hash}`)."
+            problems.append({"page_label": p_lbl, "drawing": disp, "reason": prob_txt})
+            table_rows.append({
+                "Pages": p_lbl, "Drawing": disp, "PDF Rev / Hash": f"{p_rev or '—'} | {p_hash}",
+                "Drive Current": "Not Found", "Status": "Blocked", "Problem": "Not found in Drive registry",
+            })
+            continue
+
+        disp_found = _vc_display_sheet_id(
+            d_entry.get("station", p_stn),
+            d_entry.get("location", p_loc),
+            d_entry.get("sheet", p_sh),
+            d_entry.get("drg_no", p_drg),
+        )
+        pw = d_entry.get("pending_workflow") if isinstance(d_entry.get("pending_workflow"), dict) else None
+        revs = d_entry.get("revisions", []) or []
+        latest_app = next((r for r in reversed(revs) if str(r.get("status", "")).upper() == "APPROVED"), None)
+
+        # Duplicate sheet check within same PDF
+        if resolved_dk in seen_dkeys:
+            prob_txt = f"{p_lbl} ({disp_found}): Duplicate sheet inside the same PDF."
+            problems.append({"page_label": p_lbl, "drawing": disp_found, "reason": prob_txt})
+            table_rows.append({
+                "Pages": p_lbl, "Drawing": disp_found, "PDF Rev / Hash": f"{p_rev or '—'} | {p_hash}",
+                "Drive Current": "Duplicate", "Status": "Blocked", "Problem": "Duplicate sheet in PDF",
+            })
+            continue
+        seen_dkeys.add(resolved_dk)
+
+        # Resolve expected Drive state for this role_stage
+        pw_stage = str((pw or {}).get("stage", "")).upper()
+        pw_rev = str((pw or {}).get("target_rev", "")).upper()
+        pw_hash = str((pw or {}).get("draft_short_hash", "")).upper()[:8]
+        lat_rev = str((latest_app or {}).get("rev", "")).upper()
+        lat_hash = str((latest_app or {}).get("short_hash", "")).upper()[:8]
+        lat_shash = str((latest_app or {}).get("signing_short_hash", "")).upper()[:8]
+
+        drive_cur_lbl = (
+            f"{pw_rev} | {pw_hash} ({vc_format_stage_label(pw_stage)})"
+            if pw_stage in ("PENDING_ASTE", "PENDING_APPROVAL", "RETURNED")
+            else (f"{lat_rev} | {lat_hash} (Approved)" if latest_app else "None")
+        )
+
+        verdict = lk.get("verdict", "")
+        ok_sheet = False
+        err_reason = ""
+
+        if stage_u == "VERIFY":
+            if verdict == "VALID_LATEST":
+                ok_sheet = True
+            elif verdict == "PENDING_WORKFLOW":
+                ok_sheet = True
+                err_reason = f"In progress ({vc_format_stage_label(pw_stage)})"
+            elif verdict == "SUPERSEDED":
+                err_reason = f"Superseded — latest in Drive is {lat_rev} ({lat_hash})"
+            else:
+                err_reason = f"Modified / unapproved — latest in Drive is {lat_rev or 'None'} ({lat_hash or '—'})"
+
+        elif stage_u in ("SSE", "ASTE"):
+            if pw_stage != "PENDING_ASTE":
+                if verdict == "SUPERSEDED":
+                    err_reason = f"Outdated revision — Drive is at {lat_rev} ({lat_hash})"
+                elif pw_stage == "RETURNED":
+                    err_reason = "Returned to SSE — re-lock & download updated PDF first"
+                elif pw_stage == "PENDING_APPROVAL":
+                    err_reason = "Already forwarded to Dy.CSTE/Sr.DSTE"
+                elif latest_app:
+                    err_reason = f"Already approved as {lat_rev} ({lat_hash})"
+                else:
+                    err_reason = "Not locked for ASTE/DSTE checking"
+            elif p_hash != pw_hash:
+                err_reason = f"Outdated/modified hash `{p_hash}` — Drive locked copy is {pw_rev} (`{pw_hash}`)"
+            else:
+                ok_sheet = True
+
+        elif stage_u == "APPROVER_PENDING":
+            if pw_stage != "PENDING_APPROVAL":
+                if verdict == "SUPERSEDED":
+                    err_reason = f"Outdated revision — Drive is at {lat_rev} ({lat_hash})"
+                elif pw_stage == "PENDING_ASTE":
+                    err_reason = "Still pending ASTE/DSTE check & forward"
+                elif pw_stage == "RETURNED":
+                    err_reason = "Returned to SSE"
+                elif latest_app:
+                    err_reason = f"Already approved as {lat_rev} ({lat_hash})"
+                else:
+                    err_reason = "Not pending Dy.CSTE/Sr.DSTE approval"
+            elif p_hash != pw_hash:
+                err_reason = f"Outdated/modified hash `{p_hash}` — Drive locked copy is {pw_rev} (`{pw_hash}`)"
+            else:
+                ok_sheet = True
+
+        elif stage_u == "APPROVER_SIGNED":
+            if not latest_app:
+                err_reason = "No approved revision found in Drive"
+            elif p_hash not in {h for h in (lat_hash, lat_shash) if h}:
+                err_reason = f"Outdated/wrong hash `{p_hash}` — latest approved in Drive is {lat_rev} (`{lat_hash}`)"
+            else:
+                ok_sheet = True
+
+        if ok_sheet:
+            valid_items.append({
+                "dkey": resolved_dk,
+                "station": str(d_entry.get("station", p_stn)).strip(),
+                "location": str(d_entry.get("location", p_loc)).strip(),
+                "sheet": str(d_entry.get("sheet", p_sh)).strip(),
+                "drg_no": str(d_entry.get("drg_no", p_drg)).strip(),
+                "display": disp_found,
+                "pages": cand["pages"],
+                "page_label": p_lbl,
+                "rev": pw_rev if stage_u in ("SSE", "ASTE", "APPROVER_PENDING") else (lat_rev or p_rev),
+                "hash": p_hash,
+                "entry": d_entry,
+                "pending_workflow": pw,
+                "latest_approved": latest_app,
+            })
+            table_rows.append({
+                "Pages": p_lbl,
+                "Drawing": disp_found,
+                "PDF Rev / Hash": f"{p_rev or '—'} | {p_hash}",
+                "Drive Current": drive_cur_lbl,
+                "Status": "Verified",
+                "Problem": err_reason or "Matches current Drive record",
+            })
+        else:
+            prob_txt = f"{p_lbl} ({disp_found}): {err_reason}"
+            problems.append({"page_label": p_lbl, "drawing": disp_found, "reason": prob_txt})
+            table_rows.append({
+                "Pages": p_lbl,
+                "Drawing": disp_found,
+                "PDF Rev / Hash": f"{p_rev or '—'} | {p_hash}",
+                "Drive Current": drive_cur_lbl,
+                "Status": "Blocked",
+                "Problem": err_reason,
+            })
+
+    # Add unconfirmed scanned pages as blocking items
+    for up_pg in unconfirmed_pages:
+        p_lbl = f"Page {up_pg}"
+        prob_txt = f"{p_lbl}: No readable CTR hash (scanned image page) — enter printed 8-char hash to verify."
+        problems.append({"page_label": p_lbl, "drawing": "Scanned Page", "reason": prob_txt})
+        table_rows.append({
+            "Pages": p_lbl,
+            "Drawing": "Scanned Page (No Text Layer)",
+            "PDF Rev / Hash": "Needs confirmation",
+            "Drive Current": "—",
+            "Status": "Needs Hash",
+            "Problem": "Enter printed 8-char hash from ALTERATION box",
+        })
+
+    is_multi = (len(candidates) + len(unconfirmed_pages) > 1) or (total_pages > 1 and len(valid_items) + len(problems) > 1)
+    all_ok = (len(valid_items) > 0 and len(problems) == 0 and len(unconfirmed_pages) == 0)
+
+    if all_ok:
+        dsc_note = " (USB DSC preserved intact)" if has_dsc else ""
+        msg = f"All **{len(valid_items)}** sheet(s) in `{filename or 'PDF'}` verified against Drive{dsc_note}."
+    elif not valid_items and not problems:
+        msg = f"No CTR Studio sheets could be read from `{filename or 'this PDF'}`."
+    else:
+        bad_list = " ; ".join(p["reason"] for p in problems[:5])
+        if len(problems) > 5:
+            bad_list += f" (+{len(problems) - 5} more)"
+        msg = f"Blocked — {len(problems)} sheet(s) failed Drive verification: {bad_list}"
+
+    return all_ok, msg, {
+        "status": "VERIFIED" if all_ok else ("NEEDS_SCAN_CONFIRM" if (unconfirmed_pages and len(problems) == len(unconfirmed_pages)) else "BLOCKED"),
+        "is_multi": is_multi,
+        "total_pages": total_pages,
+        "has_dsc": has_dsc,
+        "file_sha8": file_sha8,
+        "valid_items": valid_items,
+        "problems": problems,
+        "unconfirmed_pages": unconfirmed_pages,
+        "table_rows": table_rows,
+    }
+
+
+def vc_attach_workflow_pdf_package(
+    role: str,
+    entered_pin: str,
+    signer_name: str,
+    pdf_bytes: bytes,
+    orig_filename: str = "",
+    manual_page_hashes: Optional[Dict[int, str]] = None,
+    forward_to_officer: str = "",
+    aste_remarks: str = "",
+) -> Tuple[bool, str, int]:
+    """Upload one intact single- or multi-sheet PDF once and link/forward all verified sheets."""
+    role_u = vc_normalize_role(role)
+    if role_u not in ("SSE", "ASTE"):
+        return False, "Only SSE or ASTE/DSTE can attach a workflow PDF package.", 0
+    ok_pin, msg_pin, canon = vc_verify_role_or_personal_pin(role_u, signer_name, entered_pin)
+    if not ok_pin:
+        return False, msg_pin, 0
+
+    reg, _ = vc_load_registry(force_refresh=False)
+    ok_pkg, msg_pkg, info = vc_validate_pdf_package(
+        pdf_bytes=pdf_bytes,
+        role_stage=role_u,
+        registry=reg,
+        manual_page_hashes=manual_page_hashes,
+        filename=orig_filename,
+    )
+    if not ok_pkg:
+        return False, msg_pkg, 0
+
+    items = info["valid_items"]
+    first = items[0]
+    is_multi = len(items) > 1
+    meta_stub = {
+        "STATION": first["station"],
+        "LOCATION": first["location"],
+        "SHEET": f"PKG_{len(items)}SH" if is_multi else first["sheet"],
+    }
+    rev_tag = f"PKG_{info['file_sha8']}" if is_multi else first["rev"]
+    w_rel, w_fid, w_fname, w_err = vc_save_workflow_pdf(
+        meta_stub, first["dkey"], rev_tag, role_u, pdf_bytes, orig_filename=orig_filename
+    )
+    if w_err:
+        return False, f"Could not save PDF package: {w_err}", 0
+
+    ts_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    by_clean = canon or signer_name
+    off_target = str(forward_to_officer or "").strip() or DEFAULT_META.get("APPROVED_BY", "DY.CSTE/C/BBS")
+
+    updated = 0
+    for it in items:
+        dkey = it["dkey"]
+        d_entry = (reg.get("drawings") or {}).get(dkey) or it["entry"]
+        pw = d_entry.get("pending_workflow") if isinstance(d_entry.get("pending_workflow"), dict) else None
+        if not pw:
+            continue
+        pw["workflow_pdf_path"] = w_rel
+        pw["workflow_pdf_file_id"] = w_fid
+        pw["workflow_pdf_name"] = w_fname
+        pw["workflow_pdf_by"] = by_clean
+        pw["workflow_pdf_at"] = ts_str
+        pw["workflow_pdf_stage"] = role_u
+        pw["workflow_pdf_pages"] = it["page_label"]
+        pw["workflow_pdf_file_sha8"] = info["file_sha8"]
+        if role_u == "ASTE":
+            rem_clean = str(aste_remarks or "").strip() or f"Checked, signed PDF ({it['page_label']}) & forwarded to {off_target}"
+            pw["stage"] = "PENDING_APPROVAL"
+            pw["aste_verified_by"] = by_clean
+            pw["aste_verified_at"] = ts_str
+            pw["aste_remarks"] = rem_clean
+            pw["forwarded_to_officer"] = off_target
+            pw["pending_with_role"] = "APPROVER"
+            pw["pending_with_user"] = off_target
+            pw.setdefault("audit_trail", []).append({
+                "stage": "ASTE_VERIFIED",
+                "role": "ASTE",
+                "by": by_clean,
+                "to": off_target,
+                "at": ts_str,
+                "remarks": rem_clean,
+                "hash": pw.get("draft_short_hash", ""),
+            })
+        else:
+            pw.setdefault("audit_trail", []).append({
+                "stage": "SSE_PDF_UPLOADED",
+                "role": "SSE",
+                "by": by_clean,
+                "to": str(pw.get("pending_with_user", "")),
+                "at": ts_str,
+                "remarks": f"Attached signed PDF ({w_fname} · {it['page_label']})",
+                "hash": pw.get("draft_short_hash", ""),
+            })
+        ok_s, msg_s = vc_save_registry(
+            reg,
+            f"CTR {role_u} Package {dkey} {pw.get('target_rev', '')}",
+            changed_dkey=dkey,
+            changed_entry=d_entry,
+        )
+        if not ok_s:
+            return False, f"Failed updating `{dkey}`: {msg_s}", updated
+        updated += 1
+
+    st.session_state.pop("_vc_rev_pdf_cache", None)
+    if role_u == "ASTE":
+        return True, f"Forwarded **{updated}** verified sheet(s) with intact signed PDF **`{w_fname}`** to **{off_target}**.", updated
+    return True, f"Attached intact signed PDF **`{w_fname}`** to **{updated}** verified sheet(s) for ASTE/DSTE.", updated
+
+
+def vc_approve_pdf_package(
+    entered_pin: str,
+    officer_name: str,
+    pdf_bytes: bytes,
+    orig_filename: str = "",
+    manual_page_hashes: Optional[Dict[int, str]] = None,
+    officer_remarks: str = "",
+    signature_mode: str = "",
+    is_attach_only: bool = False,
+    symbol_library: Optional[Dict[str, Image.Image]] = None,
+    auto_match_keys: Optional[List[str]] = None,
+) -> Tuple[bool, str, int]:
+    """Approve/publish OR attach a signed single/multi-sheet PDF once to all verified sheets."""
+    ok_pin, msg_pin, off_canon = vc_verify_role_or_personal_pin("APPROVER", officer_name, entered_pin)
+    if not ok_pin:
+        return False, msg_pin, 0
+
+    reg, _ = vc_load_registry(force_refresh=False)
+    stage_req = "APPROVER_SIGNED" if is_attach_only else "APPROVER_PENDING"
+    ok_pkg, msg_pkg, info = vc_validate_pdf_package(
+        pdf_bytes=pdf_bytes,
+        role_stage=stage_req,
+        registry=reg,
+        manual_page_hashes=manual_page_hashes,
+        filename=orig_filename,
+    )
+    if not ok_pkg:
+        return False, msg_pkg, 0
+
+    items = info["valid_items"]
+    first = items[0]
+    is_multi = len(items) > 1
+    off_clean = off_canon or officer_name
+    folder_meta = {
+        "RAILWAY": first["entry"].get("railway", "E.Co.R."),
+        "DIVISION": first["entry"].get("division", "DIV-KUR"),
+        "STATION": first["station"],
+        "LOCATION": first["location"],
+    }
+    stn_slug = _vc_safe_slug(first["station"]).upper()
+    loc_slug = _vc_safe_slug(first["location"]).upper()
+    signed_pdf_name = (
+        f"{stn_slug}_{loc_slug}_BOOKLET_{len(items)}SH_{info['file_sha8']}_SIGNED.pdf"
+        if is_multi
+        else f"{stn_slug}_{loc_slug}_SH{_vc_safe_slug(first['sheet'])}_{first['rev']}_SIGNED.pdf"
+    )
+
+    # Upload intact signed PDF ONCE to Drive or local/GitHub registry
+    drive_signed_id = ""
+    drive_signed_url = ""
+    signed_rel = ""
+    use_gas = _gas_is_configured()
+    use_gdrive = use_gas or _gdrive_is_configured()
+    if use_gdrive:
+        if use_gas:
+            gs_res, gs_err = _gas_upload_binary(
+                signed_pdf_name, pdf_bytes, "application/pdf", _gdrive_drawing_folder_parts(folder_meta), replace_existing=True
+            )
+        else:
+            gs_res, gs_err = _gdrive_upload_binary(
+                signed_pdf_name, pdf_bytes, "application/pdf", _gdrive_drawing_folder_parts(folder_meta), replace_existing=True
+            )
+        if not gs_res:
+            return False, f"Google Drive upload failed: {gs_err}", 0
+        drive_signed_id = str(gs_res["id"])
+        drive_signed_url = str(gs_res.get("webViewLink", ""))
+    else:
+        signed_rel = f"registry/signed_pdfs/{stn_slug}/{signed_pdf_name}"
+        ok_w, msg_w = _vc_write_file_bytes(signed_rel, pdf_bytes, f"CTR Signed Package {signed_pdf_name}")
+        if not ok_w:
+            return False, f"Failed to save signed PDF: {msg_w}", 0
+
+    ts_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    updated = 0
+    for it in items:
+        dkey = it["dkey"]
+        d_entry = (reg.get("drawings") or {}).get(dkey) or it["entry"]
+        if is_attach_only:
+            revs_all = d_entry.get("revisions", []) or []
+            target_rev = next((r for r in reversed(revs_all) if str(r.get("status", "")).upper() == "APPROVED"), None)
+            if not target_rev:
+                continue
+            old_app_id = str(target_rev.get("drive_approved_file_id", "")).strip()
+            if old_app_id and not _vc_is_drive_file_shared(reg, old_app_id, exclude_dkey=dkey):
+                if use_gas:
+                    _gas_post("trash_file", {"file_id": old_app_id}, timeout=20)
+                elif _gdrive_is_configured():
+                    _gdrive_trash_file(old_app_id)
+            target_rev["drive_signed_file_id"] = drive_signed_id
+            target_rev["drive_signed_url"] = drive_signed_url
+            target_rev["signed_pdf_path"] = signed_rel
+            target_rev["signed_pdf_name"] = signed_pdf_name
+            target_rev["signed_pdf_pages"] = it["page_label"]
+            target_rev["signed_pdf_uploaded_at"] = ts_str
+            target_rev["drive_approved_file_id"] = ""
+            target_rev["drive_approved_url"] = ""
+            target_rev["approved_pdf_path"] = ""
+            target_rev["approved_pdf_name"] = ""
+            if signature_mode:
+                target_rev["signature_mode"] = signature_mode
+            ok_s, msg_s = vc_save_registry(reg, f"CTR Link Signed Package {dkey} {target_rev.get('rev', '')}", changed_dkey=dkey, changed_entry=d_entry)
+            if not ok_s:
+                return False, f"Failed linking `{dkey}`: {msg_s}", updated
+            updated += 1
+        else:
+            ok_p, msg_p, new_rec, _ = vc_officer_approve_pending(
+                entered_pin=entered_pin,
+                station=it["station"],
+                location=it["location"],
+                sheet_no=it["sheet"],
+                officer_name=off_clean,
+                officer_remarks=officer_remarks,
+                signed_pdf_bytes=None,
+                symbol_library=symbol_library,
+                auto_match_keys=auto_match_keys,
+                use_in_app_esign=False,
+            )
+            if not ok_p:
+                return False, f"Failed approving `{dkey}`: {msg_p}", updated
+            # Link the already-uploaded intact signed booklet to this newly approved revision
+            d_entry_now = (reg.get("drawings") or {}).get(dkey)
+            if d_entry_now and d_entry_now.get("revisions"):
+                rec_now = d_entry_now["revisions"][-1]
+                old_app_id = str(rec_now.get("drive_approved_file_id", "")).strip()
+                if old_app_id and not _vc_is_drive_file_shared(reg, old_app_id, exclude_dkey=dkey):
+                    if use_gas:
+                        _gas_post("trash_file", {"file_id": old_app_id}, timeout=20)
+                    elif _gdrive_is_configured():
+                        _gdrive_trash_file(old_app_id)
+                rec_now["drive_signed_file_id"] = drive_signed_id
+                rec_now["drive_signed_url"] = drive_signed_url
+                rec_now["signed_pdf_path"] = signed_rel
+                rec_now["signed_pdf_name"] = signed_pdf_name
+                rec_now["signed_pdf_pages"] = it["page_label"]
+                rec_now["signed_pdf_uploaded_at"] = ts_str
+                rec_now["drive_approved_file_id"] = ""
+                rec_now["drive_approved_url"] = ""
+                rec_now["approved_pdf_path"] = ""
+                rec_now["approved_pdf_name"] = ""
+                vc_save_registry(reg, f"CTR Link Approved Booklet {dkey} {rec_now.get('rev', '')}", changed_dkey=dkey, changed_entry=d_entry_now)
+            updated += 1
+
+    st.session_state.pop("_vc_rev_pdf_cache", None)
+    verb = "Archived signed PDF for" if is_attach_only else "Approved & archived signed PDF for"
+    return True, f"{verb} **{updated}** verified sheet(s) using intact file **`{signed_pdf_name}`**.", updated
+
+
 def _vc_norm_sheet_token(sheet_val: str) -> str:
     s = str(sheet_val or "").strip().upper()
     if s.isdigit():
@@ -13051,7 +13743,7 @@ def main():
 
                             st.markdown('<div style="border-top:1px solid #E2E8F0;margin:8px 0 10px 0;"></div>', unsafe_allow_html=True)
 
-                            # Helper: inspect an uploaded PDF against the active drawing's locked hash BEFORE upload
+                            # Helper: inspect an uploaded PDF (1-sheet OR multi-sheet) strictly against Drive records
                             def _render_pdf_upload_guard(
                                 up_file,
                                 exp_dkey: str,
@@ -13061,10 +13753,64 @@ def main():
                                 exp_loc: str,
                                 exp_sh: str,
                                 guard_key: str,
+                                role_stage: str = "",
                             ) -> Tuple[bool, str]:
+                                st.session_state[f"{guard_key}_is_multi"] = False
+                                st.session_state[f"{guard_key}_scan_map"] = {}
                                 if up_file is None:
                                     return True, ""
                                 pdf_b_chk = up_file.getvalue()
+                                ext_chk = vc_extract_pdf_sheets(pdf_b_chk)
+                                is_multi_pdf = (
+                                    len(ext_chk.get("sheets", [])) > 1
+                                    or (ext_chk.get("total_pages", 0) > 1 and (len(ext_chk.get("sheets", [])) + len(ext_chk.get("untagged_pages", []))) > 1)
+                                )
+                                if is_multi_pdf and role_stage:
+                                    st.session_state[f"{guard_key}_is_multi"] = True
+                                    scan_map_in: Dict[int, str] = {}
+                                    for up_pg in ext_chk.get("untagged_pages", []):
+                                        scan_map_in[up_pg] = st.session_state.get(f"{guard_key}_pg_{up_pg}", "")
+                                    pkg_ok, pkg_msg, pkg_info = vc_validate_pdf_package(
+                                        pdf_bytes=pdf_b_chk,
+                                        role_stage=role_stage,
+                                        registry=vc_registry,
+                                        expected_dkey=exp_dkey,
+                                        manual_page_hashes=scan_map_in,
+                                        filename=up_file.name,
+                                    )
+                                    if pkg_info.get("table_rows"):
+                                        st.dataframe(
+                                            pd.DataFrame(pkg_info["table_rows"]),
+                                            hide_index=True,
+                                            width="stretch",
+                                            height=min(240, 42 + 35 * len(pkg_info["table_rows"])),
+                                        )
+                                    if pkg_info.get("unconfirmed_pages"):
+                                        st.warning(
+                                            f"⚠️ {len(pkg_info['unconfirmed_pages'])} scanned page(s) have no readable text layer. "
+                                            "Enter each page's printed 8-character hash below to verify against Drive:"
+                                        )
+                                        for up_pg in pkg_info["unconfirmed_pages"]:
+                                            scan_map_in[up_pg] = st.text_input(
+                                                f"Page {up_pg} printed 8-char Hash",
+                                                placeholder="e.g., 78F26515",
+                                                key=f"{guard_key}_pg_{up_pg}",
+                                            )
+                                        st.session_state[f"{guard_key}_scan_map"] = scan_map_in
+                                        pkg_ok, pkg_msg, pkg_info = vc_validate_pdf_package(
+                                            pdf_bytes=pdf_b_chk,
+                                            role_stage=role_stage,
+                                            registry=vc_registry,
+                                            expected_dkey=exp_dkey,
+                                            manual_page_hashes=scan_map_in,
+                                            filename=up_file.name,
+                                        )
+                                    if pkg_ok:
+                                        st.success(f"✅ {pkg_msg}")
+                                        return True, ""
+                                    st.error(f"⛔ {pkg_msg}")
+                                    return False, ""
+
                                 conf_key = f"{guard_key}_scan_hash"
                                 pre_ok, pre_msg, pre_info = vc_validate_uploaded_pdf(
                                     pdf_bytes=pdf_b_chk,
@@ -13271,7 +14017,9 @@ def main():
                                             exp_loc=cur_stamp.get("location", ""),
                                             exp_sh=cur_stamp.get("sheet", ""),
                                             guard_key=f"vc_sse_grd_{cur_stamp['drg_key']}_{rev_tag}",
+                                            role_stage="SSE",
                                         )
+                                        sse_grd_k = f"vc_sse_grd_{cur_stamp['drg_key']}_{rev_tag}"
                                         if st.button(
                                             "Upload Signed PDF",
                                             type="primary",
@@ -13281,6 +14029,15 @@ def main():
                                         ):
                                             if sse_signed_up is None:
                                                 st.warning("Please select a signed PDF file first.")
+                                            elif st.session_state.get(f"{sse_grd_k}_is_multi"):
+                                                ok_wf, msg_wf, _ = vc_attach_workflow_pdf_package(
+                                                    role="SSE",
+                                                    entered_pin=my_pin,
+                                                    signer_name=my_desig,
+                                                    pdf_bytes=sse_signed_up.getvalue(),
+                                                    orig_filename=sse_signed_up.name,
+                                                    manual_page_hashes=st.session_state.get(f"{sse_grd_k}_scan_map"),
+                                                )
                                             else:
                                                 ok_wf, msg_wf, _ = vc_attach_workflow_pdf(
                                                     role="SSE",
@@ -13429,7 +14186,9 @@ def main():
                                         exp_loc=cur_stamp.get("location", ""),
                                         exp_sh=cur_stamp.get("sheet", ""),
                                         guard_key=f"vc_aste_grd_{cur_stamp['drg_key']}_{aste_rev_t}",
+                                        role_stage="ASTE",
                                     )
+                                    aste_grd_k = f"vc_aste_grd_{cur_stamp['drg_key']}_{aste_rev_t}"
                                     a1, a2 = st.columns(2)
                                     off_pref = str(live_meta_vc.get("APPROVED_BY", "") or "DY.CSTE/C/BBS")
                                     fwd_officer = _pick_designation(a1, "Forward To (Dy.CSTE/Sr.DSTE)", "APPROVER", off_pref, f"vc_fwd_off_{ver}_{selected_idx}")
@@ -13446,18 +14205,30 @@ def main():
                                         width="stretch",
                                         key="vc_btn_aste_fwd",
                                     ):
-                                        ok_v, msg_v, _ = vc_aste_verify_and_forward(
-                                            entered_pin=my_pin,
-                                            station=cur_stamp.get("station", ""),
-                                            location=cur_stamp.get("location", ""),
-                                            sheet_no=cur_stamp.get("sheet", ""),
-                                            aste_name=my_desig,
-                                            aste_remarks=aste_rem,
-                                            forward_to_officer=fwd_officer,
-                                            workflow_pdf_bytes=(aste_signed_up.getvalue() if aste_signed_up is not None else None),
-                                            workflow_pdf_name=(aste_signed_up.name if aste_signed_up is not None else ""),
-                                            manual_confirm_hash=aste_scan_conf,
-                                        )
+                                        if aste_signed_up is not None and st.session_state.get(f"{aste_grd_k}_is_multi"):
+                                            ok_v, msg_v, _ = vc_attach_workflow_pdf_package(
+                                                role="ASTE",
+                                                entered_pin=my_pin,
+                                                signer_name=my_desig,
+                                                pdf_bytes=aste_signed_up.getvalue(),
+                                                orig_filename=aste_signed_up.name,
+                                                manual_page_hashes=st.session_state.get(f"{aste_grd_k}_scan_map"),
+                                                forward_to_officer=fwd_officer,
+                                                aste_remarks=aste_rem,
+                                            )
+                                        else:
+                                            ok_v, msg_v, _ = vc_aste_verify_and_forward(
+                                                entered_pin=my_pin,
+                                                station=cur_stamp.get("station", ""),
+                                                location=cur_stamp.get("location", ""),
+                                                sheet_no=cur_stamp.get("sheet", ""),
+                                                aste_name=my_desig,
+                                                aste_remarks=aste_rem,
+                                                forward_to_officer=fwd_officer,
+                                                workflow_pdf_bytes=(aste_signed_up.getvalue() if aste_signed_up is not None else None),
+                                                workflow_pdf_name=(aste_signed_up.name if aste_signed_up is not None else ""),
+                                                manual_confirm_hash=aste_scan_conf,
+                                            )
                                         if ok_v:
                                             st.session_state["_vc_show_action_workspace"] = False
                                             st.session_state["_vc_inbox_expanded"] = True
@@ -13539,7 +14310,9 @@ def main():
                                         exp_loc=cur_stamp.get("location", ""),
                                         exp_sh=cur_stamp.get("sheet", ""),
                                         guard_key=f"vc_off_grd_{cur_stamp['drg_key']}_{off_rev_t}",
+                                        role_stage="APPROVER_PENDING",
                                     )
+                                    off_grd_k = f"vc_off_grd_{cur_stamp['drg_key']}_{off_rev_t}"
                                     off_rem = st.text_input(
                                         "Remarks (Required if returning to SSE)",
                                         placeholder="e.g., Signed & approved for site execution",
@@ -13562,20 +14335,34 @@ def main():
                                         pub_render_syms = prepare_symbols_for_render(
                                             all_symbols, st.session_state.get("symbol_ink_mode", "dark_crisp")
                                         )
-                                        ok_p, msg_p, new_rec, app_payload = vc_officer_approve_pending(
-                                            entered_pin=my_pin,
-                                            station=cur_stamp.get("station", ""),
-                                            location=cur_stamp.get("location", ""),
-                                            sheet_no=cur_stamp.get("sheet", ""),
-                                            officer_name=my_desig,
-                                            officer_remarks=off_rem,
-                                            signed_pdf_bytes=pdf_payload,
-                                            symbol_library=pub_render_syms,
-                                            auto_match_keys=custom_symbol_keys,
-                                            use_in_app_esign=False,
-                                            signed_pdf_filename=(pub_signed_pdf.name if pub_signed_pdf is not None else ""),
-                                            manual_confirm_hash=off_scan_conf,
-                                        )
+                                        if pdf_payload is not None and st.session_state.get(f"{off_grd_k}_is_multi"):
+                                            ok_p, msg_p, _ = vc_approve_pdf_package(
+                                                entered_pin=my_pin,
+                                                officer_name=my_desig,
+                                                pdf_bytes=pdf_payload,
+                                                orig_filename=pub_signed_pdf.name,
+                                                manual_page_hashes=st.session_state.get(f"{off_grd_k}_scan_map"),
+                                                officer_remarks=off_rem,
+                                                is_attach_only=False,
+                                                symbol_library=pub_render_syms,
+                                                auto_match_keys=custom_symbol_keys,
+                                            )
+                                            new_rec, app_payload = {"rev": "PKG", "short_hash": ""}, None
+                                        else:
+                                            ok_p, msg_p, new_rec, app_payload = vc_officer_approve_pending(
+                                                entered_pin=my_pin,
+                                                station=cur_stamp.get("station", ""),
+                                                location=cur_stamp.get("location", ""),
+                                                sheet_no=cur_stamp.get("sheet", ""),
+                                                officer_name=my_desig,
+                                                officer_remarks=off_rem,
+                                                signed_pdf_bytes=pdf_payload,
+                                                symbol_library=pub_render_syms,
+                                                auto_match_keys=custom_symbol_keys,
+                                                use_in_app_esign=False,
+                                                signed_pdf_filename=(pub_signed_pdf.name if pub_signed_pdf is not None else ""),
+                                                manual_confirm_hash=off_scan_conf,
+                                            )
                                         if ok_p:
                                             if app_payload:
                                                 _push_global_undo()
@@ -13641,7 +14428,9 @@ def main():
                                         exp_loc=cur_stamp.get("location", ""),
                                         exp_sh=cur_stamp.get("sheet", ""),
                                         guard_key=f"vc_att_grd_{cur_stamp['drg_key']}_{att_rev}",
+                                        role_stage="APPROVER_SIGNED",
                                     )
+                                    att_grd_k = f"vc_att_grd_{cur_stamp['drg_key']}_{att_rev}"
                                     if st.button(
                                         "Upload Signed PDF to Drive",
                                         type="primary",
@@ -13651,6 +14440,16 @@ def main():
                                     ):
                                         if att_pdf is None:
                                             st.warning("Please select a signed PDF file before uploading.")
+                                        elif st.session_state.get(f"{att_grd_k}_is_multi"):
+                                            ok_a, msg_a, _ = vc_approve_pdf_package(
+                                                entered_pin=my_pin,
+                                                officer_name=my_desig,
+                                                pdf_bytes=att_pdf.getvalue(),
+                                                orig_filename=att_pdf.name,
+                                                manual_page_hashes=st.session_state.get(f"{att_grd_k}_scan_map"),
+                                                signature_mode=att_mode,
+                                                is_attach_only=True,
+                                            )
                                         else:
                                             ok_a, msg_a = vc_attach_signed_pdf(
                                                 entered_pin=my_pin,
