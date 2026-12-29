@@ -3519,6 +3519,7 @@ def vc_sign_in_user(role: str, designation: str, entered_pin: str) -> Tuple[bool
     st.session_state["_vc_inbox_expanded"] = True
     st.session_state["_vc_show_action_workspace"] = False
     st.session_state["_vc_active_tool_drawer"] = ""
+    st.session_state["vc_section_nav"] = "3 · Approve & Sign Desk (Officer Login)"
     return True, f"Signed in as **{final_desig}** ({vc_format_role_label(role_u)})."
 
 
@@ -6655,7 +6656,7 @@ def draw_mrdl_frame(
     c.drawCentredString(inner_x + ALT_COL_W / 2, PAGE_HEIGHT - MARGIN - 24, "ALTERATION")
 
     has_vc_box = bool(vc_stamp and vc_stamp.get("show_stamp", True))
-    alt_floor_y = footer_top + (96.0 if has_vc_box else 14.0)
+    alt_floor_y = footer_top + (48.0 if has_vc_box else 14.0)
     alt_y = PAGE_HEIGHT - MARGIN - 46
     for alt in alterations:
         if alt_y < alt_floor_y:
@@ -6690,55 +6691,37 @@ def draw_mrdl_frame(
         c.line(inner_x + 3, alt_y + 3, draw_left - 3, alt_y + 3)
         alt_y -= 7
 
-    # 2b. Compact Version Control QR Code & Short Hash Box at bottom of ALTERATION column
+    # 2b. Compact Hash-Only Version & Verification Box at bottom of ALTERATION column (no QR code)
     if has_vc_box:
-        box_top = footer_top + 88.0
+        box_top = footer_top + 42.0
         cx_alt = inner_x + ALT_COL_W / 2.0
         c.setStrokeColor(colors.black)
         c.setFillColor(colors.black)
         c.setLineWidth(0.75)
         c.line(inner_x, box_top, draw_left, box_top)
         c.setFont("Helvetica-Bold", 5.6)
-        c.drawCentredString(cx_alt, box_top - 7.5, "VERSION / VERIFY")
-
-        qr_payload = str(vc_stamp.get("qr_payload", "")).strip()
-        if HAS_RL_QR and qr_payload:
-            try:
-                qr_w = rl_qr.QrCodeWidget(qr_payload, barLevel="M")
-                b = qr_w.getBounds()
-                bw = max(1.0, b[2] - b[0])
-                bh = max(1.0, b[3] - b[1])
-                q_size = 46.0
-                d_qr = RLDrawing(q_size, q_size, transform=[q_size / bw, 0, 0, q_size / bh, 0, 0])
-                d_qr.add(qr_w)
-                rl_renderPDF.draw(d_qr, c, cx_alt - q_size / 2.0, footer_top + 28.0)
-            except Exception:
-                pass
+        c.drawCentredString(cx_alt, box_top - 8.0, "VERSION / HASH")
 
         rev_txt = str(vc_stamp.get("rev", "DRAFT"))
         hash_txt = str(vc_stamp.get("short_hash", ""))
         status_txt = str(vc_stamp.get("status", "DRAFT")).upper()
         c.setFillColor(colors.black)
-        c.setFont("Helvetica-Bold", 5.8)
-        c.drawCentredString(cx_alt, footer_top + 20.0, f"{rev_txt} | {hash_txt}")
-        c.setFont("Helvetica-Bold", 5.2)
+        c.setFont("Helvetica-Bold", 6.8)
+        c.drawCentredString(cx_alt, footer_top + 23.0, f"{rev_txt} | {hash_txt}")
+        c.setFont("Helvetica-Bold", 5.3)
         if status_txt == "APPROVED":
             dt_short = str(vc_stamp.get("approved_at", ""))[:10]
-            c.drawCentredString(cx_alt, footer_top + 12.0, f"APPROVED {dt_short}".strip())
+            c.drawCentredString(cx_alt, footer_top + 13.5, f"APPROVED {dt_short}".strip())
         elif status_txt == "SUPERSEDED":
-            c.drawCentredString(cx_alt, footer_top + 12.0, "SUPERSEDED REV")
+            c.drawCentredString(cx_alt, footer_top + 13.5, "SUPERSEDED REV")
         elif status_txt in ("PENDING_ASTE", "PENDING_APPROVAL"):
-            c.drawCentredString(cx_alt, footer_top + 12.0, "CONTROLLED COPY")
+            c.drawCentredString(cx_alt, footer_top + 13.5, "CONTROLLED COPY")
         elif status_txt == "RETURNED":
-            c.drawCentredString(cx_alt, footer_top + 12.0, "RETURNED TO SSE")
+            c.drawCentredString(cx_alt, footer_top + 13.5, "RETURNED TO SSE")
         else:
-            c.drawCentredString(cx_alt, footer_top + 12.0, "UNAPPROVED DRAFT")
-        c.setFont("Helvetica", 4.8)
-        c.drawCentredString(
-            cx_alt,
-            footer_top + 4.5,
-            "SCAN QR FOR LIVE STATUS" if status_txt in ("PENDING_ASTE", "PENDING_APPROVAL", "APPROVED") else "SCAN QR TO CROSS-CHECK",
-        )
+            c.drawCentredString(cx_alt, footer_top + 13.5, "DRAFT")
+        c.setFont("Helvetica", 4.7)
+        c.drawCentredString(cx_alt, footer_top + 5.0, "VERIFY HASH IN CTR STUDIO")
 
     # Watermarks intentionally disabled across all sheet statuses (clean A3 drawing canvas)
 
@@ -7881,7 +7864,7 @@ def _draw_mrdl_frame_dxf(
         cx_alt = inner_x + ALT_COL_W / 2.0
         _dxf_line(msp, inner_x, box_top, draw_left, box_top, "ALTERATION", x_off_mm)
         _dxf_add_text(
-            msp, "VERSION / VERIFY", cx_alt, box_top - 8.0, 5.2, "ALTERATION",
+            msp, "VERSION / HASH", cx_alt, box_top - 8.0, 5.2, "ALTERATION",
             TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=ALT_COL_W - 8.0,
         )
         _dxf_add_text(
@@ -10497,7 +10480,7 @@ def _render_public_qr_verification_view() -> bool:
                 <div class="exec-monogram">CTR</div>
                 <div>
                     <div class="exec-title">CTR Studio — Site Drawing Verification</div>
-                    <div class="exec-sub">Central Repository Cross-Check (QR &amp; Hash Authenticity)</div>
+                    <div class="exec-sub">Central Repository Cross-Check (Hash Authenticity)</div>
                 </div>
             </div>
         </div>
@@ -10977,6 +10960,7 @@ def main():
                 elif st.session_state["workspace_view"] == "02 · Title Block & Revisions":
                     st.session_state["base_alterations"] = normalize_alterations_df(st.session_state["alterations"])
                 st.session_state["_nav_target_view"] = "04 · Version Control & Verify"
+                st.session_state["_vc_section_jump"] = "3 · Approve & Sign Desk (Officer Login)"
                 st.session_state["_vc_inbox_expanded"] = True
                 st.rerun()
 
@@ -11264,9 +11248,9 @@ def main():
                         key=f"rail_cont_mode_sel_{u_ver}",
                     )
                     st.session_state["vc_show_qr_stamp"] = st.checkbox(
-                        "Stamp QR & Version Code on A3",
+                        "Stamp Version & Hash Code on A3",
                         value=bool(st.session_state.get("vc_show_qr_stamp", True)),
-                        help="Prints a scannable QR code and short verification hash at the bottom of the ALTERATION column.",
+                        help="Prints the revision and 8-character verification hash at the bottom of the ALTERATION column.",
                         key="rail_vc_qr_chk",
                     )
 
@@ -12240,10 +12224,11 @@ def main():
                 else:
                     hb1, hb_ref = st.columns([4.6, 0.55], vertical_alignment="center")
                     hb1.markdown(
-                        f'<div style="display:flex;align-items:center;gap:8px;">'
+                        f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;">'
                         f'<span title="{safe_tip}" style="width:9px;height:9px;border-radius:50%;background:{dot_col};display:inline-block;cursor:help;"></span>'
-                        f'<span style="font-size:0.86rem;font-weight:700;color:#0F3D4C;">Approve &amp; Verify Center</span>'
-                        f'<span style="font-size:0.76rem;color:#64748B;">(Guest / Site Staff Mode — Sign in below for Approvals)</span></div>',
+                        f'<span style="font-size:0.86rem;font-weight:700;color:#0F3D4C;">Verify, Registers &amp; Approvals</span>'
+                        f'<span style="background:#ECFDF5;color:#166534;border:1px solid #BBF7D0;'
+                        f'padding:1px 8px;border-radius:999px;font-size:0.71rem;font-weight:600;">Verify &amp; History Open to All (No Login)</span></div>',
                         unsafe_allow_html=True,
                     )
                     if hb_ref.button("↻", width="stretch", key="vc_btn_refresh_reg_guest", help="Refresh cloud registry"):
@@ -12256,14 +12241,14 @@ def main():
             if vc_registry_err:
                 st.error(f"Cloud sync error: {vc_registry_err}")
 
-            # ---- SYSTEMATIC 3-SECTION NAVIGATION BAR (ONE SINGLE HOME FOR EVERY FEATURE) ----
+            # ---- SYSTEMATIC 3-SECTION NAVIGATION BAR (OPEN TOOLS FIRST · LOGIN ONLY FOR APPROVAL DESK) ----
             VC_SECTIONS = [
-                "1 · Approve & Sign Desk",
-                "2 · Verify Drawing (Site Cross-Check)",
-                "3 · Revision History & Registers",
+                "1 · Verify Drawing (Open · No Login)",
+                "2 · Revision History & Registers (Open · No Login)",
+                "3 · Approve & Sign Desk (Officer Login)",
             ]
             if st.session_state.get("vc_section_nav") not in VC_SECTIONS:
-                st.session_state["vc_section_nav"] = VC_SECTIONS[0]
+                st.session_state["vc_section_nav"] = VC_SECTIONS[2] if auth_user else VC_SECTIONS[0]
             active_vc_sec = st.radio(
                 "Approve & Verify Section",
                 options=VC_SECTIONS,
@@ -12273,9 +12258,9 @@ def main():
             )
 
             # ===============================================================
-            # SECTION 1: APPROVE & SIGN DESK (SIGN-IN -> INBOX -> UPLOAD-ONLY ACTION)
+            # SECTION 3: APPROVE & SIGN DESK (OFFICER LOGIN ONLY)
             # ===============================================================
-            if active_vc_sec == VC_SECTIONS[0]:
+            if active_vc_sec == VC_SECTIONS[2]:
                 if not auth_user:
                     sp_l, sp_mid, sp_r = st.columns([0.75, 2.2, 0.75])
                     with sp_mid:
@@ -13028,15 +13013,15 @@ def main():
                                     )
 
             # ===============================================================
-            # SECTION 2: VERIFY DRAWING (SITE CROSS-CHECK · QR / HASH / PDF)
+            # SECTION 1: VERIFY DRAWING (COMMON OPEN TOOL — NO LOGIN REQUIRED)
             # ===============================================================
-            elif active_vc_sec == VC_SECTIONS[1]:
+            elif active_vc_sec == VC_SECTIONS[0]:
                 with st.container(border=True):
-                    st.markdown('<div class="nav-eyebrow">Site Drawing Cross-Check (QR / Hash / PDF)</div>', unsafe_allow_html=True)
-                    st.caption("Paste a scanned QR string, enter the 8-character hash printed on the A3 sheet, or upload a CTR Studio PDF to verify & download the official page.")
+                    st.markdown('<div class="nav-eyebrow">Site Drawing Cross-Check (Hash / PDF · No Login Required)</div>', unsafe_allow_html=True)
+                    st.caption("Open to all staff without signing in. Enter the 8-character hash printed at the bottom-left of any A3 sheet, or upload a CTR Studio PDF, to verify and download the official approved page.")
                     v_input = st.text_input(
-                        "QR Text / URL or 8-Character Hash",
-                        placeholder="e.g., 8F3A2C91 or R01-8F3A2C91",
+                        "8-Character Hash (or REV-HASH)",
+                        placeholder="e.g., 78F26515 or R00-78F26515",
                         key="vc_verify_code_input",
                     )
                     vc1, vc2, vc3, vc4 = st.columns([1.2, 1.3, 0.65, 1.0], vertical_alignment="bottom")
@@ -13047,7 +13032,7 @@ def main():
                         parsed_q = vc_parse_verify_string(v_input)
                         use_hash = parsed_q["HASH"]
                         if not use_hash:
-                            st.warning("Please enter an 8-character hash or paste a QR verification string.")
+                            st.warning("Please enter the 8-character hash printed on the A3 drawing (e.g., 78F26515).")
                         else:
                             v_res = vc_verify_lookup(
                                 drg_no=parsed_q["DRG"],
@@ -13186,16 +13171,58 @@ def main():
                                     st.caption("Preview image unavailable — use the Download button above to inspect the PDF.")
 
             # ===============================================================
-            # SECTION 3: REVISION HISTORY, DIFF & CENTRAL REGISTERS / DRIVE
+            # SECTION 2: REVISION HISTORY & REGISTERS (COMMON OPEN TOOL — NO LOGIN REQUIRED)
             # ===============================================================
             else:
                 with st.container(border=True):
                     st.markdown(
-                        f'<div class="nav-eyebrow">Revision History &amp; Comparison — {disp_hdr}</div>',
+                        '<div class="nav-eyebrow">Revision History &amp; Comparison (No Login Required)</div>',
                         unsafe_allow_html=True,
                     )
+                    st.caption("Open to all users without signing in. Browse revision history for the active sheet or load any station's published drawings.")
+                    if gas_active:
+                        ls1, ls2 = st.columns([2.2, 1.0], vertical_alignment="bottom")
+                        browse_stn_in = ls1.text_input(
+                            "Load Station Drawings (Optional)",
+                            value=str(live_meta_vc.get("STATION", "")).strip(),
+                            placeholder="e.g., MERAMANDALI",
+                            key="vc_open_browse_stn",
+                        )
+                        if ls2.button("Load Station History", width="stretch", key="vc_btn_open_load_stn"):
+                            if browse_stn_in.strip():
+                                vc_load_registry(force_refresh=True, station=browse_stn_in.strip())
+                                st.toast(f"Loaded drawings for {browse_stn_in.strip().upper()}.", icon="🔄")
+                                st.rerun()
+
+                    reg_drawings_all = vc_registry.get("drawings") or {}
+                    pub_dkeys = [
+                        dk for dk, en in sorted(reg_drawings_all.items())
+                        if isinstance(en, dict) and en.get("revisions")
+                    ]
+                    if cur_stamp["drg_key"] not in pub_dkeys:
+                        pick_pool = [cur_stamp["drg_key"]] + pub_dkeys
+                    else:
+                        pick_pool = [cur_stamp["drg_key"]] + [dk for dk in pub_dkeys if dk != cur_stamp["drg_key"]]
+
+                    def _fmt_dkey_lbl(dk_v: str) -> str:
+                        if dk_v == cur_stamp["drg_key"]:
+                            return f"Active Workbench Sheet — {disp_hdr}"
+                        en_v = reg_drawings_all.get(dk_v) or {}
+                        return _vc_display_sheet_id(
+                            en_v.get("station", ""), en_v.get("location", ""), en_v.get("sheet", ""), en_v.get("drg_no", "")
+                        )
+
+                    picked_hist_dkey = st.selectbox(
+                        "Select Drawing",
+                        options=pick_pool,
+                        index=0,
+                        format_func=_fmt_dkey_lbl,
+                        key="vc_open_hist_dkey_sel",
+                    )
+                    sel_d_entry = reg_drawings_all.get(picked_hist_dkey) or {}
+                    revs_cur = sel_d_entry.get("revisions", [])
                     if not revs_cur:
-                        st.caption("No published revisions exist yet for this sheet.")
+                        st.caption("No published revisions exist yet for the selected drawing.")
                     else:
                         hist_rows = [
                             {
@@ -13317,7 +13344,7 @@ def main():
                                 links_md.append(f"[{cur_stn_slug} Drive Folder]({stn_link_info['folder_url']})")
                             if dash_url_now:
                                 links_md.append(f"[Division Dashboard]({dash_url_now})")
-                            if users_dir_url_now:
+                            if auth_user and users_dir_url_now:
                                 links_md.append(f"[Users Directory (Admin)]({users_dir_url_now})")
                             if links_md:
                                 st.markdown(" · ".join(links_md))
