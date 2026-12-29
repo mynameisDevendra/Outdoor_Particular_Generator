@@ -3541,7 +3541,7 @@ def vc_sign_in_user(role: str, designation: str, entered_pin: str) -> Tuple[bool
     st.session_state["_vc_inbox_expanded"] = (role_u != "SSE")
     st.session_state["_vc_show_action_workspace"] = (role_u == "SSE")
     st.session_state["_vc_active_tool_drawer"] = ""
-    st.session_state["vc_section_nav"] = "2 · Approve & Sign Desk"
+    st.session_state["_vc_section_jump"] = "2 · Approve & Sign Desk"
     return True, f"Signed in as **{final_desig}** ({vc_format_role_label(role_u)})."
 
 
