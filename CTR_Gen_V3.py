@@ -131,6 +131,8 @@ ALT_COL_W = 88.0
 FOOTER_H = 74.0
 SPECIAL_KEYWORDS = {"SPARE", "SP", "NI"}
 BLANK_KEYWORDS = {"BLANK", "EMPTY", "GAP", "@SP"}
+BUILTIN_PIN_SYMBOL = "PINS"
+BUILTIN_SYMBOLS = {BUILTIN_PIN_SYMBOL}
 IGNORED_EXCEL_SHEETS = {"INSTRUCTIONS", "README", "GUIDE", "HELP", "_SYMBOLS", "SYMBOLLIST"}
 
 # Permanent symbol library folder (matches GitHub Symbol_Library/ next to app.py)
@@ -248,6 +250,7 @@ def normalize_editor_df(df: pd.DataFrame) -> pd.DataFrame:
                 "End": pd.Series(dtype="Int64"),
                 "Function": pd.Series(dtype="object"),
                 "GroupHeader": pd.Series(dtype="object"),
+                "TopCable": pd.Series(dtype="object"),
                 "Looped": pd.Series(dtype="bool"),
                 "CableDetail": pd.Series(dtype="object"),
                 "Symbol": pd.Series(dtype="object"),
@@ -362,6 +365,7 @@ def sanitize_for_render(df: pd.DataFrame) -> pd.DataFrame:
                     "End": e,
                     "Function": "BLANK",
                     "GroupHeader": "",
+                    "TopCable": "",
                     "Looped": False,
                     "CableDetail": "",
                     "Symbol": "",
@@ -894,7 +898,7 @@ def build_excel_workbook_bytes(
 ) -> bytes:
     """Build a styled multi-sheet CTR .xlsx workbook from sheets + alterations."""
     alterations = alterations or []
-    clean_symbol_keys = sorted({str(k).strip().upper() for k in (symbol_keys or []) if str(k).strip()})
+    clean_symbol_keys = [BUILTIN_PIN_SYMBOL] + sorted({str(k).strip().upper() for k in (symbol_keys or []) if str(k).strip() and str(k).strip().upper() not in BUILTIN_SYMBOLS})
 
     wb = openpyxl.Workbook()
     # Remove default sheet; we create named tabs for each CTR sheet
@@ -1508,7 +1512,7 @@ def validate_sequence(
             if is_blank and s <= 0:
                 continue
 
-            if sym_name and sym_name not in BLANK_KEYWORDS:
+            if sym_name and sym_name not in BLANK_KEYWORDS and sym_name not in BUILTIN_SYMBOLS:
                 stem = os.path.splitext(sym_name)[0]
                 slash_norm = re.sub(r"\s+", " ", stem.replace("/", "-")).strip()
                 if sym_name not in avail_syms and stem not in avail_syms and slash_norm not in avail_syms:
@@ -1569,6 +1573,8 @@ def resolve_symbol_key(
     upper_map = {k.upper(): k for k in available_keys}
 
     sym_key = str(symbol_col_val or "").strip().upper()
+    if sym_key in BUILTIN_SYMBOLS:
+        return None
     if sym_key:
         if sym_key in upper_map:
             return upper_map[sym_key]
@@ -8171,10 +8177,14 @@ def _compute_ctr_row_layout(
         if _is_blank_entry(row_id, s, e, func_text, sym_col):
             continue
 
+        is_builtin_pins = sym_col.upper() in BUILTIN_SYMBOLS
         if is_dxf:
-            sym_key = resolve_symbol_key(sym_col, func_text, sym_keys_pool, auto_match_keys=auto_match_keys)
-            if sym_key is None and sym_col:
-                sym_key = os.path.splitext(sym_col.upper())[0]
+            if is_builtin_pins:
+                sym_key = None
+            else:
+                sym_key = resolve_symbol_key(sym_col, func_text, sym_keys_pool, auto_match_keys=auto_match_keys)
+                if sym_key is None and sym_col:
+                    sym_key = os.path.splitext(sym_col.upper())[0]
             sym_img = None
             has_symbol = sym_key is not None
         else:
@@ -8302,11 +8312,17 @@ def _compute_ctr_row_layout(
         else:
             pad_x = min(3.8, pin_pitch * 0.16)
             if e > s:
+                no_bracket = is_builtin_pins or (not lines)
                 bx1, bx2 = x_s - pad_x, x_e + pad_x
                 br_y = pin_top + (7.5 if group_style == "horizontal_bar" else 8.6)
-                lbl_base = br_y + (3.2 if not is_dxf else 5.4)
-                line_step = 8.0 if not is_dxf else 7.6
-                top_ink = (lbl_base + (len(lines) - 1) * line_step + 5.2) if lines else br_y
+                if no_bracket:
+                    lbl_base = pin_top + (6.0 if not is_dxf else 7.5)
+                    line_step = 8.0 if not is_dxf else 7.6
+                    top_ink = (lbl_base + (len(lines) - 1) * line_step + 5.2) if lines else (pin_top + 2.6)
+                else:
+                    lbl_base = br_y + (3.2 if not is_dxf else 5.4)
+                    line_step = 8.0 if not is_dxf else 7.6
+                    top_ink = (lbl_base + (len(lines) - 1) * line_step + 5.2) if lines else br_y
                 max_lw = max((_measure_pdf_text_width_pt(ln, 6.8) for ln in lines), default=0.0)
                 top_boxes.append((min(bx1, x_mid - max_lw / 2.0) - 1.0, max(bx2, x_mid + max_lw / 2.0) + 1.0, top_ink))
                 bot_boxes.append((x_s - 3.0, x_e + 3.0, -2.6))
@@ -8316,6 +8332,7 @@ def _compute_ctr_row_layout(
                     "bx2": bx2,
                     "br_y": br_y,
                     "lbl_base": lbl_base,
+                    "no_bracket": no_bracket,
                 })
             else:
                 v_txt = func_text.replace("\n", " ")
@@ -8616,14 +8633,15 @@ def draw_ctr_row(
             bx1, bx2 = ent["bx1"], ent["bx2"]
             br_y = row_y + ent["br_y"]
             c.setStrokeColor(colors.black)
-            c.setLineWidth(0.70)
-            if group_style == "horizontal_bar":
-                c.line(bx1, br_y, bx2, br_y)
-            else:
-                tick_bottom = row_y + pin_h + 5.8
-                c.line(bx1, tick_bottom, bx1, br_y)
-                c.line(bx1, br_y, bx2, br_y)
-                c.line(bx2, br_y, bx2, tick_bottom)
+            if not ent.get("no_bracket", False):
+                c.setLineWidth(0.70)
+                if group_style == "horizontal_bar":
+                    c.line(bx1, br_y, bx2, br_y)
+                else:
+                    tick_bottom = row_y + pin_h + 5.8
+                    c.line(bx1, tick_bottom, bx1, br_y)
+                    c.line(bx1, br_y, bx2, br_y)
+                    c.line(bx2, br_y, bx2, tick_bottom)
             if ent["is_looped"]:
                 c.setLineWidth(1.35)
                 c.line(x_s + 2.4, row_y + 0.5, x_e - 2.4, row_y + 0.5)
@@ -9332,13 +9350,14 @@ def _draw_ctr_row_dxf(
         elif mode == "pin_group":
             bx1, bx2 = ent["bx1"], ent["bx2"]
             br_y = row_y + ent["br_y"]
-            if group_style == "horizontal_bar":
-                _dxf_line(msp, bx1, br_y, bx2, br_y, "BRACKETS", x_off_mm)
-            else:
-                tick_bottom = row_y + pin_h + 5.8
-                _dxf_line(msp, bx1, tick_bottom, bx1, br_y, "BRACKETS", x_off_mm)
-                _dxf_line(msp, bx1, br_y, bx2, br_y, "BRACKETS", x_off_mm)
-                _dxf_line(msp, bx2, br_y, bx2, tick_bottom, "BRACKETS", x_off_mm)
+            if not ent.get("no_bracket", False):
+                if group_style == "horizontal_bar":
+                    _dxf_line(msp, bx1, br_y, bx2, br_y, "BRACKETS", x_off_mm)
+                else:
+                    tick_bottom = row_y + pin_h + 5.8
+                    _dxf_line(msp, bx1, tick_bottom, bx1, br_y, "BRACKETS", x_off_mm)
+                    _dxf_line(msp, bx1, br_y, bx2, br_y, "BRACKETS", x_off_mm)
+                    _dxf_line(msp, bx2, br_y, bx2, tick_bottom, "BRACKETS", x_off_mm)
             if ent["is_looped"]:
                 _dxf_line(msp, x_s + 2.4, row_y + 0.5, x_e - 2.4, row_y + 0.5, "LOOP_JUMPERS", x_off_mm)
             for idx_l, ln in enumerate(reversed(lines)):
@@ -10400,6 +10419,7 @@ def _commit_sheet_edits_on_switch(new_idx: int):
         m_prev, df_prev = st.session_state["sheets"][prev_idx]
         st.session_state["base_sheets"][prev_idx] = (dict(m_prev), normalize_editor_df(df_prev))
         st.session_state["prev_sheet_idx"] = new_idx
+        st.session_state["data_version"] = int(st.session_state.get("data_version", 0)) + 1
 
 
 # ---------------------------------------------------------------------------
@@ -10513,7 +10533,11 @@ def _apply_common_cable_detail(
     cable_detail: str,
     target_field: str = "CableDetail",
 ) -> pd.DataFrame:
-    """Assign one common CableDetail (below) or TopCable (above) to entries in row_id overlapping [start..end]."""
+    """Assign one common CableDetail (below) or TopCable (above) to row_id across [start..end].
+
+    Automatically creates the target row or fills uncovered pins in [start..end] with SP
+    when a newly added row only has pins 1-2 seeded or has unpopulated pin gaps.
+    """
     norm = normalize_editor_df(df)
     r_clean = str(row_id or "").strip() or "A"
     s = int(min(start, end))
@@ -10521,42 +10545,121 @@ def _apply_common_cable_detail(
     cb_text = str(cable_detail or "").strip()
     field_name = "TopCable" if target_field == "TopCable" else "CableDetail"
 
-    row_order = []
+    row_order: List[str] = []
     for rid in norm["RowID"]:
         if rid and rid not in row_order:
             row_order.append(rid)
-    if r_clean not in row_order:
-        return norm
+
+    matched_rid = next((rid for rid in row_order if rid.upper() == r_clean.upper()), None)
+    if matched_rid is not None:
+        r_clean = matched_rid
+    else:
+        if not cb_text:
+            return norm
+        row_order = _insert_row_id_in_order(row_order, r_clean, replace_slot_blank=True)
 
     target_rows = norm[norm["RowID"] == r_clean]
     out_rows: List[Dict] = []
+    covered_pins = set()
+
     for _, r in target_rows.iterrows():
         if pd.isna(r["Start"]):
-            out_rows.append(r.to_dict())
+            if not cb_text:
+                out_rows.append(r.to_dict())
             continue
         rs = int(r["Start"])
         re_p = int(r["End"]) if pd.notna(r["End"]) else rs
         if re_p < s or rs > e:
             out_rows.append(r.to_dict())
             continue
+        is_blank_gap = _is_blank_entry(r_clean, rs, re_p, r.get("Function", ""), r.get("Symbol", ""))
         if rs < s:
             left = r.to_dict()
             left["Start"] = rs
             left["End"] = s - 1
             out_rows.append(left)
-        mid = r.to_dict()
-        mid["Start"] = max(rs, s)
-        mid["End"] = min(re_p, e)
-        mid[field_name] = cb_text
-        out_rows.append(mid)
+        ov_s, ov_e = max(rs, s), min(re_p, e)
+        if is_blank_gap and cb_text:
+            out_rows.append({
+                "RowID": r_clean,
+                "Start": ov_s,
+                "End": ov_e,
+                "Function": "SP",
+                "GroupHeader": "",
+                "TopCable": cb_text if field_name == "TopCable" else "",
+                "Looped": False,
+                "CableDetail": cb_text if field_name == "CableDetail" else "",
+                "Symbol": "",
+            })
+            covered_pins.update(range(ov_s, ov_e + 1))
+        else:
+            mid = r.to_dict()
+            mid["Start"] = ov_s
+            mid["End"] = ov_e
+            mid[field_name] = cb_text
+            out_rows.append(mid)
+            if not is_blank_gap:
+                covered_pins.update(range(ov_s, ov_e + 1))
         if re_p > e:
             right = r.to_dict()
             right["Start"] = e + 1
             right["End"] = re_p
             out_rows.append(right)
 
+    # Auto-fill any uncovered pins in [s..e] (e.g., pins 3-6 after +Row seeded only 1-2)
+    if cb_text:
+        missing_pins = [p for p in range(s, e + 1) if p not in covered_pins]
+        if missing_pins:
+            seg_s = seg_e = missing_pins[0]
+            missing_spans = []
+            for p in missing_pins[1:]:
+                if p == seg_e + 1:
+                    seg_e = p
+                else:
+                    missing_spans.append((seg_s, seg_e))
+                    seg_s = seg_e = p
+            missing_spans.append((seg_s, seg_e))
+            for ms, me in missing_spans:
+                out_rows.append({
+                    "RowID": r_clean,
+                    "Start": ms,
+                    "End": me,
+                    "Function": "SP",
+                    "GroupHeader": "",
+                    "TopCable": cb_text if field_name == "TopCable" else "",
+                    "Looped": False,
+                    "CableDetail": cb_text if field_name == "CableDetail" else "",
+                    "Symbol": "",
+                })
+
     out_rows.sort(key=lambda rec: (10**9 if pd.isna(rec.get("Start")) else int(rec["Start"])))
-    new_target_df = normalize_editor_df(pd.DataFrame(out_rows, columns=TERMINAL_COLUMNS))
+
+    # Coalesce adjacent plain SP entries inside [s..e] (e.g., 1-2 SP + 3-6 SP -> 1-6 SP)
+    merged_rows: List[Dict] = []
+    for rec in out_rows:
+        if (
+            merged_rows
+            and not pd.isna(rec.get("Start"))
+            and not pd.isna(merged_rows[-1].get("Start"))
+            and str(rec.get("Function", "")).strip().upper() == "SP"
+            and str(merged_rows[-1].get("Function", "")).strip().upper() == "SP"
+            and int(rec["Start"]) == int(merged_rows[-1]["End"]) + 1
+            and int(merged_rows[-1]["Start"]) >= s
+            and int(rec["End"]) <= e
+            and not str(rec.get("GroupHeader", "")).strip()
+            and not str(merged_rows[-1].get("GroupHeader", "")).strip()
+            and not str(rec.get("Symbol", "")).strip()
+            and not str(merged_rows[-1].get("Symbol", "")).strip()
+            and not bool(rec.get("Looped", False))
+            and not bool(merged_rows[-1].get("Looped", False))
+            and str(rec.get("TopCable", "")).strip() == str(merged_rows[-1].get("TopCable", "")).strip()
+            and str(rec.get("CableDetail", "")).strip() == str(merged_rows[-1].get("CableDetail", "")).strip()
+        ):
+            merged_rows[-1]["End"] = int(rec["End"])
+        else:
+            merged_rows.append(rec)
+
+    new_target_df = normalize_editor_df(pd.DataFrame(merged_rows, columns=TERMINAL_COLUMNS))
 
     chunks = []
     for rid in row_order:
@@ -11125,6 +11228,7 @@ def _blank_template_for_ref(row_dict: Dict) -> Dict:
         "End": pd.NA,
         "Function": "",
         "GroupHeader": "",
+        "TopCable": "",
         "Looped": False,
         "CableDetail": new_cable,
         "Symbol": "",
@@ -11334,7 +11438,10 @@ def _commit_active_edits_to_base(sheet_idx: int):
     """Sync live edits (grouped by RowID & sorted by Start) into base_sheets before switching views."""
     if 0 <= sheet_idx < len(st.session_state["sheets"]):
         m_cur, df_cur = st.session_state["sheets"][sheet_idx]
-        st.session_state["base_sheets"][sheet_idx] = (dict(m_cur), _group_and_sort_df(df_cur))
+        sorted_df = _group_and_sort_df(df_cur)
+        st.session_state["base_sheets"][sheet_idx] = (dict(m_cur), sorted_df.copy())
+        st.session_state["sheets"][sheet_idx] = (dict(m_cur), sorted_df.copy())
+        st.session_state["data_version"] = int(st.session_state.get("data_version", 0)) + 1
 
 
 def _replace_row_with_blank_space(df: pd.DataFrame, target_row_id: str, keep_label: bool = False) -> Tuple[pd.DataFrame, str]:
@@ -11433,7 +11540,10 @@ def _apply_terminal_range_mutation(
     for rid in norm["RowID"]:
         if rid and rid not in row_order:
             row_order.append(rid)
-    if r_clean not in row_order:
+    matched_rid = next((rid for rid in row_order if rid.upper() == r_clean.upper()), None)
+    if matched_rid is not None:
+        r_clean = matched_rid
+    else:
         row_order = _insert_row_id_in_order(row_order, r_clean, replace_slot_blank=True)
 
     # Carve [s..e] out of all existing entries in r_clean
@@ -11475,6 +11585,7 @@ def _apply_terminal_range_mutation(
             "End": e,
             "Function": "BLANK",
             "GroupHeader": "",
+            "TopCable": "",
             "Looped": False,
             "CableDetail": "",
             "Symbol": "",
@@ -12561,15 +12672,16 @@ def main():
                             q_row = qa1.text_input("Row", value=default_row_for_add, key="qa_r_sticky")
                             q_s = qa2.number_input("Start", min_value=1, max_value=99, value=25, step=1, key="qa_s_sticky")
                             q_e = qa3.number_input("End", min_value=1, max_value=99, value=26, step=1, key="qa_e_sticky")
+                            qa_sym_options = ["", BUILTIN_PIN_SYMBOL] + [k for k in all_symbol_keys if k not in BUILTIN_SYMBOLS]
                             q_sym = qa4.selectbox(
                                 "Symbol",
-                                options=[""] + all_symbol_keys,
+                                options=qa_sym_options,
                                 index=0,
                                 format_func=lambda v: (
-                                    "(No symbols in Symbol_Library/)" if (v == "" and not all_symbol_keys)
-                                    else ("(None — Standard Pins)" if v == "" else v)
+                                    "(None — Standard Pins)" if v == ""
+                                    else ("PINS — Blank ARA Pins (No Bracket)" if v == BUILTIN_PIN_SYMBOL else v)
                                 ),
-                                help=f"{len(all_symbol_keys)} symbol(s) loaded strictly from Symbol_Library/ & session uploads.",
+                                help=f"Select PINS for bare numbered blank pins (no top bracket), or choose from {len(all_symbol_keys)} symbol(s) in Symbol_Library/ & uploads.",
                                 key="qa_sym_sticky",
                             )
 
@@ -12668,7 +12780,8 @@ def main():
                                     )
                                     _commit_df_mutation(selected_idx, meta, updated)
                                     end_pin = int(q_s) + int(q_rep_cnt) - 1
-                                    st.toast(f"Inserted {int(q_rep_cnt)} × {q_sym} on Row {r_clean} [{int(q_s)}–{end_pin}].", icon="✅")
+                                    lbl_rep = "Blank Pin" if q_sym == BUILTIN_PIN_SYMBOL else q_sym
+                                    st.toast(f"Inserted {int(q_rep_cnt)} × {lbl_rep} on Row {r_clean} [{int(q_s)}–{end_pin}].", icon="✅")
                                     st.rerun()
 
                             st.markdown('<div style="border-top:1px solid #E2E8F0;margin:8px 0 6px 0;"></div>', unsafe_allow_html=True)
@@ -12726,34 +12839,53 @@ def main():
                         tuner_slot = st.container()
 
                         _, refreshed_base_df = st.session_state["base_sheets"][selected_idx]
+                        refreshed_base_df = normalize_editor_df(refreshed_base_df)
                         active_filter = st.session_state["active_row_id"]
-                        if active_filter != "ALL":
-                            editor_input_df = refreshed_base_df[
-                                refreshed_base_df["RowID"] == active_filter
-                            ].reset_index(drop=True)
-                        else:
-                            editor_input_df = refreshed_base_df
 
-                        # Build Symbol dropdown options (always string-typed & preserving any existing Excel value)
+                        # Build Symbol dropdown options (built-in PINS + Symbol_Library + any existing Excel value)
                         existing_syms = {
                             str(v).strip().upper()
                             for v in refreshed_base_df["Symbol"].tolist()
                             if str(v).strip() and str(v).strip().upper() not in ("NAN", "NONE")
                         }
-                        symbol_dropdown_options = [""] + all_symbol_keys + sorted(existing_syms - set(all_symbol_keys))
+                        symbol_dropdown_options = (
+                            ["", BUILTIN_PIN_SYMBOL]
+                            + [k for k in all_symbol_keys if k not in BUILTIN_SYMBOLS]
+                            + sorted(existing_syms - set(all_symbol_keys) - BUILTIN_SYMBOLS)
+                        )
                         sym_help_text = (
-                            f"Select symbol ({len(all_symbol_keys)} loaded from Symbol_Library/ & session uploads)"
+                            f"Select PINS for blank ARA pins (no bracket), or a symbol ({len(all_symbol_keys)} in Symbol_Library/ & uploads)"
                             if all_symbol_keys
-                            else "No symbols found. Add PNG/JPG/DXF files to GitHub Symbol_Library/ or upload in '03 · Symbol Repository'."
+                            else "Select PINS for blank ARA pins (no bracket), or add symbols in '03 · Symbol Repository'."
                         )
 
-                        edited_df = normalize_editor_df(refreshed_base_df)
+                        edited_df = refreshed_base_df.copy()
                         st.session_state["sheets"][selected_idx] = (meta, edited_df)
                         st.caption(
-                            f"Active entries: **{len(editor_input_df)}** · Manage rows via **III. Rack Row Index** in the left panel or **Quick-Add** above."
+                            f"Sheet entries: **{len(refreshed_base_df)}** · Live-synced with Quick-Add, Split Cable, and A3 PDF."
                         )
                         with st.expander("View / Edit Uploaded Excel Sheet", expanded=False):
                             ACTION_COL = "_RowAction"
+                            show_all_excel = True
+                            if active_filter != "ALL":
+                                show_all_excel = st.checkbox(
+                                    f"Show all rows in Excel table (uncheck to filter to Row {active_filter} only)",
+                                    value=st.session_state.get("_excel_show_all_rows", True),
+                                    key=f"excel_show_all_{selected_idx}",
+                                )
+                                if show_all_excel != st.session_state.get("_excel_show_all_rows", True):
+                                    st.session_state["_excel_show_all_rows"] = show_all_excel
+                                    _commit_active_edits_to_base(selected_idx)
+                                    st.rerun()
+
+                            table_filter = "ALL" if show_all_excel else active_filter
+                            if table_filter != "ALL":
+                                editor_input_df = refreshed_base_df[
+                                    refreshed_base_df["RowID"] == table_filter
+                                ].reset_index(drop=True)
+                            else:
+                                editor_input_df = refreshed_base_df.reset_index(drop=True)
+
                             if editor_input_df.empty:
                                 st.info("No terminal entries on this sheet yet. Use **+Row** in the left panel or **Quick-Add** above.")
                             else:
@@ -12788,6 +12920,9 @@ def main():
                                         width="medium",
                                     ),
                                 }
+                                # Content hash of base editor_input_df guarantees any external change
+                                # (Quick-Add, Split Cable, +Row, Tab 02/04, Undo) refreshes the table cleanly
+                                base_df_sig = hashlib.md5(editor_input_df.to_csv(index=False).encode("utf-8")).hexdigest()[:8]
                                 edited_view_df = st.data_editor(
                                     editor_display_df,
                                     num_rows="fixed",
@@ -12796,7 +12931,7 @@ def main():
                                     height=360,
                                     column_order=[ACTION_COL] + TERMINAL_COLUMNS,
                                     column_config=editor_col_config,
-                                    key=f"sheet_viewer_{ver}_{selected_idx}_{active_filter}",
+                                    key=f"sheet_viewer_{ver}_{selected_idx}_{table_filter}_{base_df_sig}",
                                 )
                                 selected_actions: List[Tuple[int, str]] = []
                                 if ACTION_COL in edited_view_df.columns:
@@ -12809,24 +12944,24 @@ def main():
                                     clean_view_df = edited_view_df
 
                                 if selected_actions:
-                                    if active_filter != "ALL":
-                                        pre_snap_df = _merge_row_edits(refreshed_base_df, active_filter, clean_view_df, sort_by_start=False)
+                                    if table_filter != "ALL":
+                                        pre_snap_df = _merge_row_edits(refreshed_base_df, table_filter, clean_view_df, sort_by_start=False)
                                     else:
                                         pre_snap_df = normalize_editor_df(clean_view_df)
                                     sub_updated, action_summary = _apply_row_action(clean_view_df, selected_actions)
-                                    if active_filter != "ALL":
-                                        merged_new_df = _merge_row_edits(refreshed_base_df, active_filter, sub_updated, sort_by_start=False)
+                                    if table_filter != "ALL":
+                                        merged_new_df = _merge_row_edits(refreshed_base_df, table_filter, sub_updated, sort_by_start=False)
                                     else:
                                         merged_new_df = sub_updated
                                     _commit_df_mutation(selected_idx, meta, merged_new_df, record_undo=True, undo_snapshot=(meta, pre_snap_df))
-                                    if active_filter != "ALL" and sub_updated.empty:
+                                    if table_filter != "ALL" and sub_updated.empty:
                                         st.session_state["active_row_id"] = "ALL"
                                         st.session_state["prev_row_filter"] = "ALL"
                                     st.toast(action_summary, icon="✅")
                                     st.rerun()
 
-                                if active_filter != "ALL":
-                                    edited_df = _merge_row_edits(refreshed_base_df, active_filter, clean_view_df, sort_by_start=False)
+                                if table_filter != "ALL":
+                                    edited_df = _merge_row_edits(refreshed_base_df, table_filter, clean_view_df, sort_by_start=False)
                                 else:
                                     edited_df = normalize_editor_df(clean_view_df)
                                 st.session_state["sheets"][selected_idx] = (meta, edited_df)
@@ -12841,7 +12976,7 @@ def main():
                                     continue
                                 t_sym_col = str(tr.get("Symbol", "")).strip()
                                 t_fn = str(tr.get("Function", "")).strip()
-                                if _is_blank_entry(str(tr["RowID"]), ts, te, t_fn, t_sym_col):
+                                if _is_blank_entry(str(tr["RowID"]), ts, te, t_fn, t_sym_col) or t_sym_col.upper() in BUILTIN_SYMBOLS:
                                     continue
                                 matched_k = resolve_symbol_key(
                                     t_sym_col, t_fn, all_symbol_keys, auto_match_keys=custom_symbol_keys
@@ -13192,7 +13327,9 @@ def main():
 
                     meta["SIP_REF"] = st.text_input("SIP & PCSTE Reference Line", meta.get("SIP_REF", ""), key=f"sip_{ver}_{selected_idx}")
 
-                    st.session_state["sheets"][selected_idx] = (meta, normalize_editor_df(current_live_df))
+                    norm_live_t2 = normalize_editor_df(current_live_df)
+                    st.session_state["sheets"][selected_idx] = (dict(meta), norm_live_t2)
+                    st.session_state["base_sheets"][selected_idx] = (dict(meta), norm_live_t2.copy())
 
             with tcol2:
                 with st.container(border=True):
