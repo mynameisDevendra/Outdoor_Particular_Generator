@@ -12718,7 +12718,7 @@ def main():
                                     _commit_df_mutation(selected_idx, meta, updated_sc)
                                     st.toast(
                                         f"Split cable linked across Row {sc_r1.strip() or 'A'} [{int(sc_s1)}–{int(sc_e1)}] ★ Row {sc_r2.strip() or 'B'} [{int(sc_s2)}–{int(sc_e2)}].",
-                                        icon="★",
+                                        icon="⭐",
                                     )
                                     st.rerun()
 
