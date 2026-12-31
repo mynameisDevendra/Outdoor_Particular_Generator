@@ -132,7 +132,8 @@ FOOTER_H = 74.0
 SPECIAL_KEYWORDS = {"SPARE", "SP", "NI"}
 BLANK_KEYWORDS = {"BLANK", "EMPTY", "GAP", "@SP"}
 BUILTIN_PIN_SYMBOL = "PINS"
-BUILTIN_SYMBOLS = {BUILTIN_PIN_SYMBOL}
+BUILTIN_SPLIT_LINK_SYMBOL = "SPLIT_LINK"
+BUILTIN_SYMBOLS = {BUILTIN_PIN_SYMBOL, BUILTIN_SPLIT_LINK_SYMBOL}
 IGNORED_EXCEL_SHEETS = {"INSTRUCTIONS", "README", "GUIDE", "HELP", "_SYMBOLS", "SYMBOLLIST"}
 
 # Permanent symbol library folder (matches GitHub Symbol_Library/ next to app.py)
@@ -898,7 +899,7 @@ def build_excel_workbook_bytes(
 ) -> bytes:
     """Build a styled multi-sheet CTR .xlsx workbook from sheets + alterations."""
     alterations = alterations or []
-    clean_symbol_keys = [BUILTIN_PIN_SYMBOL] + sorted({str(k).strip().upper() for k in (symbol_keys or []) if str(k).strip() and str(k).strip().upper() not in BUILTIN_SYMBOLS})
+    clean_symbol_keys = [BUILTIN_PIN_SYMBOL, BUILTIN_SPLIT_LINK_SYMBOL] + sorted({str(k).strip().upper() for k in (symbol_keys or []) if str(k).strip() and str(k).strip().upper() not in BUILTIN_SYMBOLS})
 
     wb = openpyxl.Workbook()
     # Remove default sheet; we create named tabs for each CTR sheet
@@ -8069,6 +8070,40 @@ def draw_ara_pin(c: canvas.Canvas, cx: float, cy_bottom: float, pin_num: int, pi
     c.restoreState()
 
 
+def draw_split_link_pin(c: canvas.Canvas, cx: float, cy_bottom: float, pin_num: int, pin_h: float = 24.0):
+    """Draw one disconnected terminal link: 2 screw circles on top side and 1 screw circle on bottom side."""
+    half_w = 2.6
+    r = 1.9
+    cy_top = cy_bottom + pin_h
+    cy_top_lower = cy_top - 6.8  # 2nd circle on top side (clear gap between the two top circles)
+
+    c.setStrokeColor(colors.black)
+    c.setFillColor(colors.white)
+    c.setLineWidth(0.8)
+    # Upper disconnected capsule enclosing 2 circles (top side)
+    top_cap_bot = cy_top_lower - half_w
+    top_cap_h = (cy_top + half_w) - top_cap_bot
+    c.roundRect(cx - half_w, top_cap_bot, 2 * half_w, top_cap_h, half_w, stroke=1, fill=1)
+
+    # Lower disconnected circular lug enclosing 1 circle (bottom side)
+    c.roundRect(cx - half_w, cy_bottom - half_w, 2 * half_w, 2 * half_w, half_w, stroke=1, fill=1)
+
+    # Screw circles: 2 on top side, 1 on bottom side
+    c.setLineWidth(0.75)
+    for y_c in (cy_top, cy_top_lower, cy_bottom):
+        c.setFillColor(colors.white)
+        c.circle(cx, y_c, r, stroke=1, fill=1)
+        c.setFillColor(colors.black)
+        c.circle(cx, y_c, 0.72, stroke=0, fill=1)
+
+    c.saveState()
+    c.translate(cx - 5.2, cy_bottom + pin_h / 2)
+    c.rotate(90)
+    c.setFont("Helvetica-Bold", 6.5)
+    c.drawCentredString(0, 0, f"{pin_num:02d}")
+    c.restoreState()
+
+
 def _get_entry_symbol_adjustment(
     symbol_adjustments: Optional[Dict[Tuple[int, str, int, int], Dict[str, float]]],
     sheet_id: int,
@@ -8177,9 +8212,10 @@ def _compute_ctr_row_layout(
         if _is_blank_entry(row_id, s, e, func_text, sym_col):
             continue
 
-        is_builtin_pins = sym_col.upper() in BUILTIN_SYMBOLS
+        is_split_link = sym_col.upper() == BUILTIN_SPLIT_LINK_SYMBOL
+        is_builtin_pins = sym_col.upper() == BUILTIN_PIN_SYMBOL
         if is_dxf:
-            if is_builtin_pins:
+            if is_builtin_pins or is_split_link:
                 sym_key = None
             else:
                 sym_key = resolve_symbol_key(sym_col, func_text, sym_keys_pool, auto_match_keys=auto_match_keys)
@@ -8311,39 +8347,65 @@ def _compute_ctr_row_layout(
 
         else:
             pad_x = min(3.8, pin_pitch * 0.16)
+            if is_split_link and "||" in func_text:
+                top_fn_raw, bot_fn_raw = [p.strip() for p in func_text.split("||", 1)]
+            else:
+                top_fn_raw, bot_fn_raw = func_text, ""
+            top_lines = [ln.strip() for ln in top_fn_raw.split("\n") if ln.strip()]
+            bot_lines = [ln.strip() for ln in bot_fn_raw.split("\n") if ln.strip()]
             if e > s:
-                no_bracket = is_builtin_pins or (not lines)
+                no_bracket = is_builtin_pins or (not top_lines)
                 bx1, bx2 = x_s - pad_x, x_e + pad_x
                 br_y = pin_top + (7.5 if group_style == "horizontal_bar" else 8.6)
                 if no_bracket:
                     lbl_base = pin_top + (6.0 if not is_dxf else 7.5)
                     line_step = 8.0 if not is_dxf else 7.6
-                    top_ink = (lbl_base + (len(lines) - 1) * line_step + 5.2) if lines else (pin_top + 2.6)
+                    top_ink = (lbl_base + (len(top_lines) - 1) * line_step + 5.2) if top_lines else (pin_top + 2.6)
                 else:
                     lbl_base = br_y + (3.2 if not is_dxf else 5.4)
                     line_step = 8.0 if not is_dxf else 7.6
-                    top_ink = (lbl_base + (len(lines) - 1) * line_step + 5.2) if lines else br_y
-                max_lw = max((_measure_pdf_text_width_pt(ln, 6.8) for ln in lines), default=0.0)
+                    top_ink = (lbl_base + (len(top_lines) - 1) * line_step + 5.2) if top_lines else br_y
+                max_lw = max((_measure_pdf_text_width_pt(ln, 6.8) for ln in top_lines), default=0.0)
                 top_boxes.append((min(bx1, x_mid - max_lw / 2.0) - 1.0, max(bx2, x_mid + max_lw / 2.0) + 1.0, top_ink))
-                bot_boxes.append((x_s - 3.0, x_e + 3.0, -2.6))
+                bot_br_y = -(7.5 if group_style == "horizontal_bar" else 8.6)
+                bot_lbl_top = bot_br_y - (8.4 if not is_dxf else 7.2)
+                bot_step = 8.0 if not is_dxf else 7.6
+                if bot_lines:
+                    bot_lw = max((_measure_pdf_text_width_pt(ln, 6.6) for ln in bot_lines), default=0.0)
+                    bot_ink = bot_lbl_top - (len(bot_lines) - 1) * bot_step - 2.0
+                    bot_boxes.append((min(bx1, x_mid - bot_lw / 2.0) - 1.0, max(bx2, x_mid + bot_lw / 2.0) + 1.0, bot_ink))
+                else:
+                    bot_boxes.append((x_s - 3.0, x_e + 3.0, -2.6))
                 ent.update({
                     "mode": "pin_group",
+                    "lines": top_lines,
+                    "bot_lines": bot_lines,
                     "bx1": bx1,
                     "bx2": bx2,
                     "br_y": br_y,
                     "lbl_base": lbl_base,
+                    "bot_br_y": bot_br_y,
+                    "bot_lbl_top": bot_lbl_top,
+                    "bot_step": bot_step,
                     "no_bracket": no_bracket,
+                    "is_split_link": is_split_link,
                 })
             else:
-                v_txt = func_text.replace("\n", " ")
+                v_txt = top_fn_raw.replace("\n", " ")
                 lbl_base = pin_top + (6.5 if not is_dxf else 8.5)
                 v_w = _measure_pdf_text_width_pt(v_txt, 6.8) if v_txt else 0.0
                 top_ink = max(pin_top + 2.6, lbl_base + v_w)
                 top_boxes.append((x_s - 3.2, x_s + 4.8, top_ink))
-                bot_boxes.append((x_s - 3.0, x_s + 3.0, -2.6))
+                b_txt = bot_fn_raw.replace("\n", " ")
+                b_w = _measure_pdf_text_width_pt(b_txt, 6.6) if b_txt else 0.0
+                bot_edge = -max(2.6, (6.5 if not is_dxf else 7.5) + b_w + (2.0 if b_txt else 0.0))
+                bot_boxes.append((x_s - 3.2, x_s + 4.8, bot_edge))
                 ent.update({
                     "mode": "pin_single",
                     "lbl_base": lbl_base,
+                    "top_fn": top_fn_raw,
+                    "bot_fn": bot_fn_raw,
+                    "is_split_link": is_split_link,
                 })
 
         entries.append(ent)
@@ -8374,13 +8436,26 @@ def _compute_ctr_row_layout(
             (ty for bl, br, ty in top_boxes if _intervals_overlap(col_l, col_r, bl, br, pad=1.5)),
             default=pin_top + 2.6,
         )
-        gh_base_y = max(pin_top + (24.0 if not is_dxf else 27.0), local_max + 5.0)
+        gh_pad = min(4.0, pin_pitch * 0.16)
+        gh_x1 = pin_x(gs) - gh_pad
+        gh_x2 = pin_x(ge) + gh_pad
+        if group_style == "horizontal_bar":
+            gh_br_y = max(pin_top + (18.0 if not is_dxf else 20.0), local_max + 4.5)
+            gh_tick_bot = gh_br_y
+        else:
+            gh_tick_bot = max(pin_top + (14.5 if not is_dxf else 16.5), local_max + 3.5)
+            gh_br_y = gh_tick_bot + 3.4
+        gh_base_y = gh_br_y + (3.4 if not is_dxf else 5.2)
         line_step = 8.2 if not is_dxf else 8.0
         gh_top_ink = gh_base_y + (len(lines) - 1) * line_step + 5.2
-        top_boxes.append((col_l, col_r, gh_top_ink))
+        top_boxes.append((min(col_l, gh_x1 - 1.5), max(col_r, gh_x2 + 1.5), gh_top_ink))
         gh_items.append({
             "gs": gs,
             "ge": ge,
+            "x1": gh_x1,
+            "x2": gh_x2,
+            "tick_bot": gh_tick_bot,
+            "br_y": gh_br_y,
             "x_mid": x_mid,
             "lines": lines,
             "base_y": gh_base_y,
@@ -8565,9 +8640,15 @@ def draw_ctr_row(
     def pin_x(n: int) -> float:
         return strip_x + (n - 1) * pin_pitch
 
+    split_pin_nums = {
+        p for ent in layout["entries"] if ent.get("is_split_link") for p in range(ent["s"], ent["e"] + 1)
+    }
     for n in sorted(layout["active_pins"]):
         if n not in layout["replaced_pins"]:
-            draw_ara_pin(c, pin_x(n), row_y, n, pin_h=pin_h)
+            if n in split_pin_nums:
+                draw_split_link_pin(c, pin_x(n), row_y, n, pin_h=pin_h)
+            else:
+                draw_ara_pin(c, pin_x(n), row_y, n, pin_h=pin_h)
 
     for ent in layout["entries"]:
         mode = ent["mode"]
@@ -8649,19 +8730,57 @@ def draw_ctr_row(
             c.setFont("Helvetica", 6.8)
             for idx_l, ln in enumerate(reversed(lines)):
                 c.drawCentredString(x_mid, row_y + ent["lbl_base"] + idx_l * 8.0, ln)
+            bot_lines = ent.get("bot_lines") or []
+            if bot_lines:
+                b_br_y = row_y + ent["bot_br_y"]
+                c.setStrokeColor(colors.black)
+                c.setLineWidth(0.70)
+                if group_style == "horizontal_bar":
+                    c.line(bx1, b_br_y, bx2, b_br_y)
+                else:
+                    tick_top_b = row_y - 5.2
+                    c.line(bx1, tick_top_b, bx1, b_br_y)
+                    c.line(bx1, b_br_y, bx2, b_br_y)
+                    c.line(bx2, b_br_y, bx2, tick_top_b)
+                c.setFillColor(colors.black)
+                c.setFont("Helvetica", 6.6)
+                for idx_b, bln in enumerate(bot_lines):
+                    c.drawCentredString(x_mid, row_y + ent["bot_lbl_top"] - idx_b * ent["bot_step"], bln)
 
         else:  # pin_single
-            c.saveState()
-            c.translate(x_s + 2.4, row_y + ent["lbl_base"])
-            c.rotate(90)
-            c.setFillColor(colors.black)
-            c.setFont("Helvetica", 6.8)
-            c.drawString(0, 0, ent["func_text"].replace("\n", " "))
-            c.restoreState()
+            t_lbl = ent.get("top_fn", ent["func_text"]).replace("\n", " ").strip()
+            b_lbl = ent.get("bot_fn", "").replace("\n", " ").strip()
+            if t_lbl:
+                c.saveState()
+                c.translate(x_s + 2.4, row_y + ent["lbl_base"])
+                c.rotate(90)
+                c.setFillColor(colors.black)
+                c.setFont("Helvetica", 6.8)
+                c.drawString(0, 0, t_lbl)
+                c.restoreState()
+            if b_lbl:
+                c.saveState()
+                c.translate(x_s + 2.4, row_y - 6.5)
+                c.rotate(90)
+                c.setFillColor(colors.black)
+                c.setFont("Helvetica", 6.6)
+                c.drawRightString(0, 0, b_lbl)
+                c.restoreState()
 
+    c.setStrokeColor(colors.black)
     c.setFillColor(colors.black)
     c.setFont("Helvetica", 6.8)
     for gh in layout["group_headers"]:
+        gx1, gx2 = gh["x1"], gh["x2"]
+        gbr_y = row_y + gh["br_y"]
+        c.setLineWidth(0.70)
+        if group_style == "horizontal_bar":
+            c.line(gx1, gbr_y, gx2, gbr_y)
+        else:
+            gtick_bot = row_y + gh["tick_bot"]
+            c.line(gx1, gtick_bot, gx1, gbr_y)
+            c.line(gx1, gbr_y, gx2, gbr_y)
+            c.line(gx2, gbr_y, gx2, gtick_bot)
         for idx_l, ln in enumerate(reversed(gh["lines"])):
             c.drawCentredString(gh["x_mid"], row_y + gh["base_y"] + idx_l * gh["line_step"], ln)
 
@@ -9233,6 +9352,51 @@ def _draw_ara_pin_dxf(
     )
 
 
+
+
+def _draw_split_link_pin_dxf(
+    msp,
+    cx_pt: float,
+    cy_bottom_pt: float,
+    pin_num: int,
+    pin_h_pt: float = 24.0,
+    x_off_mm: float = 0.0,
+    pin_pitch: float = 26.8,
+):
+    """Draw disconnected terminal link in DXF/DWG: 2 circles on top side, 1 circle on bottom side."""
+    half_w = 2.6
+    r_screw = 1.9
+    cy_top = cy_bottom_pt + pin_h_pt
+    cy_top_lower = cy_top - 6.8
+
+    cx_mm = x_off_mm + cx_pt * PT_TO_MM
+    y_bot_mm = cy_bottom_pt * PT_TO_MM
+    y_top_mm = cy_top * PT_TO_MM
+    y_top2_mm = cy_top_lower * PT_TO_MM
+    hw_mm = half_w * PT_TO_MM
+    attr = {"layer": "TERMINALS", "color": CAD_MONOCHROME_ACI}
+
+    # Upper disconnected capsule (2 circles on top side)
+    msp.add_line((cx_mm - hw_mm, y_top2_mm), (cx_mm - hw_mm, y_top_mm), dxfattribs=attr)
+    msp.add_line((cx_mm + hw_mm, y_top2_mm), (cx_mm + hw_mm, y_top_mm), dxfattribs=attr)
+    msp.add_arc((cx_mm, y_top_mm), radius=hw_mm, start_angle=0, end_angle=180, dxfattribs=attr)
+    msp.add_arc((cx_mm, y_top2_mm), radius=hw_mm, start_angle=180, end_angle=360, dxfattribs=attr)
+
+    # Lower disconnected circular lug (1 circle on bottom side)
+    msp.add_circle((cx_mm, y_bot_mm), radius=hw_mm, dxfattribs=attr)
+
+    for y_c_mm in (y_top_mm, y_top2_mm, y_bot_mm):
+        msp.add_circle((cx_mm, y_c_mm), radius=r_screw * PT_TO_MM, dxfattribs=attr)
+        msp.add_circle((cx_mm, y_c_mm), radius=0.65 * PT_TO_MM, dxfattribs=attr)
+
+    num_offset = min(7.6, max(5.8, pin_pitch * 0.28))
+    _dxf_add_text(
+        msp, f"{pin_num:02d}", cx_pt - num_offset, cy_bottom_pt + pin_h_pt / 2,
+        5.4, "PIN_NUMBERS", TextEntityAlignment.MIDDLE_CENTER, 90.0, x_off_mm,
+        max_width_pt=pin_h_pt - 4.0,
+    )
+
+
 def _draw_symbol_vector_dxf(
     msp,
     sym_label: str,
@@ -9299,9 +9463,15 @@ def _draw_ctr_row_dxf(
     def pin_x(n: int) -> float:
         return strip_x + (n - 1) * pin_pitch
 
+    split_pin_nums = {
+        p for ent in layout["entries"] if ent.get("is_split_link") for p in range(ent["s"], ent["e"] + 1)
+    }
     for n in sorted(layout["active_pins"]):
         if n not in layout["replaced_pins"]:
-            _draw_ara_pin_dxf(msp, pin_x(n), row_y, n, pin_h, x_off_mm, pin_pitch=pin_pitch)
+            if n in split_pin_nums:
+                _draw_split_link_pin_dxf(msp, pin_x(n), row_y, n, pin_h, x_off_mm, pin_pitch=pin_pitch)
+            else:
+                _draw_ara_pin_dxf(msp, pin_x(n), row_y, n, pin_h, x_off_mm, pin_pitch=pin_pitch)
 
     for ent in layout["entries"]:
         mode = ent["mode"]
@@ -9365,15 +9535,48 @@ def _draw_ctr_row_dxf(
                     msp, ln, x_mid, row_y + ent["lbl_base"] + idx_l * 7.6, 5.8, "TEXT_FUNCTION",
                     TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=slot_w,
                 )
+            bot_lines = ent.get("bot_lines") or []
+            if bot_lines:
+                b_br_y = row_y + ent["bot_br_y"]
+                if group_style == "horizontal_bar":
+                    _dxf_line(msp, bx1, b_br_y, bx2, b_br_y, "BRACKETS", x_off_mm)
+                else:
+                    tick_top_b = row_y - 5.2
+                    _dxf_line(msp, bx1, tick_top_b, bx1, b_br_y, "BRACKETS", x_off_mm)
+                    _dxf_line(msp, bx1, b_br_y, bx2, b_br_y, "BRACKETS", x_off_mm)
+                    _dxf_line(msp, bx2, b_br_y, bx2, tick_top_b, "BRACKETS", x_off_mm)
+                for idx_b, bln in enumerate(bot_lines):
+                    _dxf_add_text(
+                        msp, bln, x_mid, row_y + ent["bot_lbl_top"] - idx_b * ent["bot_step"], 5.6, "TEXT_FUNCTION",
+                        TextEntityAlignment.MIDDLE_CENTER, 0.0, x_off_mm, max_width_pt=slot_w,
+                    )
 
         else:  # pin_single
-            _dxf_add_text(
-                msp, ent["func_text"].replace("\n", " "), x_s, row_y + ent["lbl_base"],
-                5.8, "TEXT_FUNCTION", TextEntityAlignment.MIDDLE_LEFT, 90.0, x_off_mm,
-                max_width_pt=28.0,
-            )
+            t_lbl = ent.get("top_fn", ent["func_text"]).replace("\n", " ").strip()
+            b_lbl = ent.get("bot_fn", "").replace("\n", " ").strip()
+            if t_lbl:
+                _dxf_add_text(
+                    msp, t_lbl, x_s, row_y + ent["lbl_base"],
+                    5.8, "TEXT_FUNCTION", TextEntityAlignment.MIDDLE_LEFT, 90.0, x_off_mm,
+                    max_width_pt=28.0,
+                )
+            if b_lbl:
+                _dxf_add_text(
+                    msp, b_lbl, x_s, row_y - 7.5,
+                    5.6, "TEXT_FUNCTION", TextEntityAlignment.MIDDLE_RIGHT, 90.0, x_off_mm,
+                    max_width_pt=28.0,
+                )
 
     for gh in layout["group_headers"]:
+        gx1, gx2 = gh["x1"], gh["x2"]
+        gbr_y = row_y + gh["br_y"]
+        if group_style == "horizontal_bar":
+            _dxf_line(msp, gx1, gbr_y, gx2, gbr_y, "BRACKETS", x_off_mm)
+        else:
+            gtick_bot = row_y + gh["tick_bot"]
+            _dxf_line(msp, gx1, gtick_bot, gx1, gbr_y, "BRACKETS", x_off_mm)
+            _dxf_line(msp, gx1, gbr_y, gx2, gbr_y, "BRACKETS", x_off_mm)
+            _dxf_line(msp, gx2, gbr_y, gx2, gtick_bot, "BRACKETS", x_off_mm)
         gh_max_w = max(pin_pitch * 2.0, (gh["ge"] - gh["gs"] + 1) * pin_pitch - 4.0)
         for idx_l, ln in enumerate(reversed(gh["lines"])):
             _dxf_add_text(
@@ -10543,7 +10746,7 @@ def _apply_common_cable_detail(
     s = int(min(start, end))
     e = int(max(start, end))
     cb_text = str(cable_detail or "").strip()
-    field_name = "TopCable" if target_field == "TopCable" else "CableDetail"
+    field_name = target_field if target_field in ("TopCable", "GroupHeader", "CableDetail") else "CableDetail"
 
     row_order: List[str] = []
     for rid in norm["RowID"]:
@@ -10585,7 +10788,7 @@ def _apply_common_cable_detail(
                 "Start": ov_s,
                 "End": ov_e,
                 "Function": "SP",
-                "GroupHeader": "",
+                "GroupHeader": cb_text if field_name == "GroupHeader" else "",
                 "TopCable": cb_text if field_name == "TopCable" else "",
                 "Looped": False,
                 "CableDetail": cb_text if field_name == "CableDetail" else "",
@@ -10625,7 +10828,7 @@ def _apply_common_cable_detail(
                     "Start": ms,
                     "End": me,
                     "Function": "SP",
-                    "GroupHeader": "",
+                    "GroupHeader": cb_text if field_name == "GroupHeader" else "",
                     "TopCable": cb_text if field_name == "TopCable" else "",
                     "Looped": False,
                     "CableDetail": cb_text if field_name == "CableDetail" else "",
@@ -11128,17 +11331,21 @@ def _insert_new_row_after(
     else:
         actual_new_rid = new_rid or _next_row_label(row_order)
 
-    seed = pd.DataFrame([{
-        "RowID": actual_new_rid,
-        "Start": 1,
-        "End": 2,
-        "Function": "SP",
-        "GroupHeader": "",
-        "TopCable": "",
-        "Looped": False,
-        "CableDetail": "",
-        "Symbol": "",
-    }])
+    seed_pins = 30
+    seed = pd.DataFrame([
+        {
+            "RowID": actual_new_rid,
+            "Start": p,
+            "End": p,
+            "Function": "",
+            "GroupHeader": "",
+            "TopCable": "",
+            "Looped": False,
+            "CableDetail": "",
+            "Symbol": "",
+        }
+        for p in range(1, seed_pins + 1)
+    ])
 
     if norm.empty:
         res_df = normalize_editor_df(seed)
@@ -12292,7 +12499,7 @@ def main():
             return f"Blank Space ({rid})"
         if lo == 0 and hi == 0:
             return f"Row {rid}  [BLANK]"
-        return f"Row {rid}  [{lo:02d}–{hi:02d}]"
+        return f"Row {rid}"
 
     row_options = ["ALL"] + row_ids_present
     if st.session_state["active_row_id"] not in row_options:
@@ -12672,50 +12879,78 @@ def main():
                             q_row = qa1.text_input("Row", value=default_row_for_add, key="qa_r_sticky")
                             q_s = qa2.number_input("Start", min_value=1, max_value=99, value=25, step=1, key="qa_s_sticky")
                             q_e = qa3.number_input("End", min_value=1, max_value=99, value=26, step=1, key="qa_e_sticky")
-                            qa_sym_options = ["", BUILTIN_PIN_SYMBOL] + [k for k in all_symbol_keys if k not in BUILTIN_SYMBOLS]
+                            qa_sym_options = ["", BUILTIN_PIN_SYMBOL, BUILTIN_SPLIT_LINK_SYMBOL] + [k for k in all_symbol_keys if k not in BUILTIN_SYMBOLS]
                             q_sym = qa4.selectbox(
                                 "Symbol",
                                 options=qa_sym_options,
                                 index=0,
                                 format_func=lambda v: (
                                     "(None — Standard Pins)" if v == ""
-                                    else ("PINS — Blank ARA Pins (No Bracket)" if v == BUILTIN_PIN_SYMBOL else v)
+                                    else ("PINS — Blank ARA Pins (No Bracket)" if v == BUILTIN_PIN_SYMBOL
+                                    else ("SPLIT_LINK — Disconnected Link (2 Top / 1 Bot)" if v == BUILTIN_SPLIT_LINK_SYMBOL else v))
                                 ),
-                                help=f"Select PINS for bare numbered blank pins (no top bracket), or choose from {len(all_symbol_keys)} symbol(s) in Symbol_Library/ & uploads.",
+                                help=f"PINS = bare pins (no bracket); SPLIT_LINK = disconnected 2-top/1-bottom link (supports Top || Bottom functions); or choose from {len(all_symbol_keys)} custom symbol(s).",
                                 key="qa_sym_sticky",
                             )
 
-                            qm1, qm2, qm3 = st.columns([1.8, 1.5, 0.85], vertical_alignment="bottom")
-                            q_fn = qm1.text_input("Function (\\n for 2 lines)", placeholder="e.g., 12R or CHARGER 24V", key="qa_f_sticky")
-                            q_gh = qm2.text_input("Group Header", placeholder="Optional super-heading", key="qa_g_sticky")
-                            q_lp = qm3.checkbox("Looped", value=False, key="qa_lp_sticky")
+                            if q_sym == BUILTIN_SPLIT_LINK_SYMBOL:
+                                qm1, qm1b, qm2, qm3 = st.columns([1.25, 1.25, 1.2, 0.75], vertical_alignment="bottom")
+                                q_fn_top = qm1.text_input("Top Function", placeholder="e.g., B24V", key="qa_f_sticky")
+                                q_fn_bot = qm1b.text_input("Bottom Function", placeholder="e.g., N24V", key="qa_f_bot_sticky")
+                                q_fn = f"{q_fn_top.strip()} || {q_fn_bot.strip()}" if q_fn_bot.strip() else q_fn_top.strip()
+                                q_gh = qm2.text_input("Group Header", placeholder="Optional super-heading", key="qa_g_sticky")
+                                q_lp = qm3.checkbox("Looped", value=False, key="qa_lp_sticky")
+                            else:
+                                qm1, qm2, qm3 = st.columns([1.8, 1.5, 0.85], vertical_alignment="bottom")
+                                q_fn = qm1.text_input("Function (\\n for 2 lines)", placeholder="e.g., 12R or CHARGER 24V", key="qa_f_sticky")
+                                q_gh = qm2.text_input("Group Header", placeholder="Optional super-heading", key="qa_g_sticky")
+                                q_lp = qm3.checkbox("Looped", value=False, key="qa_lp_sticky")
 
                             qc1, qc2 = st.columns(2)
                             q_tc = qc1.text_input("Top Cable", placeholder="", key="qa_tc_sticky")
                             q_cb = qc2.text_input("Bottom Cable", placeholder="", key="qa_cb_sticky")
-                            qb1, qb2, qb3, qb4 = st.columns([1.25, 1.0, 1.05, 0.95])
+                            qb1, qb2, qb3, qb4, qb5 = st.columns([1.2, 1.0, 0.95, 1.0, 0.9])
                             with qb1:
                                 if st.button(
                                     "Allot / Update",
                                     type="primary",
                                     width="stretch",
-                                    help="Allots Start–End to this Function/Symbol (automatically splits any overlapping SP/spare range)",
+                                    help="Allots Start–End to this Function/Symbol (if only Group Header is filled, applies Group Header without replacing existing Function names)",
                                 ):
                                     r_clean = q_row.strip() or "A"
-                                    new_entry = {
-                                        "Function": q_fn.strip().replace("\\n", "\n"),
-                                        "GroupHeader": q_gh.strip().replace("\\n", "\n"),
-                                        "TopCable": q_tc.strip().replace("\\n", "\n"),
-                                        "Looped": bool(q_lp),
-                                        "CableDetail": q_cb.strip(),
-                                        "Symbol": q_sym.strip().upper(),
-                                    }
-                                    updated = _apply_terminal_range_mutation(
-                                        current_live_df, r_clean, int(q_s), int(q_e), mode="allot", new_entry=new_entry
-                                    )
+                                    fn_clean = q_fn.strip().replace("\\n", "\n")
+                                    gh_clean = q_gh.strip().replace("\\n", "\n")
+                                    if gh_clean and not fn_clean and not q_sym.strip() and not q_tc.strip() and not q_cb.strip() and not q_lp:
+                                        updated = _apply_common_cable_detail(
+                                            current_live_df, r_clean, int(q_s), int(q_e), gh_clean, target_field="GroupHeader"
+                                        )
+                                    else:
+                                        new_entry = {
+                                            "Function": fn_clean,
+                                            "GroupHeader": gh_clean,
+                                            "TopCable": q_tc.strip().replace("\\n", "\n"),
+                                            "Looped": bool(q_lp),
+                                            "CableDetail": q_cb.strip(),
+                                            "Symbol": q_sym.strip().upper(),
+                                        }
+                                        updated = _apply_terminal_range_mutation(
+                                            current_live_df, r_clean, int(q_s), int(q_e), mode="allot", new_entry=new_entry
+                                        )
                                     _commit_df_mutation(selected_idx, meta, updated)
                                     st.rerun()
                             with qb2:
+                                if st.button(
+                                    "Group Hdr",
+                                    width="stretch",
+                                    help="Applies Group Header + group bracket above terminals Start–End without changing existing Function names",
+                                ):
+                                    r_clean = q_row.strip() or "A"
+                                    updated = _apply_common_cable_detail(
+                                        current_live_df, r_clean, int(q_s), int(q_e), q_gh.strip().replace("\\n", "\n"), target_field="GroupHeader"
+                                    )
+                                    _commit_df_mutation(selected_idx, meta, updated)
+                                    st.rerun()
+                            with qb3:
                                 if st.button(
                                     "Top Cable",
                                     width="stretch",
@@ -12727,7 +12962,7 @@ def main():
                                     )
                                     _commit_df_mutation(selected_idx, meta, updated)
                                     st.rerun()
-                            with qb3:
+                            with qb4:
                                 if st.button(
                                     "Bottom Cable",
                                     width="stretch",
@@ -12739,7 +12974,7 @@ def main():
                                     )
                                     _commit_df_mutation(selected_idx, meta, updated)
                                     st.rerun()
-                            with qb4:
+                            with qb5:
                                 if st.button(
                                     "Delete Pins",
                                     width="stretch",
@@ -12780,7 +13015,7 @@ def main():
                                     )
                                     _commit_df_mutation(selected_idx, meta, updated)
                                     end_pin = int(q_s) + int(q_rep_cnt) - 1
-                                    lbl_rep = "Blank Pin" if q_sym == BUILTIN_PIN_SYMBOL else q_sym
+                                    lbl_rep = "Blank Pin" if q_sym == BUILTIN_PIN_SYMBOL else ("Split Link" if q_sym == BUILTIN_SPLIT_LINK_SYMBOL else q_sym)
                                     st.toast(f"Inserted {int(q_rep_cnt)} × {lbl_rep} on Row {r_clean} [{int(q_s)}–{end_pin}].", icon="✅")
                                     st.rerun()
 
@@ -12849,14 +13084,14 @@ def main():
                             if str(v).strip() and str(v).strip().upper() not in ("NAN", "NONE")
                         }
                         symbol_dropdown_options = (
-                            ["", BUILTIN_PIN_SYMBOL]
+                            ["", BUILTIN_PIN_SYMBOL, BUILTIN_SPLIT_LINK_SYMBOL]
                             + [k for k in all_symbol_keys if k not in BUILTIN_SYMBOLS]
                             + sorted(existing_syms - set(all_symbol_keys) - BUILTIN_SYMBOLS)
                         )
                         sym_help_text = (
-                            f"Select PINS for blank ARA pins (no bracket), or a symbol ({len(all_symbol_keys)} in Symbol_Library/ & uploads)"
+                            f"PINS = blank pins; SPLIT_LINK = 2-top/1-bottom link (use TOP || BOT in Function); or pick from {len(all_symbol_keys)} custom symbol(s)"
                             if all_symbol_keys
-                            else "Select PINS for blank ARA pins (no bracket), or add symbols in '03 · Symbol Repository'."
+                            else "PINS = blank pins; SPLIT_LINK = 2-top/1-bottom link (use TOP || BOT in Function)."
                         )
 
                         edited_df = refreshed_base_df.copy()
@@ -13233,13 +13468,28 @@ def main():
                                 else:
                                     page_to_show = 0
                                     if len(preview_images) > 1:
+                                        saved_pages = st.session_state.setdefault("_active_preview_page", {})
+                                        cur_p = int(saved_pages.get(selected_idx, 0) or 0)
+                                        cur_p = max(0, min(cur_p, len(preview_images) - 1))
+                                        pg_key = f"stage_page_sel_{selected_idx}"
+                                        if pg_key in st.session_state:
+                                            try:
+                                                prev_v = int(st.session_state[pg_key])
+                                                if 0 <= prev_v < len(preview_images):
+                                                    cur_p = prev_v
+                                                else:
+                                                    st.session_state[pg_key] = cur_p
+                                            except Exception:
+                                                st.session_state[pg_key] = cur_p
                                         page_to_show = st.radio(
                                             "Sheet Page",
                                             options=list(range(len(preview_images))),
+                                            index=cur_p,
                                             format_func=lambda p: f"Page {p + 1} / {len(preview_images)}",
                                             horizontal=True,
-                                            key=f"stage_page_sel_{ver}_{selected_idx}",
+                                            key=pg_key,
                                         )
+                                        saved_pages[selected_idx] = int(page_to_show)
                                     _render_zoomable_preview_image(preview_images[page_to_show], zoom_pct=zoom_pct_now)
                             except Exception as exc:
                                 st.error(f"Preview render error: {exc}")
