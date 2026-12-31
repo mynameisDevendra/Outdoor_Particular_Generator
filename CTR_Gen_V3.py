@@ -8092,8 +8092,9 @@ def draw_split_link_pin(c: canvas.Canvas, cx: float, cy_bottom: float, pin_num: 
         c.setFillColor(colors.black)
         c.circle(cx, y_c, 0.72, stroke=0, fill=1)
 
+    # Center terminal number directly along the link centerline (x = cx) in the open gap
     c.saveState()
-    c.translate(cx - 5.2, cy_bottom + pin_h / 2)
+    c.translate(cx + 2.33, cy_bottom + pin_h / 2)
     c.rotate(90)
     c.setFont("Helvetica-Bold", 6.5)
     c.drawCentredString(0, 0, f"{pin_num:02d}")
@@ -9378,9 +9379,9 @@ def _draw_split_link_pin_dxf(
         msp.add_circle((cx_mm, y_c_mm), radius=r_screw * PT_TO_MM, dxfattribs=attr)
         msp.add_circle((cx_mm, y_c_mm), radius=0.65 * PT_TO_MM, dxfattribs=attr)
 
-    num_offset = min(7.6, max(5.8, pin_pitch * 0.28))
+    # Center terminal number directly along the link centerline (x = cx_pt) in the open gap
     _dxf_add_text(
-        msp, f"{pin_num:02d}", cx_pt - num_offset, cy_bottom_pt + pin_h_pt / 2,
+        msp, f"{pin_num:02d}", cx_pt, cy_bottom_pt + pin_h_pt / 2,
         5.4, "PIN_NUMBERS", TextEntityAlignment.MIDDLE_CENTER, 90.0, x_off_mm,
         max_width_pt=pin_h_pt - 4.0,
     )
@@ -11085,9 +11086,12 @@ def _commit_df_mutation(
     _refresh_undo_checkpoint()
 
 
+SKIPPED_AUTO_ROW_LABELS = {"I"}
+
+
 def _next_row_label(existing_ids: List[str]) -> str:
-    used = {str(x).strip().upper() for x in existing_ids if str(x).strip()}
-    for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+    used = {str(x).strip().upper() for x in existing_ids if str(x).strip()} | SKIPPED_AUTO_ROW_LABELS
+    for ch in "ABCDEFGHJKLMNOPQRSTUVWXYZ":
         if ch not in used:
             return ch
     n = 1
@@ -11123,8 +11127,8 @@ def _format_natural_row_label(family: int, prefix: str, num: int) -> str:
 
 
 def _step_natural_row_label(label: str, avoid_upper: Optional[set] = None) -> str:
-    """Return the next natural label after `label` (e.g., B->C, R2->R3, 2->3), skipping avoid_upper."""
-    avoid = avoid_upper or set()
+    """Return the next natural label after `label` (e.g., B->C, H->J, R2->R3, 2->3), skipping I and avoid_upper."""
+    avoid = set(avoid_upper or set()) | SKIPPED_AUTO_ROW_LABELS
     key = _natural_row_sort_key(label)
     if key is None:
         return _next_row_label(list(avoid))
@@ -11171,7 +11175,14 @@ def _plan_row_insertion_after(
             fam, pref, num = _natural_row_sort_key(next_nat)
             cand_num = num - 1 if num > 0 else 0
             cand = _format_natural_row_label(fam, pref, cand_num)
-            new_rid = cand if cand.upper() not in used_before else _next_row_label(row_order)
+            if cand.upper() in SKIPPED_AUTO_ROW_LABELS and cand_num > 0:
+                cand_num -= 1
+                cand = _format_natural_row_label(fam, pref, cand_num)
+            new_rid = (
+                cand
+                if (cand.upper() not in used_before and cand.upper() not in SKIPPED_AUTO_ROW_LABELS)
+                else _next_row_label(row_order)
+            )
         else:
             new_rid = _next_row_label(row_order)
 
