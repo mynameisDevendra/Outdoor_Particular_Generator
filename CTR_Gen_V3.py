@@ -11335,8 +11335,8 @@ def _insert_new_row_after(
     seed = pd.DataFrame([
         {
             "RowID": actual_new_rid,
-            "Start": p,
-            "End": p,
+            "Start": pd.NA,
+            "End": pd.NA,
             "Function": "",
             "GroupHeader": "",
             "TopCable": "",
@@ -11344,7 +11344,7 @@ def _insert_new_row_after(
             "CableDetail": "",
             "Symbol": "",
         }
-        for p in range(1, seed_pins + 1)
+        for _ in range(seed_pins)
     ])
 
     if norm.empty:
@@ -11756,10 +11756,13 @@ def _apply_terminal_range_mutation(
     # Carve [s..e] out of all existing entries in r_clean
     target_rows = norm[norm["RowID"] == r_clean]
     carved: List[Dict] = []
+    blank_placeholders: List[Dict] = []
     for _, r in target_rows.iterrows():
         if pd.isna(r["Start"]):
             if mode == "remove":
                 carved.append(r.to_dict())
+            elif mode == "allot" and not str(r.get("Function", "")).strip() and not str(r.get("Symbol", "")).strip():
+                blank_placeholders.append(r.to_dict())
             continue
         rs = int(r["Start"])
         re_p = int(r["End"]) if pd.notna(r["End"]) else rs
@@ -11785,6 +11788,10 @@ def _apply_terminal_range_mutation(
         rec["Start"] = s
         rec["End"] = e
         carved.append(rec)
+        # Consume proportional blank placeholder rows so remaining blank Excel slots stay ready
+        consume_n = max(1, e - s + 1)
+        if len(blank_placeholders) > consume_n:
+            carved.extend(blank_placeholders[consume_n:])
     elif mode == "blank":
         carved.append({
             "RowID": r_clean,
@@ -11817,24 +11824,39 @@ def _apply_terminal_range_mutation(
 
 
 def _compute_sheet_telemetry(df: pd.DataFrame) -> Tuple[int, int, int, Dict[str, Tuple[int, int, int]]]:
-    """Return (row_count, circuit_count, active_pin_count, per_row_summary)."""
-    clean = sanitize_for_render(df)
-    if clean.empty:
+    """Return (row_count, circuit_count, active_pin_count, per_row_summary).
+
+    Preserves newly added rows whose 30 editable rows have blank Start/End so they remain
+    selectable in the Rack Row Index and filterable in the editable Excel sheet.
+    """
+    norm = normalize_editor_df(df)
+    clean = sanitize_for_render(norm)
+    if norm.empty and clean.empty:
         return 0, 0, 0, {}
+
+    # Seed per_row in exact physical RowID order from normalized editor data
     per_row: Dict[str, Tuple[int, int, int]] = {}
+    if not norm.empty:
+        for rid_raw in norm["RowID"].tolist():
+            rid_s = str(rid_raw or "").strip()
+            if rid_s and rid_s not in per_row:
+                cnt_raw = int((norm["RowID"] == rid_s).sum())
+                per_row[rid_s] = (0, 0, cnt_raw)
+
     total_pins = 0
-    for rid, grp in clean.groupby("RowID", sort=False):
-        pins = set()
-        for _, r in grp.iterrows():
-            s, e = int(r["Start"]), int(r["End"])
-            if _is_blank_entry(rid, s, e, r.get("Function", ""), r.get("Symbol", "")):
-                continue
-            if s > 0 and e >= s:
-                pins.update(range(s, e + 1))
-        total_pins += len(pins)
-        min_p = min(pins) if pins else 0
-        max_p = max(pins) if pins else 0
-        per_row[str(rid)] = (min_p, max_p, len(grp))
+    if not clean.empty:
+        for rid, grp in clean.groupby("RowID", sort=False):
+            pins = set()
+            for _, r in grp.iterrows():
+                s, e = int(r["Start"]), int(r["End"])
+                if _is_blank_entry(rid, s, e, r.get("Function", ""), r.get("Symbol", "")):
+                    continue
+                if s > 0 and e >= s:
+                    pins.update(range(s, e + 1))
+            total_pins += len(pins)
+            min_p = min(pins) if pins else 0
+            max_p = max(pins) if pins else 0
+            per_row[str(rid)] = (min_p, max_p, len(grp))
     return len(per_row), len(clean), total_pins, per_row
 
 
@@ -12494,11 +12516,8 @@ def main():
     def _fmt_row(rid: str) -> str:
         if rid == "ALL":
             return f"All Rows ({len(row_ids_present)})"
-        lo, hi, _ = per_row_info.get(rid, (0, 0, 0))
         if _is_blank_row_id(rid):
             return f"Blank Space ({rid})"
-        if lo == 0 and hi == 0:
-            return f"Row {rid}  [BLANK]"
         return f"Row {rid}"
 
     row_options = ["ALL"] + row_ids_present
