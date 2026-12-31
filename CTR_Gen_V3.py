@@ -8071,26 +8071,22 @@ def draw_ara_pin(c: canvas.Canvas, cx: float, cy_bottom: float, pin_num: int, pi
 
 
 def draw_split_link_pin(c: canvas.Canvas, cx: float, cy_bottom: float, pin_num: int, pin_h: float = 24.0):
-    """Draw one disconnected terminal link: 2 screw circles on top side and 1 screw circle on bottom side."""
+    """Draw one disconnected terminal link: single circular lug on top side and single circular lug on bottom side."""
     half_w = 2.6
     r = 1.9
     cy_top = cy_bottom + pin_h
-    cy_top_lower = cy_top - 6.8  # 2nd circle on top side (clear gap between the two top circles)
 
     c.setStrokeColor(colors.black)
     c.setFillColor(colors.white)
     c.setLineWidth(0.8)
-    # Upper disconnected capsule enclosing 2 circles (top side)
-    top_cap_bot = cy_top_lower - half_w
-    top_cap_h = (cy_top + half_w) - top_cap_bot
-    c.roundRect(cx - half_w, top_cap_bot, 2 * half_w, top_cap_h, half_w, stroke=1, fill=1)
-
-    # Lower disconnected circular lug enclosing 1 circle (bottom side)
+    # Upper disconnected circular lug (1 circle on top side — identical to bottom side)
+    c.roundRect(cx - half_w, cy_top - half_w, 2 * half_w, 2 * half_w, half_w, stroke=1, fill=1)
+    # Lower disconnected circular lug (1 circle on bottom side)
     c.roundRect(cx - half_w, cy_bottom - half_w, 2 * half_w, 2 * half_w, half_w, stroke=1, fill=1)
 
-    # Screw circles: 2 on top side, 1 on bottom side
+    # Screw circles: 1 on top side, 1 on bottom side
     c.setLineWidth(0.75)
-    for y_c in (cy_top, cy_top_lower, cy_bottom):
+    for y_c in (cy_top, cy_bottom):
         c.setFillColor(colors.white)
         c.circle(cx, y_c, r, stroke=1, fill=1)
         c.setFillColor(colors.black)
@@ -9363,29 +9359,22 @@ def _draw_split_link_pin_dxf(
     x_off_mm: float = 0.0,
     pin_pitch: float = 26.8,
 ):
-    """Draw disconnected terminal link in DXF/DWG: 2 circles on top side, 1 circle on bottom side."""
+    """Draw disconnected terminal link in DXF/DWG: single circular lug on top side and bottom side."""
     half_w = 2.6
     r_screw = 1.9
     cy_top = cy_bottom_pt + pin_h_pt
-    cy_top_lower = cy_top - 6.8
 
     cx_mm = x_off_mm + cx_pt * PT_TO_MM
     y_bot_mm = cy_bottom_pt * PT_TO_MM
     y_top_mm = cy_top * PT_TO_MM
-    y_top2_mm = cy_top_lower * PT_TO_MM
     hw_mm = half_w * PT_TO_MM
     attr = {"layer": "TERMINALS", "color": CAD_MONOCHROME_ACI}
 
-    # Upper disconnected capsule (2 circles on top side)
-    msp.add_line((cx_mm - hw_mm, y_top2_mm), (cx_mm - hw_mm, y_top_mm), dxfattribs=attr)
-    msp.add_line((cx_mm + hw_mm, y_top2_mm), (cx_mm + hw_mm, y_top_mm), dxfattribs=attr)
-    msp.add_arc((cx_mm, y_top_mm), radius=hw_mm, start_angle=0, end_angle=180, dxfattribs=attr)
-    msp.add_arc((cx_mm, y_top2_mm), radius=hw_mm, start_angle=180, end_angle=360, dxfattribs=attr)
-
-    # Lower disconnected circular lug (1 circle on bottom side)
+    # Upper & lower disconnected circular lugs (1 circle on top side, 1 circle on bottom side)
+    msp.add_circle((cx_mm, y_top_mm), radius=hw_mm, dxfattribs=attr)
     msp.add_circle((cx_mm, y_bot_mm), radius=hw_mm, dxfattribs=attr)
 
-    for y_c_mm in (y_top_mm, y_top2_mm, y_bot_mm):
+    for y_c_mm in (y_top_mm, y_bot_mm):
         msp.add_circle((cx_mm, y_c_mm), radius=r_screw * PT_TO_MM, dxfattribs=attr)
         msp.add_circle((cx_mm, y_c_mm), radius=0.65 * PT_TO_MM, dxfattribs=attr)
 
@@ -12887,9 +12876,9 @@ def main():
                                 format_func=lambda v: (
                                     "(None — Standard Pins)" if v == ""
                                     else ("PINS — Blank ARA Pins (No Bracket)" if v == BUILTIN_PIN_SYMBOL
-                                    else ("SPLIT_LINK — Disconnected Link (2 Top / 1 Bot)" if v == BUILTIN_SPLIT_LINK_SYMBOL else v))
+                                    else ("SPLIT_LINK — Disconnected Link (1 Top / 1 Bot)" if v == BUILTIN_SPLIT_LINK_SYMBOL else v))
                                 ),
-                                help=f"PINS = bare pins (no bracket); SPLIT_LINK = disconnected 2-top/1-bottom link (supports Top || Bottom functions); or choose from {len(all_symbol_keys)} custom symbol(s).",
+                                help=f"PINS = bare pins (no bracket); SPLIT_LINK = disconnected 1-top/1-bottom link (supports Top || Bottom functions); or choose from {len(all_symbol_keys)} custom symbol(s).",
                                 key="qa_sym_sticky",
                             )
 
@@ -13089,9 +13078,9 @@ def main():
                             + sorted(existing_syms - set(all_symbol_keys) - BUILTIN_SYMBOLS)
                         )
                         sym_help_text = (
-                            f"PINS = blank pins; SPLIT_LINK = 2-top/1-bottom link (use TOP || BOT in Function); or pick from {len(all_symbol_keys)} custom symbol(s)"
+                            f"PINS = blank pins; SPLIT_LINK = 1-top/1-bottom link (use TOP || BOT in Function); or pick from {len(all_symbol_keys)} custom symbol(s)"
                             if all_symbol_keys
-                            else "PINS = blank pins; SPLIT_LINK = 2-top/1-bottom link (use TOP || BOT in Function)."
+                            else "PINS = blank pins; SPLIT_LINK = 1-top/1-bottom link (use TOP || BOT in Function)."
                         )
 
                         edited_df = refreshed_base_df.copy()
