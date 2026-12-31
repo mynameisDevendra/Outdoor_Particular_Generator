@@ -311,8 +311,38 @@ def _next_blank_row_id(existing_ids: List[str]) -> str:
 
 
 def sanitize_for_render(df: pd.DataFrame) -> pd.DataFrame:
-    """Produce a render-safe copy of edited terminal data (supports blank rows & blank terminal gaps)."""
+    """Produce a render-safe copy of edited terminal data (supports blank rows & blank terminal gaps).
+
+    If a newly added rack row (e.g. Row H / Row J) has blank Start/End placeholder rows in the
+    editable Excel sheet and no explicit pins entered yet, renders it in PDF/DXF as bare numbered
+    pins (1..N, Symbol='PINS') at its exact vertical position so the new row is immediately visible.
+    """
     norm = normalize_editor_df(df)
+
+    # Detect non-blank rack rows whose entries currently all have blank Start/End (e.g. newly added 30-row slots)
+    rid_has_explicit_pin = set()
+    rid_has_blank_marker = set()
+    rid_empty_slot_counts: Dict[str, int] = {}
+    for _, r0 in norm.iterrows():
+        rid0 = str(r0["RowID"] or "").strip()
+        if not rid0 or _is_blank_row_id(rid0):
+            continue
+        fn0 = str(r0["Function"] or "").strip().upper()
+        sym0 = str(r0["Symbol"] or "").strip().upper()
+        if pd.notna(r0["Start"]):
+            rid_has_explicit_pin.add(rid0)
+        elif fn0 in BLANK_KEYWORDS or sym0 in BLANK_KEYWORDS:
+            rid_has_blank_marker.add(rid0)
+        else:
+            rid_empty_slot_counts[rid0] = rid_empty_slot_counts.get(rid0, 0) + 1
+
+    unallotted_new_rows = {
+        rid0: min(36, max(1, cnt0))
+        for rid0, cnt0 in rid_empty_slot_counts.items()
+        if rid0 not in rid_has_explicit_pin and rid0 not in rid_has_blank_marker
+    }
+    emitted_unallotted = set()
+
     records = []
     last_row_id = ""
     used_blank_ids: List[str] = []
@@ -352,6 +382,21 @@ def sanitize_for_render(df: pd.DataFrame) -> pd.DataFrame:
                         "Looped": False,
                         "CableDetail": "",
                         "Symbol": "",
+                    }
+                )
+            elif row_id in unallotted_new_rows and row_id not in emitted_unallotted:
+                emitted_unallotted.add(row_id)
+                records.append(
+                    {
+                        "RowID": row_id,
+                        "Start": 1,
+                        "End": unallotted_new_rows[row_id],
+                        "Function": "",
+                        "GroupHeader": "",
+                        "TopCable": "",
+                        "Looped": False,
+                        "CableDetail": "",
+                        "Symbol": BUILTIN_PIN_SYMBOL,
                     }
                 )
             continue
